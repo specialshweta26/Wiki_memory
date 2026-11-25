@@ -796,7 +796,8 @@ impl AgentRuntime {
                             "topK": request
                                 .top_k
                                 .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
-                                .clamp(1, MAX_CHAT_SEARCH_RESULTS)
+                                .clamp(1, MAX_CHAT_SEARCH_RESULTS),
+                            "maxChars": self.source_evidence_chars(request.mode)
                         }),
                         &references,
                     ),
@@ -1899,6 +1900,25 @@ impl AgentRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Character budget for raw-source evidence per source.search, by mode,
+    /// capped to a share of the model's configured context so the prompt
+    /// still fits (`max_context_size` is treated as characters by
+    /// `fit_context_to_model`).
+    fn source_evidence_chars(&self, mode: AgentMode) -> usize {
+        let base = match mode {
+            AgentMode::Fast => 12_000,
+            AgentMode::Deep => 100_000,
+            _ => 40_000,
+        };
+        let cap = self
+            .llm_config
+            .as_ref()
+            .and_then(|cfg| cfg.max_context_size)
+            .map(|size| size.clamp(8_000, 400_000) * 45 / 100)
+            .unwrap_or(base);
+        base.min(cap).max(4_000)
+    }
+
     /// Whether a wiki lookup should be paired with a raw-source passage
     /// search. Faithful mode already searches sources directly.
     fn should_pair_source_search(
@@ -2227,11 +2247,15 @@ impl AgentRuntime {
                     .map(str::trim)
                     .filter(|query| !query.is_empty())
                     .ok_or_else(|| format!("{tool} requires query"))?;
-                Ok(serde_json::json!({
+                let mut input = serde_json::json!({
                     "query": query,
                     "topK": top_k,
                     "includeContent": action.include_content.or(request.include_content).unwrap_or(false),
-                }))
+                });
+                if tool == "source.search" {
+                    input["maxChars"] = serde_json::json!(self.source_evidence_chars(request.mode));
+                }
+                Ok(input)
             }
             "wiki.read_page" => {
                 let path = action

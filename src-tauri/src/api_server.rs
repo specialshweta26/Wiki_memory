@@ -383,6 +383,12 @@ fn handle_request(
         (&Method::Post, ["projects", project_id, "sources", "search"]) => {
             handle_source_search(app, project_id, body)
         }
+        (&Method::Get, ["projects", project_id, "sources", "index"]) => {
+            handle_source_index_status(app, project_id)
+        }
+        (&Method::Post, ["projects", project_id, "sources", "index"]) => {
+            handle_source_index_build(app, project_id, body)
+        }
         (&Method::Post, ["projects", project_id, "pages", "embed"]) => {
             handle_embed_page(app, project_id, body)
         }
@@ -1830,6 +1836,14 @@ struct SourceSearchRequest {
     top_k: Option<usize>,
     #[serde(default)]
     prefer_paths: Vec<String>,
+    max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SourceIndexBuildRequest {
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -2922,19 +2936,62 @@ fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRes
     }
     let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
     let prefer_paths: Vec<String> = req.prefer_paths.into_iter().take(32).collect();
-    match agent::tools::search_sources_with_preferred(
+    let max_chars = req.max_chars.unwrap_or(24_000);
+    let embedding = load_embedding_config(app);
+    match tauri::async_runtime::block_on(agent::tools::run_source_search(
         &project.path,
         &req.query,
         top_k,
-        &prefer_paths,
-    ) {
+        max_chars,
+        prefer_paths,
+        embedding.as_ref(),
+    )) {
         Ok(results) => ok(json!({
             "ok": true,
             "projectId": project.id,
-            "note": "Results are ranked passages from the full extracted text of files under raw/sources. Several passages may come from the same file.",
+            "note": "Results are ranked passages from the full extracted text of files under raw/sources, titled with file, section and pages when the source index is enabled. Several passages may come from the same file.",
             "results": results,
         })),
         Err(e) => err(500, e),
+    }
+}
+
+fn handle_source_index_status(app: &AppHandle, project_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let model = load_embedding_config(app).map(|cfg| cfg.model);
+    let status = tauri::async_runtime::block_on(commands::source_index::index_status(
+        &project.path,
+        model.as_deref(),
+    ));
+    ok(json!({ "ok": true, "projectId": project.id, "status": status }))
+}
+
+fn handle_source_index_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: SourceIndexBuildRequest = if body.trim().is_empty() {
+        SourceIndexBuildRequest::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(req) => req,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let Some(embedding) = load_embedding_config(app) else {
+        return err(400, "Configure an embedding model in Settings → Embeddings first");
+    };
+    match tauri::async_runtime::block_on(commands::source_index::index_project(
+        &project.path,
+        &embedding,
+        req.force,
+    )) {
+        Ok(summary) => ok(json!({ "ok": true, "projectId": project.id, "summary": summary })),
+        Err(e) => err(400, e),
     }
 }
 

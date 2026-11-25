@@ -267,13 +267,21 @@ export class LlmWikiApiClient {
     }
   }
 
-  async searchSources(projectId = "current", query: string, options: { topK?: number; preferPaths?: string[] } = {}): Promise<ApiSourceSearchResponse> {
+  async sourceIndex(projectId = "current", action: "status" | "build", force = false): Promise<Record<string, unknown>> {
+    const path = `/projects/${encodeURIComponent(projectId)}/sources/index`
+    return action === "status"
+      ? this.request(path)
+      : this.request(path, { method: "POST", body: { force } })
+  }
+
+  async searchSources(projectId = "current", query: string, options: { topK?: number; preferPaths?: string[]; maxChars?: number } = {}): Promise<ApiSourceSearchResponse> {
     const json = await this.request(`/projects/${encodeURIComponent(projectId)}/sources/search`, {
       method: "POST",
       body: {
         query,
         topK: options.topK,
         preferPaths: options.preferPaths,
+        maxChars: options.maxChars,
       },
     })
     const results = Array.isArray(json.results) ? json.results : []

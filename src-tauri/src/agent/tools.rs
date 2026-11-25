@@ -37,6 +37,11 @@ const MAX_WORKSPACE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKSPACE_ROLLBACK_BYTES: u64 = 512 * 1024;
 const MAX_SOURCE_SEARCH_FILES: usize = 10_000;
 const MAX_SOURCE_SNIPPET_CHARS: usize = 1_600;
+// Character budget for raw-source evidence returned by one source.search.
+// The Agent runtime passes a budget scaled to the mode and model context.
+pub(crate) const DEFAULT_SOURCE_EVIDENCE_CHARS: usize = 24_000;
+const MIN_SOURCE_EVIDENCE_CHARS: usize = 4_000;
+const MAX_SOURCE_EVIDENCE_CHARS: usize = 160_000;
 // Raw sources are split into passages of about this many characters before
 // ranking, so a large document contributes its most relevant sections rather
 // than only its first keyword hit.
@@ -233,14 +238,20 @@ impl ToolRegistry for BuiltinToolRegistry {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    // `search_sources` walks the filesystem synchronously.
-                    // Keep it off Tokio worker threads so a large source tree
-                    // cannot stall unrelated Agent/API work.
-                    let references = tokio::task::spawn_blocking(move || {
-                        search_sources_with_preferred(&project_path, &query, top_k, &prefer_paths)
-                    })
-                    .await
-                    .map_err(|err| format!("source.search worker failed: {err}"))??;
+                    let max_chars = input
+                        .get("maxChars")
+                        .and_then(Value::as_u64)
+                        .map(|value| value as usize)
+                        .unwrap_or(DEFAULT_SOURCE_EVIDENCE_CHARS);
+                    let references = run_source_search(
+                        &project_path,
+                        &query,
+                        top_k,
+                        max_chars,
+                        prefer_paths,
+                        context.embedding_config.as_ref(),
+                    )
+                    .await?;
                     serde_json::to_value(references)
                         .map_err(|err| format!("Failed to serialize source.search result: {err}"))
                 }
@@ -491,7 +502,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional raw/sources paths to rank higher, such as the sources cited by matching wiki pages."
-                    }
+                    },
+                    "maxChars": { "type": "integer", "minimum": 4000, "maximum": 160000 }
                 },
                 "required": ["query"]
             })),
@@ -2532,6 +2544,42 @@ pub fn search_graph(
     Ok(refs)
 }
 
+/// Raw-source retrieval used by the Agent tool and the HTTP API: the
+/// pgvector passage index when it is enabled and covers the project,
+/// otherwise the keyword passage scan over `raw/sources`.
+pub async fn run_source_search(
+    project_path: &str,
+    query: &str,
+    top_k: usize,
+    max_chars: usize,
+    prefer_paths: Vec<String>,
+    embedding_config: Option<&SearchEmbeddingConfig>,
+) -> Result<Vec<AgentReference>, String> {
+    let max_chars = max_chars.clamp(MIN_SOURCE_EVIDENCE_CHARS, MAX_SOURCE_EVIDENCE_CHARS);
+    let options = crate::commands::source_index::SourceSearchOptions {
+        top_k,
+        max_chars,
+        prefer_paths: prefer_paths.clone(),
+    };
+    match crate::commands::source_index::hybrid_search(project_path, query, embedding_config, &options)
+        .await
+    {
+        Ok(Some(references)) if !references.is_empty() => return Ok(references),
+        Ok(_) => {}
+        Err(err) => eprintln!("[Agent] source index unavailable, using keyword passages: {err}"),
+    }
+    // `search_sources` walks the filesystem synchronously. Keep it off Tokio
+    // worker threads so a large source tree cannot stall unrelated work.
+    let project_path = project_path.to_string();
+    let query = query.to_string();
+    let keyword_top_k = (max_chars / MAX_SOURCE_SNIPPET_CHARS).clamp(top_k.clamp(1, 10), 10);
+    tokio::task::spawn_blocking(move || {
+        search_sources_with_preferred(&project_path, &query, keyword_top_k, &prefer_paths)
+    })
+    .await
+    .map_err(|err| format!("source.search worker failed: {err}"))?
+}
+
 #[cfg(test)]
 pub fn search_sources(
     project_path: &str,
@@ -2813,7 +2861,7 @@ pub fn linked_source_paths(project_path: &str, references: &[AgentReference]) ->
     resolved.into_iter().collect()
 }
 
-fn read_source_text(path: &Path) -> Option<String> {
+pub(crate) fn read_source_text(path: &Path) -> Option<String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -2865,7 +2913,7 @@ fn read_source_text(path: &Path) -> Option<String> {
 /// Split text into byte ranges of roughly `target_chars` characters, ending
 /// each passage at the nearest paragraph, line, sentence, or word boundary in
 /// its second half. Ranges always fall on UTF-8 character boundaries.
-fn split_source_passages(content: &str, target_chars: usize) -> Vec<(usize, usize)> {
+pub(crate) fn split_source_passages(content: &str, target_chars: usize) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = 0usize;
     let len = content.len();
@@ -2895,12 +2943,12 @@ fn split_source_passages(content: &str, target_chars: usize) -> Vec<(usize, usiz
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceTerm {
+pub(crate) struct SourceTerm {
     /// Stemmed ASCII word, matched against stemmed passage words.
-    word: Option<String>,
+    pub(crate) word: Option<String>,
     /// Lowercased literal, matched as a substring (CJK and other scripts
     /// without whitespace word boundaries).
-    literal: String,
+    pub(crate) literal: String,
 }
 
 impl SourceTerm {
@@ -2961,7 +3009,7 @@ fn related_source_stems(a: &str, b: &str) -> bool {
 
 /// Light English suffix stripping so "edicts"/"edict", "dynasties"/"dynasty"
 /// and "ruled"/"rule" match. Deliberately conservative.
-fn stem_source_word(word: &str) -> String {
+pub(crate) fn stem_source_word(word: &str) -> String {
     let w = word.to_ascii_lowercase();
     let n = w.len();
     if n > 4 && w.ends_with("ies") {
@@ -3000,7 +3048,7 @@ const SOURCE_STOPWORDS: &[&str] = &[
     "源文件",
 ];
 
-fn source_query_term_list(query: &str) -> Vec<SourceTerm> {
+pub(crate) fn source_query_term_list(query: &str) -> Vec<SourceTerm> {
     let mut seen = BTreeSet::new();
     query
         .split(|c: char| !c.is_alphanumeric())
@@ -3012,7 +3060,7 @@ fn source_query_term_list(query: &str) -> Vec<SourceTerm> {
         .collect()
 }
 
-fn safe_project_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_project_join(project_path: &str, rel: &str) -> Result<PathBuf, String> {
     let root = Path::new(project_path);
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
@@ -3060,7 +3108,7 @@ fn ensure_project_bound_path(project_path: &str, path: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn is_public_read_rel(rel: &str) -> bool {
+pub(crate) fn is_public_read_rel(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     if lower.split('/').any(|segment| segment.starts_with('.')) {
         return false;
@@ -3071,13 +3119,13 @@ fn is_public_read_rel(rel: &str) -> bool {
         || lower.starts_with("raw/sources/")
 }
 
-fn is_hidden_rel(rel: &str) -> bool {
+pub(crate) fn is_hidden_rel(rel: &str) -> bool {
     normalize_rel_path(rel)
         .split('/')
         .any(|segment| segment.starts_with('.'))
 }
 
-fn normalize_rel_path(path: &str) -> String {
+pub(crate) fn normalize_rel_path(path: &str) -> String {
     path.trim()
         .replace('\\', "/")
         .trim_start_matches('/')
@@ -3227,7 +3275,7 @@ fn collapse_markdown_preview(content: &str) -> String {
         .join(" ")
 }
 
-fn relative_to_project(project_path: &str, path: &Path) -> String {
+pub(crate) fn relative_to_project(project_path: &str, path: &Path) -> String {
     path.strip_prefix(project_path)
         .unwrap_or(path)
         .to_string_lossy()
@@ -3236,7 +3284,7 @@ fn relative_to_project(project_path: &str, path: &Path) -> String {
         .to_string()
 }
 
-fn trim_text(value: &str, max_chars: usize) -> String {
+pub(crate) fn trim_text(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         value.to_string()
     } else {

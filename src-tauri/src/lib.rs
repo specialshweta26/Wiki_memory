@@ -581,6 +581,15 @@ pub fn run() {
             if let Ok(dir) = app.path().app_data_dir() {
                 let store_path = dir.join("app-state.json");
                 eprintln!("[proxy] reading from {}", store_path.display());
+                let source_index = commands::source_index::read_config_from_store(&store_path);
+                eprintln!(
+                    "[SourceIndex] {}",
+                    match source_index.as_ref() {
+                        Some(cfg) if cfg.enabled => "enabled",
+                        _ => "disabled",
+                    }
+                );
+                commands::source_index::set_active_config(source_index);
                 if let Some(cfg) = proxy::read_proxy_config_from_store(&store_path) {
                     let summary = proxy::apply_proxy_env(&cfg);
                     eprintln!("[proxy] {summary}");
@@ -656,6 +665,12 @@ pub fn run() {
             commands::search::search_project,
             commands::search::embedding_fetch,
             commands::search::embedding_fetch_batch,
+            commands::source_index::source_index_set_config,
+            commands::source_index::source_index_test,
+            commands::source_index::source_index_status,
+            commands::source_index::source_index_document,
+            commands::source_index::source_index_project,
+            commands::source_index::source_index_remove,
             commands::search::get_page_links,
             commands::external_search::web_search,
             commands::external_search::anytxt_search,

@@ -1249,7 +1249,7 @@ pub(crate) async fn fetch_embedding_batch(
         }
     }
     let response = req
-        .json(&json!({ "model": cfg.model, "input": texts }))
+        .json(&openai_embedding_body(cfg, json!(texts)))
         .send()
         .await
         .map_err(|e| format!("Embedding batch request failed: {e}"))?;
@@ -1393,7 +1393,7 @@ async fn fetch_embedding_once(
     } else if is_doubao_multimodal {
         doubao_multimodal_embedding_body(&cfg.model, text)
     } else {
-        json!({ "model": cfg.model, "input": text })
+        openai_embedding_body(cfg, json!(text))
     };
     let resp = req
         .json(&body)
@@ -1686,6 +1686,20 @@ fn strip_google_api_key_query(endpoint: &str) -> String {
             })
             .unwrap_or_else(|| endpoint.to_string()),
     }
+}
+
+/// OpenAI-compatible `/embeddings` body. `dimensions` is only sent when the
+/// user sets an output dimensionality, because some compatible servers reject
+/// unknown fields; OpenAI's text-embedding-3 models honour it.
+fn openai_embedding_body(cfg: &SearchEmbeddingConfig, input: Value) -> Value {
+    let mut body = json!({ "model": cfg.model, "input": input });
+    if let Some(dim) = cfg
+        .output_dimensionality
+        .filter(|dim| dim.is_finite() && *dim >= 1.0)
+    {
+        body["dimensions"] = json!(dim.round() as u64);
+    }
+    body
 }
 
 fn google_embedding_body(model: &str, text: &str, output_dimensionality: Option<f64>) -> Value {

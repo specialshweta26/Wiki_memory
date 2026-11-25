@@ -1,0 +1,118 @@
+import { invoke } from "@tauri-apps/api/core"
+import { load } from "@tauri-apps/plugin-store"
+import { useWikiStore } from "@/stores/wiki-store"
+
+/**
+ * Raw-source passage index (Postgres + pgvector), see
+ * src-tauri/src/commands/source_index.rs. Each ingested source's full text
+ * is chunked, embedded and stored so chat can answer detailed questions
+ * from the original document instead of only the wiki summary.
+ */
+
+export const DEFAULT_SOURCE_INDEX_URL = "postgres://localhost/llm_wiki"
+const STORE_KEY = "sourceIndexConfig"
+
+export interface SourceIndexConfig {
+  enabled: boolean
+  postgresUrl: string
+}
+
+export interface SourceIndexStatus {
+  enabled: boolean
+  connected: boolean
+  documents: number
+  chunks: number
+  models: string[]
+  unindexedSources: string[]
+  error?: string
+}
+
+export interface SourceIndexOutcome {
+  sourcePath: string
+  status: "indexed" | "unchanged" | "empty" | "unsupported"
+  chunks: number
+}
+
+export interface SourceIndexSummary {
+  indexed: number
+  unchanged: number
+  skipped: number
+  removed: number
+  chunks: number
+  errors: string[]
+}
+
+export function defaultSourceIndexConfig(): SourceIndexConfig {
+  return { enabled: false, postgresUrl: DEFAULT_SOURCE_INDEX_URL }
+}
+
+export async function loadSourceIndexConfig(): Promise<SourceIndexConfig> {
+  const store = await load("app-state.json", { autoSave: true, defaults: {} })
+  const saved = await store.get<SourceIndexConfig>(STORE_KEY)
+  return { ...defaultSourceIndexConfig(), ...(saved ?? {}) }
+}
+
+/** Persist the config and apply it to the running backend immediately. */
+export async function saveSourceIndexConfig(config: SourceIndexConfig): Promise<void> {
+  const normalized = { enabled: config.enabled, postgresUrl: config.postgresUrl.trim() }
+  const store = await load("app-state.json", { autoSave: true, defaults: {} })
+  await store.set(STORE_KEY, normalized)
+  await store.save()
+  await invoke("source_index_set_config", { config: normalized })
+}
+
+export function testSourceIndexConnection(postgresUrl: string): Promise<string> {
+  return invoke<string>("source_index_test", { postgresUrl })
+}
+
+export function getSourceIndexStatus(projectPath: string): Promise<SourceIndexStatus> {
+  const model = useWikiStore.getState().embeddingConfig.model || null
+  return invoke<SourceIndexStatus>("source_index_status", { projectPath, embeddingModel: model })
+}
+
+function usableEmbeddingConfig() {
+  const cfg = useWikiStore.getState().embeddingConfig
+  return cfg.enabled && cfg.endpoint && cfg.model ? cfg : null
+}
+
+export function indexAllSources(projectPath: string, force = false): Promise<SourceIndexSummary> {
+  const cfg = usableEmbeddingConfig()
+  if (!cfg) return Promise.reject(new Error("Configure an embedding model in Settings → Embeddings first."))
+  return invoke<SourceIndexSummary>("source_index_project", { projectPath, cfg, force })
+}
+
+/**
+ * Index one source after ingest. Returns null when the index or embeddings
+ * are not configured; never throws, because indexing is an enhancement and
+ * must not fail an otherwise successful ingest.
+ */
+export async function indexSourceAfterIngest(
+  projectPath: string,
+  sourcePath: string,
+): Promise<SourceIndexOutcome | { error: string } | null> {
+  const cfg = usableEmbeddingConfig()
+  if (!cfg) return null
+  let config: SourceIndexConfig
+  try {
+    config = await loadSourceIndexConfig()
+  } catch {
+    return null
+  }
+  if (!config.enabled || !config.postgresUrl.trim()) return null
+  try {
+    return await invoke<SourceIndexOutcome>("source_index_document", { projectPath, sourcePath, cfg })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn(`[source-index] indexing failed for "${sourcePath}": ${message}`)
+    return { error: message }
+  }
+}
+
+/** Remove a deleted source's chunks. Never throws. */
+export async function removeSourceFromIndex(projectPath: string, sourcePath: string): Promise<void> {
+  try {
+    await invoke("source_index_remove", { projectPath, sourcePath })
+  } catch (err) {
+    console.warn(`[source-index] remove failed for "${sourcePath}":`, err instanceof Error ? err.message : err)
+  }
+}

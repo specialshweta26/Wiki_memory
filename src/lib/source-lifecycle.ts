@@ -41,6 +41,7 @@ import type { SourceWatchConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { preprocessSourceFiles } from "@/lib/source-preprocess"
 import { moveParsedMarkdown, removeParsedMarkdown } from "@/lib/parsed-source-output"
+import { removeSourceFromIndex } from "@/lib/source-index"
 
 export const INGESTABLE_SOURCE_EXTENSIONS = new Set([
   "md",
@@ -490,6 +491,7 @@ export async function deleteSourceFiles(
   }
 
   for (const info of sourceInfos) {
+    await removeSourceFromIndex(pp, info.source)
     await removeParsedMarkdown(pp, info.source)
     try {
       await deleteFile(`${pp}/raw/sources/.cache/${info.fileName}.txt`)

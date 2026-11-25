@@ -135,8 +135,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             items: { type: "string" },
             description: "Optional raw/sources file paths to rank higher.",
           },
+          max_chars: {
+            type: "number",
+            description: "Total characters of source text to return (4,000-160,000). Use 40,000+ for detailed answers. Defaults to 24,000.",
+          },
         },
         required: ["query"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "llm_wiki_source_index",
+      description: "Check or rebuild the project's raw-source passage index (Postgres + pgvector embeddings) that powers llm_wiki_search_sources. action 'status' reports indexed documents, chunks and unindexed files; 'build' indexes new or changed sources (force re-embeds everything).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          action: { type: "string", enum: ["status", "build"], description: "Defaults to status." },
+          force: { type: "boolean", description: "With build: re-embed every source. Defaults to false." },
+        },
         additionalProperties: false,
       },
     },
@@ -295,8 +312,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const search = await client.searchSources(scope.id, query, {
           topK: numberArg(args.top_k),
           preferPaths: stringArrayArg(args.prefer_paths),
+          maxChars: numberArg(args.max_chars),
         })
         return textResult(withActiveProject(formatSourcePassages(query, search.results), scope.project, scope.id))
+      }
+      case "llm_wiki_source_index": {
+        await assertMcpEnabled()
+        const scope = await resolveProjectScope(args)
+        const action = enumArg(args.action, ["status", "build"] as const, "status")
+        const result = await client.sourceIndex(scope.id, action, boolArg(args.force, false))
+        return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
       }
       case "llm_wiki_chat": {
         await assertMcpEnabled()

@@ -10,6 +10,7 @@ const MAX_OVERVIEW_CHARS: usize = 8_000;
 const MAX_SCHEMA_CHARS: usize = 6_000;
 const MAX_HISTORY_CHARS: usize = 12_000;
 const MAX_REFERENCE_CHARS: usize = 24_000;
+const MAX_SOURCE_REFERENCE_CHARS: usize = 200_000;
 const MAX_SKILL_CHARS: usize = 18_000;
 const MAX_AUTO_SKILL_INDEX_CHARS: usize = 12_000;
 const MAX_AUTO_SKILLS: usize = 48;
@@ -260,7 +261,18 @@ fn build_user_context(input: AgentContextInput<'_>) -> String {
                 }
             }
         }
-        out.push_str(&trim_chars(&rendered, MAX_REFERENCE_CHARS));
+        // Raw-source evidence is budgeted by the runtime per mode and model
+        // context; let the reference block grow to hold it instead of
+        // truncating it to the fixed wiki-reference allowance.
+        let source_chars: usize = input
+            .references
+            .iter()
+            .filter(|reference| reference.kind == "source")
+            .filter_map(|reference| reference.snippet.as_deref())
+            .map(|snippet| snippet.chars().count() + 200)
+            .sum();
+        let reference_cap = MAX_REFERENCE_CHARS + source_chars.min(MAX_SOURCE_REFERENCE_CHARS);
+        out.push_str(&trim_chars(&rendered, reference_cap));
         out.push('\n');
     }
 

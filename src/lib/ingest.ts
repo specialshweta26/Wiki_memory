@@ -908,6 +908,10 @@ async function autoIngestImpl(
         )
       }
       await injectDocumentMetadata(sp, `${pp}/${sourceSummaryPath}`, sourceContent)
+      // Index the full source text for passage retrieval. Unchanged sources
+      // are skipped by content hash, so this only embeds sources that were
+      // ingested before the index existed.
+      await indexSourcePassages(pp, sp, activityId)
       activity.updateItem(activityId, {
         status: "done",
         detail: `Skipped (unchanged) — ${cachedFiles.length} files from previous ingest`,
@@ -1597,6 +1601,11 @@ async function autoIngestImpl(
     }
   }
 
+  // ── Step 7: Index the full source text for passage retrieval ──
+  if (!signal?.aborted) {
+    await indexSourcePassages(pp, sp, activityId)
+  }
+
   const baseDetail = writtenPaths.length > 0
     ? `${writtenPaths.length} files written${reviewItems.length > 0 ? `, ${reviewItems.length} review item(s)` : ""}`
     : "No files generated"
@@ -2029,6 +2038,17 @@ async function matchingRawSourceIdentitiesForBasename(
 
   visit(nodes)
   return matches
+}
+
+async function indexSourcePassages(projectPath: string, sourcePath: string, activityId: string): Promise<void> {
+  const { indexSourceAfterIngest } = await import("@/lib/source-index")
+  useActivityStore.getState().updateItem(activityId, { detail: "Indexing source passages..." })
+  const outcome = await indexSourceAfterIngest(projectPath, sourcePath)
+  if (outcome && "error" in outcome) {
+    console.warn(`[ingest] source passage index skipped: ${outcome.error}`)
+  } else if (outcome) {
+    console.log(`[ingest] source passage index: ${outcome.status} (${outcome.chunks} chunks)`)
+  }
 }
 
 const MAX_OFFICE_METADATA_BYTES = 50 * 1024 * 1024

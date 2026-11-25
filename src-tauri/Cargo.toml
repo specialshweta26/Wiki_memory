@@ -67,6 +67,8 @@ sha2 = "0.10"
 md-5 = "0.10"
 notify = "8"
 walkdir = "2"
+# Raw-source passage index in Postgres + pgvector (see commands/source_index.rs).
+tokio-postgres = "0.7"
 epub = "2.1.5"
 mobi = "0.8"
 html2text = { version = "0.17.1", default-features = false, features = ["xml"] }
