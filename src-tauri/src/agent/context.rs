@@ -71,6 +71,7 @@ fn build_system_context(
         "You are the LLM Wiki backend Agent.",
         "Answer using the current project context, available tools, and cited references.",
         "If evidence is insufficient, say what is missing instead of inventing facts.",
+        "Read every retrieved snippet, including [source] passages from the original documents, before concluding that a fact is not stated. When a snippet states a name, owner, author, date, or version, quote it exactly and cite its path. Never guess names or dates, and never present a wiki page's created/updated date as the document's date.",
         "When using references, mention the relevant page paths naturally.",
         "Do not claim that internet or local-source search is unavailable when those tools are enabled; use the provided tool context and tool hints.",
     ]

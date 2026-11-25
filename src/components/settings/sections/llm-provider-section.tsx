@@ -11,6 +11,7 @@ import { ContextSizeSelector } from "../context-size-selector"
 import { disabledLlmConfig, resolveConfig } from "../preset-resolver"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
+import { fetchProviderModels, supportsModelDiscovery } from "@/lib/provider-models"
 import { testLlmConnection, testLlmFunction, type ProviderTestResult } from "@/lib/connection-tests"
 import { projectLlmProfile, resolveProjectLlmConfig } from "@/lib/llm-task-routing"
 import { saveProjectLlmOverride } from "@/lib/project-store"
@@ -726,6 +727,11 @@ function PresetRow({
               suggestions={preset.suggestedModels ?? []}
               placeholder={preset.defaultModel ?? "e.g. gpt-4o"}
               onChange={(v) => onChange({ model: v })}
+              loadModels={
+                supportsModelDiscovery(preset.provider)
+                  ? () => fetchProviderModels({ provider: preset.provider, baseUrl, apiKey })
+                  : undefined
+              }
             />
           </div>
 
@@ -1043,6 +1049,8 @@ interface ModelPickerProps {
   suggestions: string[]
   placeholder: string
   onChange: (value: string) => void
+  /** Fetch the provider's live model list (OpenAI and OpenAI-compatible). */
+  loadModels?: () => Promise<string[]>
 }
 
 /**
@@ -1055,10 +1063,24 @@ interface ModelPickerProps {
  * model is active without reading the text field. Presets with no
  * `suggestedModels` render the input alone.
  */
-function ModelPicker({ value, suggestions, placeholder, onChange }: ModelPickerProps) {
+function ModelPicker({ value, suggestions, placeholder, onChange, loadModels }: ModelPickerProps) {
   const { t } = useTranslation()
+  const [loaded, setLoaded] = useState<string[] | null>(null)
+  const [loadState, setLoadState] = useState<{ kind: "idle" | "loading" } | { kind: "error"; message: string }>({ kind: "idle" })
   const hasSuggestions = suggestions.length > 0
   const isCustom = hasSuggestions && value.length > 0 && !suggestions.includes(value)
+
+  async function handleLoad() {
+    if (!loadModels) return
+    setLoadState({ kind: "loading" })
+    try {
+      const models = await loadModels()
+      setLoaded(models)
+      setLoadState({ kind: "idle" })
+    } catch (e) {
+      setLoadState({ kind: "error", message: e instanceof Error ? e.message : String(e) })
+    }
+  }
 
   return (
     <div className="space-y-2">
@@ -1096,6 +1118,40 @@ function ModelPicker({ value, suggestions, placeholder, onChange }: ModelPickerP
               ? t("settings.sections.llm.customModelBadge", { model: value })
               : t("settings.sections.llm.customModel")}
           </button>
+        </div>
+      )}
+      {loadModels && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleLoad}
+            disabled={loadState.kind === "loading"}
+            className="rounded-md border px-2 py-0.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-60"
+          >
+            {loadState.kind === "loading"
+              ? t("settings.sections.llm.loadingModels", "Loading models…")
+              : loaded
+                ? t("settings.sections.llm.reloadModels", "Reload models from provider")
+                : t("settings.sections.llm.loadModels", "Load models from provider")}
+          </button>
+          {loaded && (
+            <select
+              aria-label={t("settings.sections.llm.providerModels", "Models available to this API key")}
+              value={loaded.includes(value) ? value : ""}
+              onChange={(e) => e.target.value && onChange(e.target.value)}
+              className="h-7 min-w-48 rounded-md border bg-background px-2 text-xs font-mono"
+            >
+              <option value="">
+                {t("settings.sections.llm.pickProviderModel", "Choose one of {{count}} models…", { count: loaded.length })}
+              </option>
+              {loaded.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          )}
+          {loadState.kind === "error" && (
+            <span className="text-xs text-destructive">{loadState.message}</span>
+          )}
         </div>
       )}
       <Input

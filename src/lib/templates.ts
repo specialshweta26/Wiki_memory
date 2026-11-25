@@ -35,9 +35,12 @@ updated: YYYY-MM-DD
 ---
 \`\`\`
 
-Source pages also include:
+Source pages also include (copy values exactly as the source states them; omit unknown fields):
 \`\`\`yaml
 authors: []
+owner: ""
+document_date: YYYY-MM-DD
+version: ""
 year: YYYY
 url: ""
 venue: ""

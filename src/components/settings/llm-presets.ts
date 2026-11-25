@@ -119,20 +119,21 @@ export const LLM_PRESETS: LlmPreset[] = [
     label: "OpenAI (GPT)",
     hint: "Official OpenAI API",
     provider: "openai",
-    defaultModel: "gpt-4o",
-    // Current public GPT models on api.openai.com. Reasoning models and
-    // the 4.1 family are both exposed under the chat/completions route.
+    defaultModel: "gpt-5-mini",
+    // A short starting list. The settings picker's "Load models from
+    // provider" button fetches the live list for the user's API key, so new
+    // OpenAI releases appear without editing this file.
     suggestedModels: [
-      "gpt-4o",
-      "gpt-4o-mini",
+      "gpt-5.2",
+      "gpt-5.1",
+      "gpt-5",
+      "gpt-5-mini",
+      "gpt-5-nano",
       "gpt-4.1",
       "gpt-4.1-mini",
-      "gpt-4.1-nano",
+      "gpt-4o",
       "o3",
-      "o3-mini",
-      "o1",
-      "o1-mini",
-      "gpt-4-turbo",
+      "o4-mini",
     ],
     suggestedContextSize: 128000,
   },

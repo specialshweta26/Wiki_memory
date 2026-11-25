@@ -380,6 +380,9 @@ fn handle_request(
         (&Method::Post, ["projects", project_id, "sources", "rescan"]) => {
             handle_rescan(app, project_id)
         }
+        (&Method::Post, ["projects", project_id, "sources", "search"]) => {
+            handle_source_search(app, project_id, body)
+        }
         (&Method::Post, ["projects", project_id, "pages", "embed"]) => {
             handle_embed_page(app, project_id, body)
         }
@@ -1822,6 +1825,15 @@ struct SearchRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SourceSearchRequest {
+    query: String,
+    top_k: Option<usize>,
+    #[serde(default)]
+    prefer_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EmbedPageRequest {
     path: String,
     #[serde(default)]
@@ -2890,6 +2902,39 @@ fn invalidate_graph_cache(project_path: &str) {
         if let Ok(mut cache) = cache.lock() {
             cache.remove(project_path);
         }
+    }
+}
+
+/// Ranked full-text passage search over a project's raw/sources documents.
+/// Wiki pages are summaries; this exposes the original text so API and MCP
+/// clients can answer detailed questions and cite the source document.
+fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: SourceSearchRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
+    let prefer_paths: Vec<String> = req.prefer_paths.into_iter().take(32).collect();
+    match agent::tools::search_sources_with_preferred(
+        &project.path,
+        &req.query,
+        top_k,
+        &prefer_paths,
+    ) {
+        Ok(results) => ok(json!({
+            "ok": true,
+            "projectId": project.id,
+            "note": "Results are ranked passages from the full extracted text of files under raw/sources. Several passages may come from the same file.",
+            "results": results,
+        })),
+        Err(e) => err(500, e),
     }
 }
 

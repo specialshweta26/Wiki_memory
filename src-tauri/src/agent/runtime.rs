@@ -762,7 +762,10 @@ impl AgentRuntime {
             ));
         }
 
-        if should_include_sources {
+        let auto_source_search = !should_include_sources
+            && should_search_wiki
+            && self.should_pair_source_search(&request, &permission_policy);
+        if should_include_sources || auto_source_search {
             check_cancel(cancellation.as_ref())?;
             permission_policy.require(AgentCapability::ReadSource)?;
             let source_query = planned_queries
@@ -787,13 +790,16 @@ impl AgentRuntime {
             match execute_tool_with_cancellation(
                 tool_registry.execute(
                     "source.search",
-                    serde_json::json!({
-                        "query": source_query,
-                        "topK": request
-                            .top_k
-                            .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
-                            .clamp(1, MAX_CHAT_SEARCH_RESULTS)
-                    }),
+                    self.with_linked_source_paths(
+                        serde_json::json!({
+                            "query": source_query,
+                            "topK": request
+                                .top_k
+                                .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
+                                .clamp(1, MAX_CHAT_SEARCH_RESULTS)
+                        }),
+                        &references,
+                    ),
                     self.tool_context(),
                 ),
                 cancellation.as_ref(),
@@ -1796,7 +1802,45 @@ impl AgentRuntime {
                     }),
                 });
             }
+            let ran_wiki_search = action.tool.as_deref() == Some("wiki.search")
+                && !observation.summary.starts_with("failed")
+                && !observation.summary.starts_with("rejected");
             observations.push(observation);
+            if ran_wiki_search && self.should_pair_source_search(request, &permission_policy) {
+                // Wiki pages are summaries; pair every wiki lookup with a
+                // ranked raw-source passage search for the same query so
+                // detailed questions can be answered from the original
+                // documents. It does not count against the retrieval budget.
+                let source_action = AgentLoopAction {
+                    tool: Some("source.search".to_string()),
+                    ..action.clone()
+                };
+                if let Ok(input) =
+                    self.agent_loop_tool_input(request, "source.search", &source_action)
+                {
+                    if executed_retrievals.insert(retrieval_signature(
+                        "source.search",
+                        &input,
+                        request.retrieval_mode,
+                    )) {
+                        let source_observation = self
+                            .execute_agent_loop_tool(
+                                request,
+                                &source_action,
+                                &permission_policy,
+                                &tool_registry,
+                                &skills,
+                                &mut references,
+                                &mut tool_events,
+                                &mut events,
+                                &event_sink,
+                                cancellation,
+                            )
+                            .await?;
+                        observations.push(source_observation);
+                    }
+                }
+            }
             if retrieval_tool && request.retrieval_mode == AgentRetrievalMode::Smart {
                 let evidence_count_after = smart_evidence_count(&references);
                 let latest = observations.last().expect("observation was just appended");
@@ -1855,6 +1899,31 @@ impl AgentRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Whether a wiki lookup should be paired with a raw-source passage
+    /// search. Faithful mode already searches sources directly.
+    fn should_pair_source_search(
+        &self,
+        request: &AgentChatRequest,
+        permission_policy: &PermissionPolicy,
+    ) -> bool {
+        request.tools.wiki
+            && request.retrieval_mode != AgentRetrievalMode::Faithful
+            && permission_policy.allows(AgentCapability::ReadSource)
+            && Path::new(&self.project_path).join("raw").join("sources").is_dir()
+    }
+
+    /// Add `preferPaths` (raw files cited by already-retrieved wiki pages) to a
+    /// source.search input so those documents rank higher.
+    fn with_linked_source_paths(&self, mut input: Value, references: &[AgentReference]) -> Value {
+        let linked = tools::linked_source_paths(&self.project_path, references);
+        if !linked.is_empty() {
+            if let Some(object) = input.as_object_mut() {
+                object.insert("preferPaths".to_string(), serde_json::json!(linked));
+            }
+        }
+        input
+    }
+
     async fn execute_agent_loop_tool(
         &self,
         request: &AgentChatRequest,
@@ -1884,6 +1953,9 @@ impl AgentRuntime {
         };
 
         let input = match self.agent_loop_tool_input(request, tool, action) {
+            Ok(input) if tool == "source.search" => {
+                self.with_linked_source_paths(input, references)
+            }
             Ok(input) => input,
             Err(err) => {
                 return Ok(record_loop_tool_rejection(
@@ -2882,9 +2954,23 @@ fn retrieval_signature(tool: &str, input: &Value, mode: AgentRetrievalMode) -> S
 fn smart_evidence_count(references: &[AgentReference]) -> usize {
     references
         .iter()
-        .map(|reference| format!("{}:{}", reference.kind, reference.path))
+        .map(reference_identity)
         .collect::<BTreeSet<_>>()
         .len()
+}
+
+/// Raw-source references are ranked passages, so several can come from one
+/// file; their titles carry the passage ordinal and keep them distinct.
+fn reference_identity(reference: &AgentReference) -> String {
+    if reference.kind == "source" {
+        format!("{}:{}#{}", reference.kind, reference.path, reference.title)
+    } else {
+        format!("{}:{}", reference.kind, reference.path)
+    }
+}
+
+fn same_reference(a: &AgentReference, b: &AgentReference) -> bool {
+    reference_identity(a) == reference_identity(b)
 }
 
 fn retrieval_added_evidence(
@@ -3029,7 +3115,7 @@ fn build_agent_loop_user(
         } else {
             out.push_str("- wiki.search: retrieve wiki pages for factual or topical questions.\n");
             out.push_str("- wiki.read_page: read a specific wiki markdown page by path.\n");
-            out.push_str("- source.search: search raw source snippets.\n");
+            out.push_str("- source.search: search the full text of raw source documents and return ranked passages. Wiki pages are condensed summaries, so use source.search for specifics, quotes, figures, and details. A source.search for the same query runs automatically after each wiki.search.\n");
             out.push_str("- graph.search: retrieve relationships, neighbors, backlinks, dependencies, and connections between entities. Prefer it for relational questions and query with concise entity or concept names.\n");
             out.push_str(
                 "- wiki.write_page: create a wiki markdown page when explicitly requested.\n",
@@ -3458,7 +3544,7 @@ fn push_unique_reference(
 ) -> bool {
     if references
         .iter()
-        .any(|existing| existing.kind == reference.kind && existing.path == reference.path)
+        .any(|existing| same_reference(existing, &reference))
     {
         return false;
     }
@@ -4422,6 +4508,73 @@ mod tests {
             .tool_events
             .iter()
             .any(|event| event.tool == "source.search"));
+    }
+
+    #[tokio::test]
+    async fn wiki_search_is_paired_with_raw_source_passages() {
+        let project = temp_project("paired-source");
+        let source_dir = project.join("raw").join("sources");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(
+            project.join("wiki").join("concepts").join("ashoka.md"),
+            "---\ntitle: Ashoka\nsources: [\"history.txt\"]\n---\n# Ashoka\n\nMauryan emperor who spread Dhamma.",
+        )
+        .unwrap();
+        fs::write(
+            source_dir.join("history.txt"),
+            "Ashoka's Dhamma edicts urged tolerance and non-violence across the empire.",
+        )
+        .unwrap();
+
+        let runtime = AgentRuntime::new(
+            "project-1",
+            project.to_string_lossy(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "ashoka dhamma".to_string(),
+                mode: AgentMode::Standard,
+                tools: AgentToolOptions {
+                    wiki: true,
+                    web: false,
+                    anytxt: false,
+                },
+                top_k: Some(3),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(response.references.iter().any(|r| r.kind == "wiki"));
+        let source = response
+            .references
+            .iter()
+            .find(|r| r.kind == "source")
+            .expect("raw source passage should be retrieved alongside wiki pages");
+        assert_eq!(source.path, "raw/sources/history.txt");
+        assert!(source.snippet.as_deref().unwrap().contains("non-violence"));
+    }
+
+    #[test]
+    fn source_passages_from_one_file_are_distinct_references() {
+        let passage = |title: &str| AgentReference {
+            title: title.to_string(),
+            path: "raw/sources/book.pdf".to_string(),
+            kind: "source".to_string(),
+            snippet: None,
+            score: None,
+            knowledge_context: None,
+        };
+        let mut references = Vec::new();
+        let mut events = Vec::new();
+        assert!(push_unique_reference(&mut references, &mut events, &None, passage("book.pdf (passage 1/9)")));
+        assert!(push_unique_reference(&mut references, &mut events, &None, passage("book.pdf (passage 4/9)")));
+        assert!(!push_unique_reference(&mut references, &mut events, &None, passage("book.pdf (passage 4/9)")));
+        assert_eq!(smart_evidence_count(&references), 2);
     }
 
     #[tokio::test]

@@ -36,7 +36,15 @@ const MAX_WORKSPACE_WRITE_BYTES: usize = 2 * 1024 * 1024;
 // artifact cannot multiply IPC and in-memory chat costs merely to enable Undo.
 const MAX_WORKSPACE_ROLLBACK_BYTES: u64 = 512 * 1024;
 const MAX_SOURCE_SEARCH_FILES: usize = 10_000;
-const MAX_SOURCE_SNIPPET_CHARS: usize = 500;
+const MAX_SOURCE_SNIPPET_CHARS: usize = 1_600;
+// Raw sources are split into passages of about this many characters before
+// ranking, so a large document contributes its most relevant sections rather
+// than only its first keyword hit.
+const SOURCE_PASSAGE_TARGET_CHARS: usize = 1_400;
+// Bound total extracted text scanned per source.search call.
+const MAX_SOURCE_SEARCH_BYTES: usize = 256 * 1024 * 1024;
+// Score multiplier for passages from raw files cited by matching wiki pages.
+const SOURCE_PREFERRED_BOOST: f64 = 1.5;
 const MAX_GRAPH_SEARCH_FILES: usize = 10_000;
 const MAX_KNOWLEDGE_CONTEXT_ITEMS: usize = 20;
 const WEB_SEARCH_TIMEOUT_SECS: u64 = 30;
@@ -213,11 +221,23 @@ impl ToolRegistry for BuiltinToolRegistry {
                     let query = tool_query(&input, "source.search")?.to_string();
                     let project_path = context.project_path.to_string();
                     let top_k = tool_top_k(&input);
+                    let prefer_paths = input
+                        .get("preferPaths")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .take(32)
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     // `search_sources` walks the filesystem synchronously.
                     // Keep it off Tokio worker threads so a large source tree
                     // cannot stall unrelated Agent/API work.
                     let references = tokio::task::spawn_blocking(move || {
-                        search_sources(&project_path, &query, top_k)
+                        search_sources_with_preferred(&project_path, &query, top_k, &prefer_paths)
                     })
                     .await
                     .map_err(|err| format!("source.search worker failed: {err}"))??;
@@ -459,14 +479,19 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "source.search".to_string(),
             description:
-                "Search raw source files stored under raw/sources for exact keyword snippets."
+                "Search the full text of raw source files under raw/sources and return the most relevant ranked passages. Use it for detailed facts, quotes, and specifics that the summarized wiki pages may omit."
                     .to_string(),
             effects: vec![ToolEffect::Read],
             parameters: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 },
+                    "preferPaths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional raw/sources paths to rank higher, such as the sources cited by matching wiki pages."
+                    }
                 },
                 "required": ["query"]
             })),
@@ -2507,10 +2532,32 @@ pub fn search_graph(
     Ok(refs)
 }
 
+#[cfg(test)]
 pub fn search_sources(
     project_path: &str,
     query: &str,
     top_k: usize,
+) -> Result<Vec<AgentReference>, String> {
+    search_sources_with_preferred(project_path, query, top_k, &[])
+}
+
+/// Ranked passage retrieval over raw sources.
+///
+/// Raw sources are often far larger than the wiki pages generated from them
+/// (a textbook PDF can extract to hundreds of KB while its wiki summary is a
+/// few KB), so returning one leading snippet per file loses most of the
+/// detail users ask about. Instead every source is split into passages of
+/// roughly `SOURCE_PASSAGE_TARGET_CHARS`, passages are scored with BM25 over
+/// the query's content words, and the best passages across all files are
+/// returned. `preferred_paths` (project-relative, usually the raw files a
+/// matching wiki page lists in its `sources:` frontmatter) receive a score
+/// boost so answers drill down into the documents the wiki already
+/// associates with the topic.
+pub fn search_sources_with_preferred(
+    project_path: &str,
+    query: &str,
+    top_k: usize,
+    preferred_paths: &[String],
 ) -> Result<Vec<AgentReference>, String> {
     let query = query.trim();
     if query.is_empty() {
@@ -2521,8 +2568,46 @@ pub fn search_sources(
         return Ok(Vec::new());
     }
     let lower_query = query.to_lowercase();
-    let query_terms = source_query_terms(&lower_query);
-    let mut refs = Vec::new();
+    let mut terms = source_query_term_list(&lower_query);
+    if terms.is_empty() {
+        // Every word was a stopword or too short; fall back to the literal
+        // query so exact lookups such as "AI" still work.
+        let literal = lower_query.trim().to_string();
+        if literal.is_empty() {
+            return Ok(Vec::new());
+        }
+        terms.push(SourceTerm::new(&literal));
+    }
+    let phrase = {
+        let collapsed = lower_query.split_whitespace().collect::<Vec<_>>().join(" ");
+        (terms.len() >= 2 && collapsed.chars().count() >= 4).then_some(collapsed)
+    };
+    let preferred: BTreeSet<String> = preferred_paths
+        .iter()
+        .map(|path| normalize_rel_path(path).to_lowercase())
+        .collect();
+
+    struct Passage {
+        file: usize,
+        start: usize,
+        end: usize,
+        ordinal: usize,
+        tf: Vec<f64>,
+        len: usize,
+        phrase: bool,
+    }
+    struct MatchedFile {
+        rel: String,
+        title: String,
+        content: String,
+        passage_count: usize,
+    }
+
+    let mut files: Vec<MatchedFile> = Vec::new();
+    let mut passages: Vec<Passage> = Vec::new();
+    let mut total_passages = 0usize;
+    let mut total_len = 0usize;
+    let mut scanned_bytes = 0usize;
     let mut seen_files = 0usize;
     for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
         if !entry.file_type().is_file() {
@@ -2539,112 +2624,391 @@ pub fn search_sources(
             );
             break;
         }
-        let Some(ext) = entry
-            .path()
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-        else {
+        let Some(content) = read_source_text(entry.path()) else {
             continue;
         };
-        let content = if matches!(
-            ext.as_str(),
-            "md" | "markdown"
-                | "org"
-                | "txt"
-                | "json"
-                | "csv"
-                | "tsv"
-                | "yaml"
-                | "yml"
-                | "xml"
-                | "html"
-        ) {
-            let Ok(content) = fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            content
-        } else if matches!(
-            ext.as_str(),
-            "pdf"
-                | "doc"
-                | "docx"
-                | "docm"
-                | "ppt"
-                | "pps"
-                | "pot"
-                | "pptx"
-                | "pptm"
-                | "ppsx"
-                | "ppsm"
-                | "xls"
-                | "xlsx"
-                | "xlsm"
-                | "xlsb"
-                | "odt"
-                | "ods"
-                | "odp"
-                | "rtf"
-                | "epub"
-                | "mobi"
-        ) {
-            let Some(content) = crate::commands::fs::read_preprocessed_cache(entry.path()) else {
-                continue;
-            };
-            content
-        } else {
-            continue;
-        };
-        let lower = content.to_lowercase();
-        let matched = std::iter::once(lower_query.as_str())
-            .chain(query_terms.iter().map(String::as_str))
-            .find_map(|term| lower.find(term).map(|idx| (idx, term.len())));
-        let Some((byte_idx, _matched_len)) = matched else {
-            continue;
-        };
-        refs.push(AgentReference {
-            title: entry
-                .path()
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&rel)
-                .to_string(),
-            path: rel,
-            kind: "source".to_string(),
-            snippet: Some(snippet_around_byte(
-                &content,
-                byte_idx,
-                MAX_SOURCE_SNIPPET_CHARS,
-            )),
-            score: None,
-            knowledge_context: None,
-        });
-        if refs.len() >= top_k.clamp(1, 10) {
+        scanned_bytes += content.len();
+        if scanned_bytes > MAX_SOURCE_SEARCH_BYTES {
+            eprintln!(
+                "[Agent] source.search stopped after scanning {MAX_SOURCE_SEARCH_BYTES} bytes in {project_path}"
+            );
             break;
         }
+        let ranges = split_source_passages(&content, SOURCE_PASSAGE_TARGET_CHARS);
+        let file_index = files.len();
+        let mut matched_any = false;
+        for (ordinal, (start, end)) in ranges.iter().copied().enumerate() {
+            let lower = content[start..end].to_lowercase();
+            let (tf, len) = source_term_frequencies(&lower, &terms);
+            total_passages += 1;
+            total_len += len;
+            if tf.iter().all(|count| *count <= 0.0) {
+                continue;
+            }
+            let phrase_hit = phrase.as_deref().is_some_and(|phrase| {
+                lower
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(phrase)
+            });
+            passages.push(Passage {
+                file: file_index,
+                start,
+                end,
+                ordinal,
+                tf,
+                len,
+                phrase: phrase_hit,
+            });
+            matched_any = true;
+        }
+        if matched_any {
+            files.push(MatchedFile {
+                title: entry
+                    .path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rel)
+                    .to_string(),
+                rel,
+                content,
+                passage_count: ranges.len(),
+            });
+        }
     }
+    if passages.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // BM25 (k1=1.2, b=0.75) over all scanned passages, with bonuses for
+    // covering more distinct query terms, containing the exact phrase, and
+    // coming from a wiki-linked source file.
+    let n = total_passages.max(1) as f64;
+    let avg_len = (total_len as f64 / n).max(1.0);
+    let idf: Vec<f64> = (0..terms.len())
+        .map(|i| {
+            let df = passages.iter().filter(|p| p.tf[i] > 0.0).count() as f64;
+            (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+        })
+        .collect();
+    let mut scored: Vec<(f64, usize)> = passages
+        .iter()
+        .enumerate()
+        .map(|(index, passage)| {
+            let norm = 1.2 * (0.25 + 0.75 * passage.len.max(1) as f64 / avg_len);
+            let mut score = 0.0;
+            let mut covered = 0usize;
+            for (i, tf) in passage.tf.iter().enumerate() {
+                if *tf <= 0.0 {
+                    continue;
+                }
+                covered += 1;
+                let tf = *tf;
+                score += idf[i] * tf * 2.2 / (tf + norm);
+            }
+            score *= 1.0 + covered as f64 / terms.len() as f64;
+            if passage.phrase {
+                score *= 1.5;
+            }
+            if preferred.contains(&files[passage.file].rel.to_lowercase()) {
+                score *= SOURCE_PREFERRED_BOOST;
+            }
+            (score, index)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let limit = top_k.clamp(1, 10);
+    let refs = scored
+        .into_iter()
+        .take(limit)
+        .map(|(score, index)| {
+            let passage = &passages[index];
+            let file = &files[passage.file];
+            let title = if file.passage_count > 1 {
+                format!(
+                    "{} (passage {}/{})",
+                    file.title,
+                    passage.ordinal + 1,
+                    file.passage_count
+                )
+            } else {
+                file.title.clone()
+            };
+            AgentReference {
+                title,
+                path: file.rel.clone(),
+                kind: "source".to_string(),
+                snippet: Some(trim_text(
+                    file.content[passage.start..passage.end].trim(),
+                    MAX_SOURCE_SNIPPET_CHARS,
+                )),
+                score: Some((score * 1000.0).round() / 1000.0),
+                knowledge_context: None,
+            }
+        })
+        .collect();
     Ok(refs)
 }
 
-fn source_query_terms(query: &str) -> Vec<String> {
+/// Raw files the given wiki references cite in their `sources:` frontmatter,
+/// resolved to existing project-relative paths under `raw/sources/`.
+pub fn linked_source_paths(project_path: &str, references: &[AgentReference]) -> Vec<String> {
+    let root = Path::new(project_path).join("raw").join("sources");
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for reference in references.iter().filter(|r| r.kind == "wiki").take(8) {
+        let Ok(content) = read_wiki_page(project_path, &reference.path) else {
+            continue;
+        };
+        names.extend(extract_frontmatter_list(&content, "sources"));
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut resolved = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
+    for name in names {
+        let rel = normalize_rel_path(&name);
+        let candidate = if rel.to_lowercase().starts_with("raw/sources/") {
+            rel.clone()
+        } else {
+            format!("raw/sources/{}", rel.trim_start_matches('/'))
+        };
+        if is_public_read_rel(&candidate)
+            && safe_project_join(project_path, &candidate).is_ok_and(|path| path.is_file())
+        {
+            resolved.insert(candidate);
+        } else if let Some(file_name) = Path::new(&rel).file_name().and_then(|s| s.to_str()) {
+            unresolved.insert(file_name.to_lowercase());
+        }
+    }
+    if !unresolved.is_empty() {
+        // Frontmatter may cite only a file name for a source stored in a
+        // subfolder; resolve those by name.
+        for entry in WalkDir::new(&root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .take(MAX_SOURCE_SEARCH_FILES)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = relative_to_project(project_path, entry.path());
+            if is_hidden_rel(&rel) {
+                continue;
+            }
+            let matches = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| unresolved.contains(&name.to_lowercase()));
+            if matches {
+                resolved.insert(rel);
+            }
+        }
+    }
+    resolved.into_iter().collect()
+}
+
+fn read_source_text(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "org"
+            | "txt"
+            | "json"
+            | "csv"
+            | "tsv"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+    ) {
+        fs::read_to_string(path).ok()
+    } else if matches!(
+        ext.as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "docm"
+            | "ppt"
+            | "pps"
+            | "pot"
+            | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "rtf"
+            | "epub"
+            | "mobi"
+    ) {
+        crate::commands::fs::read_preprocessed_cache(path)
+    } else {
+        None
+    }
+}
+
+/// Split text into byte ranges of roughly `target_chars` characters, ending
+/// each passage at the nearest paragraph, line, sentence, or word boundary in
+/// its second half. Ranges always fall on UTF-8 character boundaries.
+fn split_source_passages(content: &str, target_chars: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let len = content.len();
+    while start < len {
+        let rest = &content[start..];
+        let Some((hard_end_offset, _)) = rest.char_indices().nth(target_chars) else {
+            ranges.push((start, len));
+            break;
+        };
+        let hard_end = start + hard_end_offset;
+        let mid = start
+            + rest
+                .char_indices()
+                .nth(target_chars / 2)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        let window = &content[mid..hard_end];
+        let cut = ["\n\n", "\n", ". ", "。", " "]
+            .iter()
+            .find_map(|sep| window.rfind(sep).map(|i| mid + i + sep.len()))
+            .unwrap_or(hard_end);
+        let end = if cut > start { cut } else { hard_end };
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceTerm {
+    /// Stemmed ASCII word, matched against stemmed passage words.
+    word: Option<String>,
+    /// Lowercased literal, matched as a substring (CJK and other scripts
+    /// without whitespace word boundaries).
+    literal: String,
+}
+
+impl SourceTerm {
+    fn new(token: &str) -> Self {
+        let is_ascii_word = token.chars().all(|c| c.is_ascii_alphanumeric());
+        Self {
+            word: is_ascii_word.then(|| stem_source_word(token)),
+            literal: token.to_string(),
+        }
+    }
+}
+
+// Weight for a word that shares a stem family with a query term without
+// matching it exactly, e.g. "owner" for the query word "ownership".
+const SOURCE_RELATED_WORD_WEIGHT: f64 = 0.6;
+
+fn source_term_frequencies(lower: &str, terms: &[SourceTerm]) -> (Vec<f64>, usize) {
+    let mut tf = vec![0.0f64; terms.len()];
+    let mut words = 0usize;
+    let has_word_terms = terms.iter().any(|t| t.word.is_some());
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        words += 1;
+        if has_word_terms && word.is_ascii() {
+            let stem = stem_source_word(word);
+            for (i, term) in terms.iter().enumerate() {
+                let Some(term_stem) = term.word.as_deref() else {
+                    continue;
+                };
+                if term_stem == stem {
+                    tf[i] += 1.0;
+                } else if related_source_stems(term_stem, &stem) {
+                    tf[i] += SOURCE_RELATED_WORD_WEIGHT;
+                }
+            }
+        }
+    }
+    for (i, term) in terms.iter().enumerate() {
+        if term.word.is_none() {
+            tf[i] = lower.matches(term.literal.as_str()).count() as f64;
+        }
+    }
+    // Scripts without spaces produce few "words"; approximate their length
+    // from characters so BM25 length normalisation stays meaningful.
+    let len = words.max(lower.chars().count() / 6).max(1);
+    (tf, len)
+}
+
+/// Whether two stems belong to the same word family: the shorter (at least
+/// four characters) is a prefix of the longer and the remainder is a short
+/// derivational suffix, e.g. owner/ownership, govern/governance.
+fn related_source_stems(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.len() >= 4 && long.len() > short.len() && long.len() - short.len() <= 5 && long.starts_with(short)
+}
+
+/// Light English suffix stripping so "edicts"/"edict", "dynasties"/"dynasty"
+/// and "ruled"/"rule" match. Deliberately conservative.
+fn stem_source_word(word: &str) -> String {
+    let w = word.to_ascii_lowercase();
+    let n = w.len();
+    if n > 4 && w.ends_with("ies") {
+        return format!("{}y", &w[..n - 3]);
+    }
+    if n > 4 && w.ends_with("sses") {
+        return w[..n - 2].to_string();
+    }
+    if n > 4 && w.ends_with("es") && matches!(w.as_bytes()[n - 3], b's' | b'x' | b'z' | b'h') {
+        return w[..n - 2].to_string();
+    }
+    if n > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") {
+        return w[..n - 1].to_string();
+    }
+    if n > 5 && w.ends_with("ing") {
+        return w[..n - 3].to_string();
+    }
+    if n > 4 && w.ends_with("ed") {
+        return w[..n - 2].to_string();
+    }
+    w
+}
+
+const SOURCE_STOPWORDS: &[&str] = &[
+    "a", "about", "above", "after", "again", "all", "also", "am", "an", "and", "any", "are",
+    "as", "at", "be", "because", "been", "before", "being", "between", "both", "but", "by",
+    "can", "could", "describe", "detail", "details", "did", "do", "does", "doing", "during",
+    "each", "explain", "few", "for", "from", "give", "had", "has", "have", "having", "he",
+    "her", "here", "his", "how", "i", "if", "in", "into", "is", "it", "its", "list", "me",
+    "main", "more", "most", "my", "no", "not", "of", "on", "or", "other", "our", "out", "over",
+    "please", "say", "says", "she", "should", "so", "some", "such", "tell", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "through",
+    "to", "under", "up", "us", "was", "we", "were", "what", "when", "where", "which", "while",
+    "who", "whom", "why", "will", "with", "would", "you", "your", "raw", "source", "sources",
+    "file", "files", "wiki", "document", "documents", "according", "原始资料", "原始文件",
+    "源文件",
+];
+
+fn source_query_term_list(query: &str) -> Vec<SourceTerm> {
+    let mut seen = BTreeSet::new();
     query
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | ':' | '：'))
+        .split(|c: char| !c.is_alphanumeric())
         .map(str::trim)
-        .filter(|term| term.chars().count() >= 2)
-        .filter(|term| {
-            !matches!(
-                *term,
-                "raw"
-                    | "source"
-                    | "sources"
-                    | "file"
-                    | "files"
-                    | "原始资料"
-                    | "原始文件"
-                    | "源文件"
-            )
-        })
-        .map(ToString::to_string)
+        .filter(|term| term.chars().count() >= 2 || !term.is_ascii())
+        .filter(|term| !term.is_empty() && !SOURCE_STOPWORDS.contains(term))
+        .map(SourceTerm::new)
+        .filter(|term| seen.insert(term.word.clone().unwrap_or_else(|| term.literal.clone())))
         .collect()
 }
 
@@ -2870,23 +3234,6 @@ fn relative_to_project(project_path: &str, path: &Path) -> String {
         .replace('\\', "/")
         .trim_start_matches('/')
         .to_string()
-}
-
-fn snippet_around_byte(content: &str, byte_idx: usize, max_chars: usize) -> String {
-    let char_idx = content[..byte_idx.min(content.len())].chars().count();
-    let start = char_idx.saturating_sub(max_chars / 2);
-    let mut snippet = content
-        .chars()
-        .skip(start)
-        .take(max_chars)
-        .collect::<String>();
-    if start > 0 {
-        snippet.insert_str(0, "...");
-    }
-    if content.chars().count() > start + max_chars {
-        snippet.push_str("...");
-    }
-    snippet.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn trim_text(value: &str, max_chars: usize) -> String {
@@ -3583,6 +3930,144 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].kind, "source");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn search_sources_ranks_passages_and_ignores_stopwords() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-source-rank-{}", Uuid::new_v4()));
+        let source_dir = root.join("raw").join("sources");
+        fs::create_dir_all(&source_dir).unwrap();
+        // "what"/"were"/"the" appear at the very start; the relevant section
+        // is deep inside a long document.
+        let mut book = String::from("What were the earliest settlements? The river valleys.\n\n");
+        for i in 0..40 {
+            book.push_str(&format!(
+                "Chapter {i}. Agriculture, trade and village life continued across the plains.\n\n"
+            ));
+        }
+        book.push_str("Ashoka issued rock edicts and pillar edicts. His Dhamma stressed tolerance, non-violence and respect for elders; the edicts were inscribed across the empire.\n\n");
+        for i in 0..40 {
+            book.push_str(&format!("Later chapter {i}. Coinage and guild records.\n\n"));
+        }
+        book.push_str("A later king also mentioned an edict once.\n");
+        fs::write(source_dir.join("history.txt"), &book).unwrap();
+        fs::write(source_dir.join("other.txt"), "What were the main products sold?").unwrap();
+
+        let refs = search_sources(
+            root.to_str().unwrap(),
+            "What were the main features of Ashoka's Dhamma and edicts?",
+            5,
+        )
+        .unwrap();
+        assert!(!refs.is_empty());
+        let top = refs[0].snippet.as_deref().unwrap();
+        assert!(top.contains("Ashoka issued rock edicts"), "top passage: {top}");
+        assert_eq!(refs[0].path, "raw/sources/history.txt");
+        assert!(refs[0].title.contains("passage"));
+        assert!(refs[0].score.is_some());
+        // Stopword-only overlap must not surface the unrelated file.
+        assert!(refs.iter().all(|r| r.path != "raw/sources/other.txt"));
+        // Several passages from one large file can be returned.
+        assert!(refs.iter().filter(|r| r.path == "raw/sources/history.txt").count() >= 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn search_sources_boosts_preferred_paths() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-source-pref-{}", Uuid::new_v4()));
+        let source_dir = root.join("raw").join("sources");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("a.txt"), "Maurya administration overview.").unwrap();
+        fs::write(source_dir.join("b.txt"), "Maurya administration overview.").unwrap();
+
+        let refs = search_sources_with_preferred(
+            root.to_str().unwrap(),
+            "maurya administration",
+            2,
+            &["raw/sources/b.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(refs[0].path, "raw/sources/b.txt");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn linked_source_paths_resolves_wiki_frontmatter_sources() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-linked-src-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("raw/sources/books")).unwrap();
+        fs::create_dir_all(root.join("wiki/entities")).unwrap();
+        fs::write(root.join("raw/sources/Book One.pdf"), b"%PDF").unwrap();
+        fs::write(root.join("raw/sources/books/nested.txt"), "x").unwrap();
+        fs::write(
+            root.join("wiki/entities/ashoka.md"),
+            "---\ntitle: Ashoka\nsources: [\"Book One.pdf\", \"nested.txt\", \"missing.pdf\"]\n---\n# Ashoka\n",
+        )
+        .unwrap();
+        let refs = vec![AgentReference {
+            title: "Ashoka".to_string(),
+            path: "wiki/entities/ashoka.md".to_string(),
+            kind: "wiki".to_string(),
+            snippet: None,
+            score: None,
+            knowledge_context: None,
+        }];
+        let linked = linked_source_paths(root.to_str().unwrap(), &refs);
+        assert_eq!(
+            linked,
+            vec![
+                "raw/sources/Book One.pdf".to_string(),
+                "raw/sources/books/nested.txt".to_string()
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn split_source_passages_covers_text_on_char_boundaries() {
+        let text = "煤矿安全。".repeat(400) + &"word ".repeat(900);
+        let ranges = split_source_passages(&text, 300);
+        assert!(ranges.len() > 3);
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, text.len());
+        for window in ranges.windows(2) {
+            assert_eq!(window[0].1, window[1].0);
+        }
+        for (start, end) in ranges {
+            assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+            assert!(text[start..end].chars().count() <= 300);
+        }
+    }
+
+    #[test]
+    fn search_sources_matches_related_word_forms() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-source-related-{}", Uuid::new_v4()));
+        let source_dir = root.join("raw").join("sources");
+        fs::create_dir_all(&source_dir).unwrap();
+        let mut doc = String::from("**Growth Intelligence Platform**\n\n**Owner:** Gouri, Chief Digital Officer\n\n");
+        for i in 0..30 {
+            doc.push_str(&format!("Section {i}. The Growth Intelligence Platform unifies dashboards and alerts.\n\n"));
+        }
+        fs::write(source_dir.join("prd.txt"), &doc).unwrap();
+
+        let refs = search_sources(root.to_str().unwrap(), "Growth Intelligence Platform ownership", 3).unwrap();
+        assert!(
+            refs[0].snippet.as_deref().unwrap().contains("Gouri"),
+            "header passage should rank first: {:?}",
+            refs.iter().map(|r| r.title.clone()).collect::<Vec<_>>()
+        );
+        assert!(related_source_stems("ownership", "owner"));
+        assert!(!related_source_stems("own", "owner"));
+        assert!(!related_source_stems("art", "article"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stem_source_word_matches_common_inflections() {
+        assert_eq!(stem_source_word("edicts"), stem_source_word("edict"));
+        assert_eq!(stem_source_word("dynasties"), stem_source_word("dynasty"));
+        assert_eq!(stem_source_word("features"), stem_source_word("feature"));
+        assert_eq!(stem_source_word("taxes"), stem_source_word("tax"));
+        assert_eq!(stem_source_word("buddhism"), "buddhism");
     }
 
     #[test]

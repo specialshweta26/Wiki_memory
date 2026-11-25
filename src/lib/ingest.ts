@@ -45,6 +45,15 @@ import {
 import type { MultimodalConfig } from "@/stores/wiki-store"
 import { GENERATION_WIKI_TYPES } from "@/lib/wiki-page-types"
 import { computeContextBudget } from "@/lib/context-budget"
+import {
+  applyDocumentMetadata,
+  extractHeaderFacts,
+  extractOfficeCoreFacts,
+  fileFacts,
+  isOfficeOpenXml,
+  mergeFacts,
+  type DocumentFact,
+} from "@/lib/document-metadata"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { persistParsedMarkdown } from "@/lib/parsed-source-output"
 import { PROJECT_LOCAL_TERM_QUERY_RULES } from "@/lib/research-query-grounding"
@@ -898,6 +907,7 @@ async function autoIngestImpl(
           err instanceof Error ? err.message : err,
         )
       }
+      await injectDocumentMetadata(sp, `${pp}/${sourceSummaryPath}`, sourceContent)
       activity.updateItem(activityId, {
         status: "done",
         detail: `Skipped (unchanged) — ${cachedFiles.length} files from previous ingest`,
@@ -1450,6 +1460,14 @@ async function autoIngestImpl(
     } catch {
       // non-critical
     }
+  }
+
+  // ── Step 3.4: Record factual document metadata ─────────────────
+  // Owner / author / date / version etc. are extracted deterministically
+  // (no LLM) and written into the source summary's frontmatter and a
+  // "Document metadata" section, before the page is embedded.
+  if (!signal?.aborted) {
+    await injectDocumentMetadata(sp, sourceSummaryFullPath, sourceContent)
   }
 
   // ── Step 3.5: Append extracted images to the source-summary page ─
@@ -2013,6 +2031,41 @@ async function matchingRawSourceIdentitiesForBasename(
   return matches
 }
 
+const MAX_OFFICE_METADATA_BYTES = 50 * 1024 * 1024
+
+/** Collect factual metadata for a source file (no LLM involved). */
+export async function collectDocumentFacts(sourcePath: string, sourceContent: string): Promise<DocumentFact[]> {
+  const fileName = getFileName(sourcePath)
+  let size: number | null = null
+  try {
+    size = await getFileSize(sourcePath)
+  } catch {
+    // size is optional
+  }
+  let officeFacts: DocumentFact[] = []
+  if (isOfficeOpenXml(fileName) && size !== null && size <= MAX_OFFICE_METADATA_BYTES) {
+    try {
+      const { base64 } = await readFileAsBase64(sourcePath)
+      officeFacts = await extractOfficeCoreFacts(base64)
+    } catch (err) {
+      console.warn(`[ingest:metadata] could not read Office properties for "${fileName}":`, err instanceof Error ? err.message : err)
+    }
+  }
+  return mergeFacts(extractHeaderFacts(sourceContent), officeFacts, fileFacts(fileName, size, currentWikiDate()))
+}
+
+async function injectDocumentMetadata(sourcePath: string, summaryFullPath: string, sourceContent: string): Promise<void> {
+  try {
+    if (!(await fileExists(summaryFullPath))) return
+    const facts = await collectDocumentFacts(sourcePath, sourceContent)
+    const existing = await readFile(summaryFullPath)
+    const updated = applyDocumentMetadata(existing, facts)
+    if (updated !== existing) await writeFile(summaryFullPath, updated)
+  } catch (err) {
+    console.warn(`[ingest:metadata] failed for "${getFileName(sourcePath)}":`, err instanceof Error ? err.message : err)
+  }
+}
+
 export function currentWikiDate(now: Date = new Date()): string {
   const year = now.getFullYear()
   const month = String(now.getMonth() + 1).padStart(2, "0")
@@ -2536,6 +2589,7 @@ export function buildGenerationPrompt(
     "",
     `1. A source summary page at **${summaryPath}** (MUST use this exact path)`,
     "Emit exactly one source summary FILE block. Do not create additional wiki/sources/ pages for works merely cited by the source; keep those citations in the summary or link to existing pages.",
+    "In the source summary, record the document's own factual metadata exactly as the source states it — title, owner, authors, organization, date, version, status, classification, audience — in frontmatter (owner, authors, document_date, version) and in the prose. Copy names, roles, dates and version numbers verbatim; leave a field out when the source does not state it. Never infer or invent names or dates.",
     "2. Entity or schema-defined typed pages for key named things identified in the analysis. Prefer schema-defined directories when present; otherwise use wiki/entities/.",
     "3. Concept or schema-defined typed pages for key ideas, methods, techniques, and abstractions. Prefer schema-defined directories when present; otherwise use wiki/concepts/.",
     "4. A log entry for wiki/log.md (just the new entry to append, format: ## [YYYY-MM-DD] ingest | Title)",

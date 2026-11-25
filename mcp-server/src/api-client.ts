@@ -125,6 +125,17 @@ export interface ApiReviewOption {
   action: string
 }
 
+export interface ApiSourcePassage {
+  title: string
+  path: string
+  snippet: string
+  score?: number
+}
+
+export interface ApiSourceSearchResponse {
+  results: ApiSourcePassage[]
+}
+
 export interface ApiReviewItem {
   id: string
   type: string
@@ -253,6 +264,29 @@ export class LlmWikiApiClient {
       status: parseReviewStatus(json.status),
       count: numberOrUndefined(json.count) ?? reviews.length,
       reviews,
+    }
+  }
+
+  async searchSources(projectId = "current", query: string, options: { topK?: number; preferPaths?: string[] } = {}): Promise<ApiSourceSearchResponse> {
+    const json = await this.request(`/projects/${encodeURIComponent(projectId)}/sources/search`, {
+      method: "POST",
+      body: {
+        query,
+        topK: options.topK,
+        preferPaths: options.preferPaths,
+      },
+    })
+    const results = Array.isArray(json.results) ? json.results : []
+    return {
+      results: results.map((item: unknown) => {
+        const obj = requireObject(item, "source search result")
+        return {
+          title: typeof obj.title === "string" ? obj.title : "",
+          path: typeof obj.path === "string" ? obj.path : "",
+          snippet: typeof obj.snippet === "string" ? obj.snippet : "",
+          score: numberOrUndefined(obj.score),
+        }
+      }),
     }
   }
 

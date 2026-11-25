@@ -15,6 +15,7 @@ import {
   type ApiReviewsResponse,
   type ApiChatResponse,
   type ApiSearchResult,
+  type ApiSourcePassage,
   type ApiProject,
 } from "./api-client.js"
 import { VERSION } from "./version.js"
@@ -107,7 +108,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "llm_wiki_search",
-      description: "Search a project using the same backend keyword/vector retrieval used by the desktop API.",
+      description: "Search the project's wiki pages using the backend keyword/vector retrieval. Wiki pages are condensed LLM-written summaries; for specific facts, quotes, figures, or detail, also call llm_wiki_search_sources.",
       inputSchema: {
         type: "object",
         properties: {
@@ -115,6 +116,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           query: { type: "string", description: "Search query." },
           top_k: { type: "number", description: "Maximum results. The local API clamps to its configured maximum." },
           include_content: { type: "boolean", description: "Include full page content in results when supported by the API." },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "llm_wiki_search_sources",
+      description: "Search the full original text of the project's raw source documents (PDF, DOCX, HTML, Markdown and more under raw/sources) and return the most relevant ranked passages with their file paths. Use this for detailed questions the wiki summaries do not fully answer, and cite the file path. Pass prefer_paths with the raw files a wiki page lists in its sources frontmatter to rank them higher.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          query: { type: "string", description: "Search query; key terms work best." },
+          top_k: { type: "number", description: "Maximum passages, 1-10. Defaults to 5." },
+          prefer_paths: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional raw/sources file paths to rank higher.",
+          },
         },
         required: ["query"],
         additionalProperties: false,
@@ -267,6 +287,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           includeContent: boolArg(args.include_content, false),
         })
         return textResult(withActiveProject(formatSearchResults(query, search), scope.project, scope.id))
+      }
+      case "llm_wiki_search_sources": {
+        await assertMcpEnabled()
+        const query = stringArg(args.query, "query")
+        const scope = await resolveProjectScope(args)
+        const search = await client.searchSources(scope.id, query, {
+          topK: numberArg(args.top_k),
+          preferPaths: stringArrayArg(args.prefer_paths),
+        })
+        return textResult(withActiveProject(formatSourcePassages(query, search.results), scope.project, scope.id))
       }
       case "llm_wiki_chat": {
         await assertMcpEnabled()
@@ -481,6 +511,19 @@ function formatSearchResults(query: string, search: { results: ApiSearchResult[]
     if (result.images && result.images.length > 0) {
       lines.push(`Images: ${result.images.map((image) => image.url).join(", ")}`)
     }
+    lines.push("")
+  })
+  return lines.join("\n")
+}
+
+function formatSourcePassages(query: string, results: ApiSourcePassage[]): string {
+  if (results.length === 0) return `No raw source passages matched "${query}".`
+  const lines = [`# Raw source passages for "${query}"`, ""]
+  results.forEach((result, index) => {
+    lines.push(`## ${index + 1}. ${result.title}`)
+    lines.push(`Path: ${result.path}${typeof result.score === "number" ? ` | Score: ${result.score.toFixed(3)}` : ""}`)
+    lines.push("")
+    lines.push(result.snippet)
     lines.push("")
   })
   return lines.join("\n")
