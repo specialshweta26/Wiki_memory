@@ -32,6 +32,7 @@ use super::workspace::{agent_workspace_display, AGENT_WORKSPACE_DIR};
 // React UI. API and MCP callers bypass the UI, so safety and cost boundaries
 // must live here.
 const DEFAULT_CHAT_SEARCH_RESULTS: usize = 5;
+const SUBSTANTIVE_PLAIN_ANSWER_CHARS: usize = 600;
 const MAX_CHAT_SEARCH_RESULTS: usize = 10;
 const MAX_IMAGES_PER_TURN: usize = 5;
 const MAX_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
@@ -1357,6 +1358,7 @@ impl AgentRuntime {
         let mut retrieval_steps = 0usize;
         let mut consecutive_no_gain_retrievals = 0usize;
         let mut force_final_next = false;
+        let mut consecutive_invalid_actions = 0usize;
         let mut last_prompt_chars = 0usize;
         let has_explicit_skills =
             request.skill_mode == AgentSkillMode::Explicit && !skills.is_empty();
@@ -1433,7 +1435,12 @@ impl AgentRuntime {
 
         for iteration in 0..max_iterations {
             check_cancel(cancellation)?;
-            let must_finalize = force_final_next || retrieval_steps >= retrieval_budget;
+            // The last allowed step always finalizes, so a turn that gathered
+            // evidence ends with an answer instead of the iteration-limit
+            // notice.
+            let must_finalize = force_final_next
+                || retrieval_steps >= retrieval_budget
+                || iteration + 1 >= max_iterations;
             let built_context = fit_context_to_model(
                 build_agent_context(AgentContextInput {
                     query: message,
@@ -1575,7 +1582,31 @@ impl AgentRuntime {
                 });
             }
 
+            // Accept a long plain-text reply as the final answer once
+            // evidence has been retrieved: the model answered without the
+            // JSON envelope, and regenerating it would double the wait.
+            let action = if action.action.eq_ignore_ascii_case("invalid_tool_json")
+                && is_substantive_plain_answer(&raw, &references)
+            {
+                AgentLoopAction {
+                    action: "final".to_string(),
+                    answer: Some(raw.trim().to_string()),
+                    ..AgentLoopAction::default()
+                }
+            } else {
+                action
+            };
             if action.action.eq_ignore_ascii_case("invalid_tool_json") {
+                consecutive_invalid_actions += 1;
+                // A plain-text reply is almost always the model answering
+                // directly (long Markdown answers rarely survive being
+                // escaped into a JSON string). Switch to the finalize step,
+                // which has no tools and accepts plain text, rather than
+                // rejecting it until the iteration budget runs out. Broken
+                // tool JSON gets one retry before finalizing too.
+                if !looks_like_agent_tool_json(raw.trim()) || consecutive_invalid_actions >= 2 {
+                    force_final_next = true;
+                }
                 observations.push(record_loop_tool_rejection(
                     "agent.action",
                     action.answer.unwrap_or_else(|| {
@@ -1588,6 +1619,7 @@ impl AgentRuntime {
                 continue;
             }
 
+            consecutive_invalid_actions = 0;
             if action.action.eq_ignore_ascii_case("final") {
                 let answer = action
                     .answer
@@ -3211,6 +3243,16 @@ fn parse_agent_loop_action(raw: &str) -> AgentLoopAction {
         ),
         ..AgentLoopAction::default()
     }
+}
+
+/// A plain-text model reply that is clearly an answer, not a plan: long
+/// enough to be one, not tool JSON, and produced after retrieval returned
+/// evidence. Shorter replies go through the finalize step instead.
+fn is_substantive_plain_answer(raw: &str, references: &[AgentReference]) -> bool {
+    let trimmed = raw.trim();
+    !references.is_empty()
+        && !looks_like_agent_tool_json(trimmed)
+        && trimmed.chars().count() >= SUBSTANTIVE_PLAIN_ANSWER_CHARS
 }
 
 fn looks_like_agent_tool_json(value: &str) -> bool {
@@ -5332,6 +5374,25 @@ mod tests {
         assert!(sanitize_user_input_request(&invalid)
             .unwrap_err()
             .contains("at least one valid field"));
+    }
+
+    #[test]
+    fn long_plain_text_after_retrieval_is_accepted_as_an_answer() {
+        let reference = AgentReference {
+            title: "PRD".to_string(),
+            path: "raw/sources/prd.docx".to_string(),
+            kind: "source".to_string(),
+            snippet: Some("modules".to_string()),
+            score: None,
+            knowledge_context: None,
+        };
+        let answer = "## Functional requirements\n\n".to_string() + &"- EXE-01 Growth Score on the executive dashboard.\n".repeat(20);
+        assert!(is_substantive_plain_answer(&answer, std::slice::from_ref(&reference)));
+        // No evidence yet, a short plan, or tool JSON are not answers.
+        assert!(!is_substantive_plain_answer(&answer, &[]));
+        assert!(!is_substantive_plain_answer("I need to read the PRD first.", std::slice::from_ref(&reference)));
+        let tool_json = format!("{{\"action\":\"tool\",\"tool\":\"wiki.search\",\"query\":\"{}\"", "x".repeat(700));
+        assert!(!is_substantive_plain_answer(&tool_json, std::slice::from_ref(&reference)));
     }
 
     #[test]
