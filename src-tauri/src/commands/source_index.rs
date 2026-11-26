@@ -967,7 +967,7 @@ pub async fn hybrid_search(
     }
     // Graph leg: chunks cited as evidence by facts about entities named in
     // the query. A graph error never fails the search.
-    let graph = match crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 30).await {
+    let graph = match crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 15).await {
         Ok(graph) => graph,
         Err(err) => {
             eprintln!("[SourceIndex] knowledge graph leg skipped: {err}");

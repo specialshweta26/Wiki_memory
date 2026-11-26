@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_facts (
 );
 CREATE INDEX IF NOT EXISTS llmwiki_kg_facts_subject ON llmwiki_kg_facts (project_key, subject_id);
 CREATE INDEX IF NOT EXISTS llmwiki_kg_facts_object ON llmwiki_kg_facts (project_key, object_id);
+CREATE INDEX IF NOT EXISTS llmwiki_kg_facts_statement ON llmwiki_kg_facts
+    USING gin (to_tsvector('simple', statement));
 CREATE TABLE IF NOT EXISTS llmwiki_kg_evidence (
     fact_id     bigint  NOT NULL REFERENCES llmwiki_kg_facts(id) ON DELETE CASCADE,
     project_key text    NOT NULL,
@@ -118,6 +120,96 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
         set.insert(id);
     }
     Ok(())
+}
+
+/// Spelling-tolerant matching key for transliterated names: "Pulakeshin"
+/// and "Pulakesin", "Harshavardhan" and "Harshavardhana" (via the name
+/// check) or "Vatapi"/"Vaatapi" compare equal. Vowel runs other than the
+/// listed pairs are kept, so regnal numerals ("ii", "iii") stay distinct.
+/// Must match `sql_phonetic`.
+pub(crate) fn phonetic_key(canonical: &str) -> String {
+    let replaced = canonical
+        .replace("sh", "s")
+        .replace("aa", "a")
+        .replace("ee", "i")
+        .replace("oo", "u")
+        .replace('w', "v");
+    let mut out = String::with_capacity(replaced.len());
+    let mut previous: Option<char> = None;
+    for c in replaced.chars() {
+        let collapsible = c.is_ascii_lowercase() && !"aeioux".contains(c);
+        if collapsible && previous == Some(c) {
+            continue;
+        }
+        out.push(c);
+        previous = Some(c);
+    }
+    out
+}
+
+/// SQL expression equivalent to `phonetic_key` for a column.
+fn sql_phonetic(column: &str) -> String {
+    format!(
+        "regexp_replace(replace(replace(replace(replace(replace({column}, 'sh', 's'), 'aa', 'a'), 'ee', 'i'), 'oo', 'u'), 'w', 'v'), '([b-df-hj-np-tv-wyz])\\1+', '\\1', 'g')"
+    )
+}
+
+/// OR full-text query from the question's content words, excluding words in
+/// `exclude` (linked entity names), short words and roman numerals.
+fn graph_tsquery(query: &str, exclude: &BTreeSet<String>) -> Option<String> {
+    let words: Vec<String> = crate::agent::tools::source_query_term_list(&query.to_lowercase())
+        .into_iter()
+        .map(|term| term.literal)
+        .filter(|word| word.chars().count() >= 3)
+        .filter(|word| !is_roman_numeral(word))
+        .filter(|word| !exclude.contains(word) && !exclude.contains(&canonical_key(word)))
+        .collect();
+    build_tsquery(&words.join(" "))
+}
+
+/// Strict roman numeral check (up to 3999): the word must re-encode to
+/// itself, so "ii" and "xiv" qualify but "mild" or "civil" do not.
+fn is_roman_numeral(word: &str) -> bool {
+    let value_of = |c: char| match c {
+        'i' => Some(1),
+        'v' => Some(5),
+        'x' => Some(10),
+        'l' => Some(50),
+        'c' => Some(100),
+        'd' => Some(500),
+        'm' => Some(1000),
+        _ => None,
+    };
+    let Some(values) = word.chars().map(value_of).collect::<Option<Vec<u32>>>() else {
+        return false;
+    };
+    if values.is_empty() {
+        return false;
+    }
+    let mut total = 0u32;
+    for (i, value) in values.iter().enumerate() {
+        if values.get(i + 1).is_some_and(|next| next > value) {
+            total = total.wrapping_sub(*value);
+        } else {
+            total = total.wrapping_add(*value);
+        }
+    }
+    if total == 0 || total >= 4000 {
+        return false;
+    }
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+        (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut rest = total;
+    let mut encoded = String::new();
+    for (value, numeral) in TABLE {
+        while rest >= value {
+            encoded.push_str(numeral);
+            rest -= value;
+        }
+    }
+    encoded == word
 }
 
 /// Postgres errors display as "db error"; include the server's message.
@@ -844,13 +936,19 @@ pub async fn graph_evidence(
     if !has_graph {
         return Ok(None);
     }
-    let padded = format!(" {} ", canonical_key(query));
+    // Whole-name matching on a spelling-tolerant key (see `phonetic_key`),
+    // longest names first.
+    let padded = format!(" {} ", phonetic_key(&canonical_key(query)));
     let mut linked: Vec<(i64, String)> = client
         .query(
-            "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND ( \
-               position(' ' || canonical_key || ' ' IN $2) > 0 OR \
-               EXISTS (SELECT 1 FROM unnest(alias_keys) a WHERE position(' ' || a || ' ' IN $2) > 0)) \
-             ORDER BY length(canonical_key) DESC, mention_count DESC LIMIT $3",
+            &format!(
+                "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND ( \
+                   position(' ' || {} || ' ' IN $2) > 0 OR \
+                   EXISTS (SELECT 1 FROM unnest(alias_keys) a WHERE position(' ' || {} || ' ' IN $2) > 0)) \
+                 ORDER BY length(canonical_key) DESC, mention_count DESC LIMIT $3",
+                sql_phonetic("canonical_key"),
+                sql_phonetic("a")
+            ),
             &[&key, &padded, &MAX_LINKED_ENTITIES],
         )
         .await
@@ -858,40 +956,64 @@ pub async fn graph_evidence(
         .into_iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    if (linked.len() as i64) < 3 {
-        if let Some(tsquery) = build_tsquery(query) {
-            let more = client
+    let full_tsquery = graph_tsquery(query, &BTreeSet::new());
+    // Word search over entity names only when no whole name matched, so a
+    // numeral such as "II" cannot pull in every king with that number.
+    if linked.is_empty() {
+        if let Some(tsquery) = full_tsquery.as_deref() {
+            let rows = client
                 .query(
                     "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND \
                      to_tsvector('simple', search_text) @@ to_tsquery('simple', $2) \
                      ORDER BY mention_count DESC LIMIT $3",
-                    &[&key, &tsquery, &MAX_LINKED_ENTITIES],
+                    &[&key, &tsquery, &5i64],
                 )
                 .await
                 .map_err(|err| format!("entity search failed: {err}"))?;
-            for row in more {
-                let id: i64 = row.get(0);
-                if !linked.iter().any(|(existing, _)| *existing == id) && (linked.len() as i64) < MAX_LINKED_ENTITIES {
-                    linked.push((id, row.get(1)));
-                }
-            }
+            linked.extend(rows.into_iter().map(|row| (row.get(0), row.get(1))));
         }
     }
-    if linked.is_empty() {
+    if linked.is_empty() && full_tsquery.is_none() {
         return Ok(Some(GraphEvidence::default()));
     }
+    // Words of the question that are not part of a linked name ("defeat",
+    // "owns") decide which of an entity's facts answer it.
+    let name_words: BTreeSet<String> = linked
+        .iter()
+        .flat_map(|(_, name)| canonical_key(name).split(' ').map(str::to_string).collect::<Vec<_>>())
+        .collect();
+    let residual_tsquery = graph_tsquery(query, &name_words).unwrap_or_default();
+    // Facts found only by their wording must also mention a linked name, so
+    // "defeat" does not pull in every battle in the book.
+    let name_tsquery = if linked.is_empty() {
+        String::new()
+    } else {
+        let names = name_words.iter().cloned().collect::<Vec<_>>().join(" ");
+        graph_tsquery(&names, &BTreeSet::new()).unwrap_or_default()
+    };
+    let full_tsquery = full_tsquery.unwrap_or_default();
     let ids: Vec<i64> = linked.iter().map(|(id, _)| *id).collect();
+    let primary: i64 = ids.first().copied().unwrap_or(-1);
     let rows = client
         .query(
             "SELECT f.id, s.name, f.predicate, COALESCE(o.name, f.object_value, ''), f.statement, f.valid_from, f.confidence \
              FROM llmwiki_kg_facts f JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
              LEFT JOIN llmwiki_kg_entities o ON o.id = f.object_id \
-             WHERE f.project_key = $1 AND f.invalid_at IS NULL AND (f.subject_id = ANY($2) OR f.object_id = ANY($2)) \
-             ORDER BY (f.subject_id = ANY($2) AND f.object_id = ANY($2)) DESC, f.confidence DESC, f.id LIMIT $3",
-            &[&key, &ids, &max_facts],
+             WHERE f.project_key = $1 AND f.invalid_at IS NULL AND ( \
+               f.subject_id = ANY($2) OR f.object_id = ANY($2) OR \
+               ($6 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $6) \
+                AND ($7 = '' OR to_tsvector('simple', f.statement) @@ to_tsquery('simple', $7)))) \
+             ORDER BY ( \
+               CASE WHEN f.subject_id = $4 OR f.object_id = $4 THEN 2.0 ELSE 0.0 END \
+             + CASE WHEN f.subject_id = ANY($2) AND f.object_id = ANY($2) THEN 1.0 ELSE 0.0 END \
+             + CASE WHEN $5 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $5) THEN 3.0 ELSE 0.0 END \
+             + CASE WHEN $6 <> '' THEN 5.0 * ts_rank(to_tsvector('simple', f.statement), to_tsquery('simple', $6)) ELSE 0.0 END \
+             + f.confidence) DESC, f.id \
+             LIMIT $3",
+            &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery],
         )
         .await
-        .map_err(|err| format!("fact lookup failed: {err}"))?;
+        .map_err(|err| db_error("fact lookup failed", err))?;
     let mut facts: Vec<(i64, GraphFact)> = rows
         .into_iter()
         .map(|row| {
@@ -1166,6 +1288,22 @@ mod tests {
         assert_eq!(normalize_predicate("Defeated in battle"), "defeated_in_battle");
         assert_eq!(normalize_type("Dynasty"), "organization");
         assert_eq!(normalize_type("spaceship"), "other");
+    }
+
+    #[test]
+    fn phonetic_keys_tolerate_transliteration_but_keep_numerals() {
+        assert_eq!(phonetic_key("pulakeshin ii"), phonetic_key("pulakesin ii"));
+        assert_ne!(phonetic_key("pulakesin i"), phonetic_key("pulakesin ii"));
+        assert_eq!(phonetic_key("vaatapi"), phonetic_key("vatapi"));
+        assert_eq!(phonetic_key("chalukkya"), "chalukya");
+        assert_eq!(phonetic_key("xx"), "xx");
+        let none = BTreeSet::new();
+        let names: BTreeSet<String> = ["pulakesin".to_string(), "ii".to_string()].into_iter().collect();
+        assert_eq!(graph_tsquery("Who did Pulakesin II defeat?", &names).unwrap(), "defea:*");
+        assert!(graph_tsquery("Pulakesin II", &names).is_none());
+        assert!(!graph_tsquery("Who did Pulakesin II defeat?", &none).unwrap().contains("ii"));
+        assert!(is_roman_numeral("iii") && is_roman_numeral("xiv") && is_roman_numeral("ii"));
+        assert!(!is_roman_numeral("mild") && !is_roman_numeral("civil") && !is_roman_numeral("iiii") && !is_roman_numeral("lid"));
     }
 
     #[test]
