@@ -17,6 +17,8 @@ export interface SourceIndexConfig {
   postgresUrl: string
   /** Extract the evidence-backed knowledge graph after each import. */
   knowledgeGraph?: boolean
+  /** Describe figures with a vision model and index them as passages. */
+  images?: boolean
 }
 
 export interface KnowledgeGraphStatus {
@@ -62,7 +64,7 @@ export interface SourceIndexSummary {
 }
 
 export function defaultSourceIndexConfig(): SourceIndexConfig {
-  return { enabled: false, postgresUrl: DEFAULT_SOURCE_INDEX_URL, knowledgeGraph: false }
+  return { enabled: false, postgresUrl: DEFAULT_SOURCE_INDEX_URL, knowledgeGraph: false, images: false }
 }
 
 export async function loadSourceIndexConfig(): Promise<SourceIndexConfig> {
@@ -77,6 +79,7 @@ export async function saveSourceIndexConfig(config: SourceIndexConfig): Promise<
     enabled: config.enabled,
     postgresUrl: config.postgresUrl.trim(),
     knowledgeGraph: Boolean(config.knowledgeGraph),
+    images: Boolean(config.images),
   }
   const store = await load("app-state.json", { autoSave: true, defaults: {} })
   await store.set(STORE_KEY, normalized)
@@ -125,11 +128,17 @@ export async function indexSourceAfterIngest(
   try {
     const outcome = await invoke<SourceIndexOutcome>("source_index_document", { projectPath, sourcePath, cfg })
     const projectId = useWikiStore.getState().project?.id
-    if (config.knowledgeGraph && projectId && (outcome.status === "indexed" || outcome.status === "unchanged")) {
-      // Graph extraction calls the LLM per batch and can take minutes for a
-      // large book; run it in the background so the import finishes now.
+    const indexed = outcome.status === "indexed" || outcome.status === "unchanged"
+    if (projectId && indexed && config.knowledgeGraph) {
+      // Graph extraction (and figure description first, when enabled) calls
+      // the LLM many times for a large book; run it in the background so the
+      // import finishes now.
       void invoke("kg_build_source", { projectId, projectPath, sourcePath }).catch((err) =>
         console.warn(`[knowledge-graph] build failed for "${sourcePath}":`, err instanceof Error ? err.message : err),
+      )
+    } else if (projectId && indexed && config.images) {
+      void invoke("source_index_images", { projectId, projectPath, sourcePath, cfg }).catch((err) =>
+        console.warn(`[figures] indexing failed for "${sourcePath}":`, err instanceof Error ? err.message : err),
       )
     }
     return outcome

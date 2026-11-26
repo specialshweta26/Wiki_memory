@@ -7,7 +7,7 @@ import { SourcesView } from "@/components/sources/sources-view"
 import { ReviewView } from "@/components/review/review-view"
 import { LintView } from "@/components/lint/lint-view"
 import { SearchView } from "@/components/search/search-view"
-import { GraphView } from "@/components/graph/graph-view"
+import { GraphTabs } from "@/components/graph/graph-tabs"
 import { PreviewPanel } from "./preview-panel"
 
 export function ContentArea() {
@@ -62,7 +62,7 @@ function ActiveContent({
     case "search":
       return <SearchView />
     case "graph":
-      return <GraphView />
+      return <GraphTabs />
     default:
       return <PreviewPanel />
   }

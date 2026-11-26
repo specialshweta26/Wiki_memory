@@ -1,6 +1,7 @@
 pub mod claude_cli;
 mod cli_resolver;
 pub mod codex_cli;
+pub mod doc_versions;
 pub mod ebook;
 pub mod external_search;
 pub mod extract_images;
@@ -12,5 +13,6 @@ pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;
 pub mod search;
+pub mod source_images;
 pub mod source_index;
 pub mod vectorstore;

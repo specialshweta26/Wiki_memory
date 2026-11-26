@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_source_chunks (
     embedding       vector  NOT NULL,
     tsv             tsvector GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED
 );
+-- Image passages: kind = 'image', media_path = project-relative image file.
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'text';
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS media_path text;
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_doc
     ON llmwiki_source_chunks (project_key, source_path, chunk_index);
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_tsv
@@ -92,6 +95,12 @@ pub struct SourceIndexConfig {
     pub enabled: bool,
     #[serde(default)]
     pub postgres_url: String,
+    /// Build the knowledge graph after each import (read by the frontend).
+    #[serde(default)]
+    pub knowledge_graph: bool,
+    /// Describe figures with a vision model and index them as passages.
+    #[serde(default)]
+    pub images: bool,
 }
 
 impl SourceIndexConfig {
@@ -204,7 +213,7 @@ fn vector_cast(dims: i32) -> (String, String) {
     }
 }
 
-async fn ensure_vector_index(client: &Client, url: &str, dims: i32) -> Result<(), String> {
+pub(crate) async fn ensure_vector_index(client: &Client, url: &str, dims: i32) -> Result<(), String> {
     let key = (url.to_string(), dims);
     if ensured_dims().lock().map(|set| set.contains(&key)).unwrap_or(false) {
         return Ok(());
@@ -231,7 +240,7 @@ pub fn project_key(project_path: &str) -> String {
     project_path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-fn vector_literal(values: &[f32]) -> String {
+pub(crate) fn vector_literal(values: &[f32]) -> String {
     let mut out = String::with_capacity(values.len() * 10 + 2);
     out.push('[');
     for (i, value) in values.iter().enumerate() {
@@ -398,7 +407,7 @@ fn embedding_input(title: &str, chunk: &SourceChunk) -> String {
     trim_text(&text, MAX_EMBED_INPUT_CHARS)
 }
 
-async fn embed_texts(texts: &[String], cfg: &SearchEmbeddingConfig) -> Result<Vec<Vec<f32>>, String> {
+pub(crate) async fn embed_texts(texts: &[String], cfg: &SearchEmbeddingConfig) -> Result<Vec<Vec<f32>>, String> {
     let mut out = Vec::with_capacity(texts.len());
     if supports_embedding_batch(cfg) {
         for batch in texts.chunks(EMBED_BATCH_SIZE) {
@@ -558,7 +567,7 @@ pub async fn index_source(
     let result: Result<(), String> = async {
         client
             .execute(
-                "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2",
+                "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 AND kind = 'text'",
                 &[&key, &rel],
             )
             .await
@@ -854,7 +863,12 @@ fn build_spans(hits: &[Hit], radius: i32, max_spans: usize) -> Vec<Span> {
         by_source
             .entry(hit.source_path.as_str())
             .or_default()
-            .push(((hit.chunk_index - radius).max(0), hit.chunk_index + radius, hit.chunk_index, hit.score));
+            .push(if hit.chunk_index >= crate::commands::source_images::IMAGE_CHUNK_BASE {
+                // Figures stand alone: never widen them to neighbouring indexes.
+                (hit.chunk_index, hit.chunk_index, hit.chunk_index, hit.score)
+            } else {
+                ((hit.chunk_index - radius).max(0), hit.chunk_index + radius, hit.chunk_index, hit.score)
+            });
     }
     let mut spans = Vec::new();
     for (source, mut windows) in by_source {
@@ -889,6 +903,49 @@ pub(crate) fn page_label(start: Option<i32>, end: Option<i32>) -> Option<String>
         (Some(a), _) | (None, Some(a)) => Some(format!("p. {a}")),
         _ => None,
     }
+}
+
+/// Top chunks of one document for the query (vector and keyword legs fused),
+/// used to bring in the current version of a superseded document.
+async fn restricted_hits(
+    client: &Client,
+    key: &str,
+    source: &str,
+    vector: Option<&(String, i32, String)>,
+    tsquery: Option<&str>,
+    limit: i64,
+) -> Result<Vec<i32>, String> {
+    let mut fused: BTreeMap<i32, f64> = BTreeMap::new();
+    if let Some((model, dims, literal)) = vector {
+        let (expr, cast) = vector_cast(*dims);
+        let sql = format!(
+            "SELECT chunk_index FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 \
+             AND embedding_model = $3 AND dims = $4 ORDER BY {expr} <=> $5::text::{cast} LIMIT $6"
+        );
+        let rows = client
+            .query(sql.as_str(), &[&key, &source, model, dims, literal, &limit])
+            .await
+            .map_err(|err| format!("version vector search failed: {err}"))?;
+        for (rank, row) in rows.iter().enumerate() {
+            *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    if let Some(tsquery) = tsquery {
+        let rows = client
+            .query(
+                "SELECT chunk_index FROM llmwiki_source_chunks, to_tsquery('simple', $3) q \
+                 WHERE project_key = $1 AND source_path = $2 AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $4",
+                &[&key, &source, &tsquery, &limit],
+            )
+            .await
+            .map_err(|err| format!("version keyword search failed: {err}"))?;
+        for (rank, row) in rows.iter().enumerate() {
+            *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    let mut ranked: Vec<(i32, f64)> = fused.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(ranked.into_iter().take(limit as usize).map(|(index, _)| index).collect())
 }
 
 /// Hybrid search over the project's indexed source chunks. Returns
@@ -1001,8 +1058,35 @@ pub async fn hybrid_search(
     let max_chars = options.max_chars.max(2_000);
     let seeds = (max_chars / 2_500).clamp(3, 40).max(options.top_k.min(10));
     hits.truncate(seeds);
+
+    // Versions: when a superseded document is retrieved, always retrieve the
+    // current version of the same document too, so the model can see what
+    // changed and which value governs.
+    let versions = crate::commands::doc_versions::project_versions(&client, &key)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("[SourceIndex] document versions skipped: {err}");
+            Default::default()
+        });
+    let mut current_needed: BTreeMap<String, f64> = BTreeMap::new();
+    for hit in &hits {
+        if let Some(by) = versions.get(&hit.source_path).and_then(|v| v.superseded_by.clone()) {
+            if !hits.iter().any(|h| h.source_path == by) {
+                let entry = current_needed.entry(by).or_insert(0.0);
+                *entry = entry.max(hit.score);
+            }
+        }
+    }
+    for (current, score) in current_needed {
+        let extra = restricted_hits(&client, &key, &current, vector.as_ref(), tsquery.as_deref(), 3).await?;
+        for (rank, chunk_index) in extra.into_iter().enumerate() {
+            hits.push(Hit { source_path: current.clone(), chunk_index, score: score * (1.05 - rank as f64 * 0.05) });
+        }
+    }
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     let radius = if max_chars >= 30_000 { 2 } else { 1 };
-    let spans = build_spans(&hits, radius, seeds);
+    // Room for the current-version passages added above.
+    let spans = build_spans(&hits, radius, hits.len().max(seeds));
 
     // Fetch chunk text for every span, one query per source.
     let mut needed: BTreeMap<String, Vec<i32>> = BTreeMap::new();
@@ -1013,16 +1097,21 @@ pub async fn hybrid_search(
             .extend(span.start..=span.end);
     }
     let mut texts: BTreeMap<(String, i32), (String, Option<i32>, Option<i32>, String)> = BTreeMap::new();
+    let mut media_paths: BTreeMap<(String, i32), String> = BTreeMap::new();
     for (source, indexes) in needed {
         let rows = client
             .query(
-                "SELECT chunk_index, heading_path, page_start, page_end, content FROM llmwiki_source_chunks \
+                "SELECT chunk_index, heading_path, page_start, page_end, content, media_path FROM llmwiki_source_chunks \
                  WHERE project_key = $1 AND source_path = $2 AND chunk_index = ANY($3)",
                 &[&key, &source, &indexes],
             )
             .await
             .map_err(|err| format!("chunk fetch failed: {err}"))?;
         for row in rows {
+            let media: Option<String> = row.get(5);
+            if let Some(media) = media {
+                media_paths.insert((source.clone(), row.get(0)), media);
+            }
             texts.insert(
                 (source.clone(), row.get(0)),
                 (row.get(1), row.get(2), row.get(3), row.get(4)),
@@ -1068,6 +1157,7 @@ pub async fn hybrid_search(
             .and_then(|s| s.to_str())
             .unwrap_or(&span.source_path)
             .to_string();
+        let file_label = file_name.clone();
         let mut title = file_name;
         if !heading.is_empty() {
             title.push_str(" — ");
@@ -1075,6 +1165,31 @@ pub async fn hybrid_search(
         }
         if let Some(pages) = page_label(page_start, page_end) {
             title.push_str(&format!(" ({pages})"));
+        }
+        let version_label = versions.get(&span.source_path).and_then(|v| v.label());
+        if let Some(label) = &version_label {
+            title.push_str(&format!(" [{label}]"));
+        }
+        let body = match &version_label {
+            Some(label) => format!("[Document version: {label}]\n{body}"),
+            None => body,
+        };
+        if let Some(media) = media_paths.get(&(span.source_path.clone(), span.start)) {
+            // Figure passage: link the image file; the snippet names the
+            // source document and page for citation.
+            let figure_title = match page_label(page_start, page_end) {
+                Some(pages) => format!("Figure — {file_label} ({pages})"),
+                None => format!("Figure — {file_label}"),
+            };
+            references.push(AgentReference {
+                title: figure_title,
+                path: media.clone(),
+                kind: "image".to_string(),
+                snippet: Some(format!("Source: {}\n{body}", span.source_path)),
+                score: Some((span.score * 10_000.0).round() / 10_000.0),
+                knowledge_context: None,
+            });
+            continue;
         }
         title.push_str(&format!(" #{}", span.start));
         references.push(AgentReference {
@@ -1246,6 +1361,62 @@ mod tests {
         assert_eq!(page_marker("## Pages of history"), None);
     }
 
+    /// A baseline and an approved update: retrieving the baseline's passage
+    /// also brings the update's, and both are labelled with their versions.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn superseded_versions_bring_in_the_current_document() {
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let client = active_client().await.unwrap();
+        let key = format!("/tmp/llm-wiki-version-test-{}", uuid::Uuid::new_v4());
+        let docs = [
+            ("raw/sources/Northstar_Policy_Baseline.docx", vec![
+                "Northstar Policy (Baseline) Version: 1.0 | Published: 10 November 2026",
+                "Shipping. Standard shipping is free for orders of Rs 1499 or more. Orders below incur a charge of Rs 99.",
+            ]),
+            ("raw/sources/Northstar_Policy_Update.docx", vec![
+                "Northstar Policy (Approved Update) Version: 2.0 | Effective: 1 December 2026. This update supersedes the Baseline.",
+                "Effective 1 December 2026, the free delivery threshold rises to Rs 1999, replacing the previous threshold.",
+            ]),
+        ];
+        for (path, chunks) in &docs {
+            for (i, content) in chunks.iter().enumerate() {
+                client
+                    .execute(
+                        "INSERT INTO llmwiki_source_chunks (project_key, source_path, chunk_index, content, embedding_model, dims, embedding) \
+                         VALUES ($1,$2,$3,$4,'test',3,'[1,0,0]'::text::vector)",
+                        &[&key, path, &(i as i32), content],
+                    )
+                    .await
+                    .unwrap();
+            }
+            client
+                .execute(
+                    "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count) VALUES ($1,$2,$3,'test',3,2)",
+                    &[&key, path, &format!("h-{path}")],
+                )
+                .await
+                .unwrap();
+        }
+        // Wording matches only the baseline's shipping passage.
+        let refs = hybrid_search(&key, "Is standard shipping free for an order?", None, &SourceSearchOptions { top_k: 3, max_chars: 8_000, prefer_paths: Vec::new() })
+            .await
+            .unwrap()
+            .unwrap();
+        let baseline = refs.iter().find(|r| r.path.ends_with("Baseline.docx")).expect("baseline passage");
+        let update = refs.iter().find(|r| r.path.ends_with("Update.docx")).expect("current version brought in");
+        assert!(baseline.title.contains("superseded by Northstar_Policy_Update.docx"), "{}", baseline.title);
+        assert!(update.title.contains("current version"), "{}", update.title);
+        assert!(update.snippet.as_deref().unwrap().contains("Rs 1999"));
+        assert!(update.snippet.as_deref().unwrap().starts_with("[Document version: v2.0, effective 2026-12-01, current version]"));
+        client.execute("DELETE FROM llmwiki_source_chunks WHERE project_key = $1", &[&key]).await.unwrap();
+        client.execute("DELETE FROM llmwiki_source_documents WHERE project_key = $1", &[&key]).await.unwrap();
+        set_active_config(None);
+    }
+
     /// Deterministic bag-of-words embedding: texts sharing words get similar
     /// vectors, which is enough to exercise the vector leg end to end.
     fn fake_embedding(text: &str) -> Vec<f32> {
@@ -1291,7 +1462,7 @@ mod tests {
         let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
             return;
         };
-        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url }));
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let embedding: SearchEmbeddingConfig = serde_json::from_value(serde_json::json!({
             "enabled": true,
             "endpoint": spawn_fake_embedding_server(),
@@ -1360,7 +1531,7 @@ mod tests {
         let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
             return;
         };
-        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url.clone() }));
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url.clone(), ..Default::default() }));
         let client = connect(&url).await.unwrap();
         let key = format!("/tmp/llm-wiki-test-{}", uuid::Uuid::new_v4());
         let model = "test-embedding";

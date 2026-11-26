@@ -208,6 +208,42 @@ pub struct AgentKnowledgeContext {
     pub link_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<AgentVersionSummary>,
+    /// Structured knowledge-graph facts (subject → predicate → object) with
+    /// evidence, so clients can draw them; the prompt uses the snippet text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<AgentFact>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFact {
+    pub subject: String,
+    #[serde(default)]
+    pub subject_type: String,
+    pub predicate: String,
+    pub object: String,
+    /// Entity type of the object, or `None` when the object is a value.
+    #[serde(default)]
+    pub object_type: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
+    pub statement: String,
+    #[serde(default)]
+    pub evidence: Vec<AgentFactEvidence>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFactEvidence {
+    pub source_path: String,
+    pub chunk_index: i32,
+    #[serde(default)]
+    pub page: Option<i32>,
+    #[serde(default)]
+    pub quote: String,
+    /// Project-relative image path when the evidence is a figure.
+    #[serde(default)]
+    pub media_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

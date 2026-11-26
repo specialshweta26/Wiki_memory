@@ -2358,6 +2358,7 @@ fn build_knowledge_graph_snapshot(
                     backlinks: page_backlinks,
                     link_count,
                     latest_version: None,
+                    facts: Vec::new(),
                 },
             )
         })

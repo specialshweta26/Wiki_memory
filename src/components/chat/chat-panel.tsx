@@ -6,7 +6,7 @@ import { BookOpen, Plus, Trash2, MessageSquare, X, Maximize2, FolderOpen, FileTe
 import { Button } from "@/components/ui/button"
 import { ChatMessage, StreamingMessage, useSourceFiles, type ChatReferencePreview } from "./chat-message"
 import { ChatInput, type ChatSendOptions } from "./chat-input"
-import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference } from "@/stores/chat-store"
+import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference, type ReferenceFact } from "@/stores/chat-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { resolveTaskLlmConfig } from "@/lib/llm-task-routing"
 import { isReasoningOnlyResponseError, streamChat } from "@/lib/llm-client"
@@ -41,6 +41,7 @@ interface BackendAgentReference {
     relatedTo?: string[]
     outgoingLinks?: string[]
     backlinks?: string[]
+    facts?: ReferenceFact[]
   }
 }
 
@@ -282,6 +283,7 @@ function backendReferenceToMessageReference(ref: BackendAgentReference): Message
       : ref.kind === "web" ? "Web"
         : ref.kind === "source" ? "Source"
           : ref.kind === "graph" ? "Graph"
+          : ref.kind === "image" ? "Image"
             : undefined
   return {
     title: ref.title,
@@ -290,7 +292,11 @@ function backendReferenceToMessageReference(ref: BackendAgentReference): Message
     source,
     url: isWeb ? ref.path : undefined,
     snippet: ref.snippet,
-    graphRelations: ref.knowledgeContext?.relatedTo,
+    // Knowledge-graph fact references draw their own evidence graph; their
+    // related entities are a focus list, not wiki page relations.
+    graphRelations: ref.knowledgeContext?.facts?.length ? undefined : ref.knowledgeContext?.relatedTo,
+    facts: ref.knowledgeContext?.facts,
+    factEntities: ref.knowledgeContext?.facts?.length ? ref.knowledgeContext?.relatedTo : undefined,
   }
 }
 

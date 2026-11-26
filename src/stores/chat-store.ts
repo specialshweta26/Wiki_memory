@@ -24,6 +24,28 @@ export interface Conversation {
   contextFiles?: string[]
 }
 
+export interface ReferenceFactEvidence {
+  sourcePath: string
+  chunkIndex: number
+  page?: number | null
+  quote: string
+  /** Project-relative image file when the evidence is a figure. */
+  mediaPath?: string | null
+}
+
+/** A knowledge-graph fact (subject → predicate → object) with evidence. */
+export interface ReferenceFact {
+  subject: string
+  subjectType: string
+  predicate: string
+  object: string
+  /** Entity type of the object; absent when the object is a value. */
+  objectType?: string | null
+  date?: string | null
+  statement: string
+  evidence: ReferenceFactEvidence[]
+}
+
 export interface MessageReference {
   title: string
   path: string
@@ -32,6 +54,10 @@ export interface MessageReference {
   url?: string
   snippet?: string
   graphRelations?: string[]
+  /** Structured facts for the answer's evidence graph. */
+  facts?: ReferenceFact[]
+  /** Entities the question named (graph focus). */
+  factEntities?: string[]
 }
 
 export interface DisplayMessage {

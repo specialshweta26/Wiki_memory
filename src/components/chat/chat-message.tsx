@@ -39,6 +39,7 @@ import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { getFileCategory, getFileExtension, isTextReadable } from "@/lib/file-types"
 import { AgentFileActivity } from "@/components/chat/agent-file-activity"
 import { ReferenceKnowledgeGraph } from "@/components/chat/reference-knowledge-graph"
+import { AnswerFactGraph, AnswerFigures } from "@/components/chat/answer-fact-graph"
 
 // Module-level cache of source file names
 let cachedSourceFiles: string[] = []
@@ -1146,6 +1147,8 @@ function CitedReferencesPanel({
             )}
           </div>
           <div className="px-2 pb-1.5">
+        <AnswerFigures references={citedPages} onOpenFigure={openCitedPage} />
+        <AnswerFactGraph references={citedPages} onOpenEvidence={openCitedPage} />
         <ReferenceKnowledgeGraph references={citedPages} onOpenReference={openCitedPage} />
         {visiblePages.map((page, i) => {
           const refType = getRefType(page.path, page)

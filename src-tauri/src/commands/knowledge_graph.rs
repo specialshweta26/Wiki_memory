@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_sources (
     built_at     timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (project_key, source_path)
 );
+ALTER TABLE llmwiki_kg_sources ADD COLUMN IF NOT EXISTS figures_hash text NOT NULL DEFAULT '';
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -495,31 +496,51 @@ pub async fn build_source_graph(
         return Ok(SourceGraphOutcome { source_path: rel, status: "not_indexed".to_string(), entities: 0, facts: 0, failed_batches: 0 });
     };
     let content_hash: String = doc.get(0);
+    // Figures are tracked separately: when only they change, only the figure
+    // passages are extracted and merged into the existing graph.
+    let figures: String = client
+        .query_one(
+            "SELECT COALESCE(string_agg(md5(content), ',' ORDER BY chunk_index), '') FROM llmwiki_source_chunks \
+             WHERE project_key = $1 AND source_path = $2 AND kind = 'image'",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| db_error("figure lookup failed", err))?
+        .get(0);
+    let figures_hash = if figures.is_empty() { String::new() } else { sha256_hex(&figures) };
     let model = llm.model.trim().to_string();
+    let mut from_chunk = 0i32;
     if !force {
         if let Some(row) = client
             .query_opt(
-                "SELECT content_hash, model, entities, facts FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2",
+                "SELECT content_hash, model, entities, facts, figures_hash FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2",
                 &[&key, &rel],
             )
             .await
             .map_err(|err| format!("graph lookup failed: {err}"))?
         {
-            let (hash, built_model, entities, facts): (String, String, i32, i32) =
-                (row.get(0), row.get(1), row.get(2), row.get(3));
+            let (hash, built_model, entities, facts, built_figures): (String, String, i32, i32, String) =
+                (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
             if hash == content_hash && built_model == model {
-                return Ok(SourceGraphOutcome {
-                    source_path: rel,
-                    status: "unchanged".to_string(),
-                    entities: entities as usize,
-                    facts: facts as usize,
-                    failed_batches: 0,
-                });
+                if built_figures == figures_hash {
+                    return Ok(SourceGraphOutcome {
+                        source_path: rel,
+                        status: "unchanged".to_string(),
+                        entities: entities as usize,
+                        facts: facts as usize,
+                        failed_batches: 0,
+                    });
+                }
+                from_chunk = crate::commands::source_images::IMAGE_CHUNK_BASE;
             }
         }
     }
 
-    let chunks = load_chunks(&client, &key, &rel).await?;
+    let chunks: Vec<ChunkText> = load_chunks(&client, &key, &rel)
+        .await?
+        .into_iter()
+        .filter(|chunk| chunk.index >= from_chunk)
+        .collect();
     let batches = batch_chunks(&chunks);
     update_progress(&key, |p| {
         p.current_source = Some(rel.clone());
@@ -557,18 +578,19 @@ pub async fn build_source_graph(
         return Err(format!("{failed} of {batch_count} extraction batches failed: {first}"));
     }
     let extractions: Vec<Extraction> = results.into_iter().filter_map(Result::ok).collect();
-    let (entities, facts) = store_extractions(&client, &key, &rel, &extractions).await?;
+    let (entities, facts) = store_extractions(&client, &key, &rel, &extractions, from_chunk).await?;
     client
         .execute(
-            "INSERT INTO llmwiki_kg_sources (project_key, source_path, content_hash, model, entities, facts, built_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT (project_key, source_path) DO UPDATE SET \
+            "INSERT INTO llmwiki_kg_sources (project_key, source_path, content_hash, model, entities, facts, figures_hash, built_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (project_key, source_path) DO UPDATE SET \
              content_hash = EXCLUDED.content_hash, model = EXCLUDED.model, entities = EXCLUDED.entities, \
-             facts = EXCLUDED.facts, built_at = now()",
-            &[&key, &rel, &content_hash, &model, &(entities as i32), &(facts as i32)],
+             facts = EXCLUDED.facts, figures_hash = EXCLUDED.figures_hash, built_at = now()",
+            &[&key, &rel, &content_hash, &model, &(entities as i32), &(facts as i32), &figures_hash],
         )
         .await
         .map_err(|err| format!("record graph build failed: {err}"))?;
-    Ok(SourceGraphOutcome { source_path: rel, status: "built".to_string(), entities, facts, failed_batches: failed })
+    let status = if from_chunk > 0 { "figures_added" } else { "built" };
+    Ok(SourceGraphOutcome { source_path: rel, status: status.to_string(), entities, facts, failed_batches: failed })
 }
 
 /// Replace this source's contribution to the graph with new extractions,
@@ -580,10 +602,11 @@ pub(crate) async fn store_extractions(
     key: &str,
     rel: &str,
     extractions: &[Extraction],
+    from_chunk: i32,
 ) -> Result<(usize, usize), String> {
     let _guard = write_lock().lock().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
-    let result = store_extractions_inner(client, key, rel, extractions).await;
+    let result = store_extractions_inner(client, key, rel, extractions, from_chunk).await;
     match result {
         Ok(counts) => {
             client.batch_execute("COMMIT").await.map_err(|err| format!("graph commit failed: {err}"))?;
@@ -601,10 +624,16 @@ async fn store_extractions_inner(
     key: &str,
     rel: &str,
     extractions: &[Extraction],
+    from_chunk: i32,
 ) -> Result<(usize, usize), String> {
     let db = |err: tokio_postgres::Error| db_error("graph write failed", err);
+    // Replace this source's evidence from `from_chunk` on (0 = everything;
+    // IMAGE_CHUNK_BASE = only figure passages).
     client
-        .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .execute(
+            "DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2 AND chunk_index >= $3",
+            &[&key, &rel, &from_chunk],
+        )
         .await
         .map_err(db)?;
     client
@@ -722,7 +751,16 @@ async fn store_extractions_inner(
         .await
         .map_err(db)?
         .get::<_, i64>(0);
-    Ok((live_entities as usize, fact_ids.len()))
+    let _ = fact_ids;
+    let source_facts = client
+        .query_one(
+            "SELECT count(DISTINCT fact_id) FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(db)?
+        .get::<_, i64>(0);
+    Ok((live_entities as usize, source_facts as usize))
 }
 
 async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity) -> Result<i64, String> {
@@ -789,7 +827,7 @@ pub async fn remove_source_graph(project_path: &str, source_path: &str) -> Resul
     let key = project_key(project_path);
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    store_extractions(&client, &key, &rel, &[]).await?;
+    store_extractions(&client, &key, &rel, &[], 0).await?;
     client
         .execute("DELETE FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
         .await
@@ -799,7 +837,44 @@ pub async fn remove_source_graph(project_path: &str, source_path: &str) -> Resul
 
 /// Build the graph for every indexed source of a project, in the background.
 /// Returns immediately; poll `graph_status` for progress.
-pub fn start_project_build(project_path: String, llm: LlmConfig, force: bool) -> Result<(), String> {
+/// Optional figure step run before graph extraction for each source.
+#[derive(Clone)]
+pub struct FigureStep {
+    pub vision: LlmConfig,
+    pub embedding: crate::commands::search::SearchEmbeddingConfig,
+}
+
+/// Index a source's figures (when enabled) and then build its graph.
+pub async fn enrich_source(
+    project_path: &str,
+    source_path: &str,
+    llm: &LlmConfig,
+    figures: Option<&FigureStep>,
+    force: bool,
+) -> Result<SourceGraphOutcome, String> {
+    let images_enabled = crate::commands::source_index::active_config().is_some_and(|cfg| cfg.images);
+    if let (true, Some(step)) = (images_enabled, figures) {
+        if let Err(err) = crate::commands::source_images::index_source_images(
+            project_path,
+            source_path,
+            &step.vision,
+            &step.embedding,
+            force,
+        )
+        .await
+        {
+            eprintln!("[KnowledgeGraph] figure indexing skipped for {source_path}: {err}");
+        }
+    }
+    build_source_graph(project_path, source_path, llm, force).await
+}
+
+pub fn start_project_build(
+    project_path: String,
+    llm: LlmConfig,
+    figures: Option<FigureStep>,
+    force: bool,
+) -> Result<(), String> {
     let key = project_key(&project_path);
     if progress_for(&key).state == "running" {
         return Err("A knowledge graph build is already running for this project".to_string());
@@ -821,7 +896,7 @@ pub fn start_project_build(project_path: String, llm: LlmConfig, force: bool) ->
             let sources: Vec<String> = rows.into_iter().map(|row| row.get(0)).collect();
             update_progress(&key, |p| p.sources_total = sources.len());
             for source in sources {
-                match build_source_graph(&project_path, &source, &llm, force).await {
+                match enrich_source(&project_path, &source, &llm, figures.as_ref(), force).await {
                     Ok(_) => {}
                     Err(err) => update_progress(&key, |p| p.errors.push(format!("{source}: {err}"))),
                 }
@@ -892,12 +967,17 @@ pub async fn graph_status(project_path: &str) -> GraphStatus {
 #[serde(rename_all = "camelCase")]
 pub struct GraphFact {
     pub subject: String,
+    pub subject_type: String,
     pub predicate: String,
     pub object: String,
+    /// `None` when the object is a value rather than an entity.
+    pub object_type: Option<String>,
     pub statement: String,
     pub date: Option<String>,
     pub confidence: f32,
     pub evidence: Vec<GraphEvidenceRef>,
+    /// Every source of this fact is a superseded document version.
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -907,6 +987,8 @@ pub struct GraphEvidenceRef {
     pub chunk_index: i32,
     pub page: Option<i32>,
     pub quote: String,
+    /// Image file when the evidence is a figure passage.
+    pub media_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -919,23 +1001,9 @@ pub struct GraphEvidence {
     pub chunks: Vec<(String, i32, f64)>,
 }
 
-/// Link entities named in the query, then return their facts with evidence.
-/// `Ok(None)` when the project has no graph.
-pub async fn graph_evidence(
-    client: &Client,
-    key: &str,
-    query: &str,
-    max_facts: i64,
-) -> Result<Option<GraphEvidence>, String> {
-    ensure_schema(client).await?;
-    let has_graph = client
-        .query_one("SELECT EXISTS (SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1)", &[&key])
-        .await
-        .map_err(|err| format!("graph check failed: {err}"))?
-        .get::<_, bool>(0);
-    if !has_graph {
-        return Ok(None);
-    }
+/// Entities named in a query: whole-name matches on a spelling-tolerant
+/// key (longest first), else a word search over names.
+pub(crate) async fn link_entities(client: &Client, key: &str, query: &str) -> Result<Vec<(i64, String)>, String> {
     // Whole-name matching on a spelling-tolerant key (see `phonetic_key`),
     // longest names first.
     let padded = format!(" {} ", phonetic_key(&canonical_key(query)));
@@ -973,6 +1041,28 @@ pub async fn graph_evidence(
             linked.extend(rows.into_iter().map(|row| (row.get(0), row.get(1))));
         }
     }
+    Ok(linked)
+}
+
+/// Link entities named in the query, then return their facts with evidence.
+/// `Ok(None)` when the project has no graph.
+pub async fn graph_evidence(
+    client: &Client,
+    key: &str,
+    query: &str,
+    max_facts: i64,
+) -> Result<Option<GraphEvidence>, String> {
+    ensure_schema(client).await?;
+    let has_graph = client
+        .query_one("SELECT EXISTS (SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1)", &[&key])
+        .await
+        .map_err(|err| format!("graph check failed: {err}"))?
+        .get::<_, bool>(0);
+    if !has_graph {
+        return Ok(None);
+    }
+    let linked = link_entities(client, key, query).await?;
+    let full_tsquery = graph_tsquery(query, &BTreeSet::new());
     if linked.is_empty() && full_tsquery.is_none() {
         return Ok(Some(GraphEvidence::default()));
     }
@@ -996,7 +1086,8 @@ pub async fn graph_evidence(
     let primary: i64 = ids.first().copied().unwrap_or(-1);
     let rows = client
         .query(
-            "SELECT f.id, s.name, f.predicate, COALESCE(o.name, f.object_value, ''), f.statement, f.valid_from, f.confidence \
+            "SELECT f.id, s.name, f.predicate, COALESCE(o.name, f.object_value, ''), f.statement, f.valid_from, f.confidence, \
+                    s.entity_type, o.entity_type \
              FROM llmwiki_kg_facts f JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
              LEFT JOIN llmwiki_kg_entities o ON o.id = f.object_id \
              WHERE f.project_key = $1 AND f.invalid_at IS NULL AND ( \
@@ -1021,38 +1112,38 @@ pub async fn graph_evidence(
                 row.get(0),
                 GraphFact {
                     subject: row.get(1),
+                    subject_type: row.get(7),
                     predicate: row.get(2),
                     object: row.get(3),
+                    object_type: row.get(8),
                     statement: row.get(4),
                     date: row.get(5),
                     confidence: row.get(6),
                     evidence: Vec::new(),
+                    superseded_by: None,
                 },
             )
         })
         .collect();
     let fact_ids: Vec<i64> = facts.iter().map(|(id, _)| *id).collect();
-    let evidence_rows = client
-        .query(
-            "SELECT e.fact_id, e.source_path, e.chunk_index, c.page_start, e.quote FROM llmwiki_kg_evidence e \
-             LEFT JOIN llmwiki_source_chunks c ON c.project_key = e.project_key AND c.source_path = e.source_path \
-             AND c.chunk_index = e.chunk_index WHERE e.fact_id = ANY($1)",
-            &[&fact_ids],
-        )
-        .await
-        .map_err(|err| format!("evidence lookup failed: {err}"))?;
-    let mut by_fact: BTreeMap<i64, Vec<GraphEvidenceRef>> = BTreeMap::new();
-    for row in evidence_rows {
-        by_fact.entry(row.get(0)).or_default().push(GraphEvidenceRef {
-            source_path: row.get(1),
-            chunk_index: row.get(2),
-            page: row.get(3),
-            quote: row.get(4),
-        });
-    }
-    let mut chunk_scores: BTreeMap<(String, i32), f64> = BTreeMap::new();
-    for (rank, (id, fact)) in facts.iter_mut().enumerate() {
+    let mut by_fact = load_evidence(client, &fact_ids).await?;
+    // Facts known only from superseded document versions rank after current
+    // ones and are marked, so an update's values win.
+    let versions = crate::commands::doc_versions::project_versions(client, key).await.unwrap_or_default();
+    for (id, fact) in facts.iter_mut() {
         fact.evidence = by_fact.remove(id).unwrap_or_default();
+        let superseded: Vec<&String> = fact
+            .evidence
+            .iter()
+            .filter_map(|e| versions.get(&e.source_path).and_then(|v| v.superseded_by.as_ref()))
+            .collect();
+        if !fact.evidence.is_empty() && superseded.len() == fact.evidence.len() {
+            fact.superseded_by = superseded.first().map(|s| (*s).clone());
+        }
+    }
+    facts.sort_by_key(|(_, fact)| fact.superseded_by.is_some());
+    let mut chunk_scores: BTreeMap<(String, i32), f64> = BTreeMap::new();
+    for (rank, (_, fact)) in facts.iter_mut().enumerate() {
         for evidence in &fact.evidence {
             *chunk_scores
                 .entry((evidence.source_path.clone(), evidence.chunk_index))
@@ -1067,6 +1158,56 @@ pub async fn graph_evidence(
         facts: facts.into_iter().map(|(_, fact)| fact).collect(),
         chunks,
     }))
+}
+
+async fn load_evidence(client: &Client, fact_ids: &[i64]) -> Result<BTreeMap<i64, Vec<GraphEvidenceRef>>, String> {
+    let rows = client
+        .query(
+            "SELECT e.fact_id, e.source_path, e.chunk_index, c.page_start, e.quote, c.media_path FROM llmwiki_kg_evidence e \
+             LEFT JOIN llmwiki_source_chunks c ON c.project_key = e.project_key AND c.source_path = e.source_path \
+             AND c.chunk_index = e.chunk_index WHERE e.fact_id = ANY($1) ORDER BY e.source_path, e.chunk_index",
+            &[&fact_ids],
+        )
+        .await
+        .map_err(|err| db_error("evidence lookup failed", err))?;
+    let mut by_fact: BTreeMap<i64, Vec<GraphEvidenceRef>> = BTreeMap::new();
+    for row in rows {
+        by_fact.entry(row.get(0)).or_default().push(GraphEvidenceRef {
+            source_path: row.get(1),
+            chunk_index: row.get(2),
+            page: row.get(3),
+            quote: row.get(4),
+            media_path: row.get(5),
+        });
+    }
+    Ok(by_fact)
+}
+
+fn to_agent_fact(fact: &GraphFact) -> crate::agent::types::AgentFact {
+    crate::agent::types::AgentFact {
+        subject: fact.subject.clone(),
+        subject_type: fact.subject_type.clone(),
+        predicate: fact.predicate.clone(),
+        object: fact.object.clone(),
+        object_type: fact.object_type.clone(),
+        date: fact.date.clone(),
+        statement: match &fact.superseded_by {
+            Some(_) => format!("{} (older version)", fact.statement),
+            None => fact.statement.clone(),
+        },
+        evidence: fact
+            .evidence
+            .iter()
+            .take(3)
+            .map(|e| crate::agent::types::AgentFactEvidence {
+                source_path: e.source_path.clone(),
+                chunk_index: e.chunk_index,
+                page: e.page,
+                quote: e.quote.clone(),
+                media_path: e.media_path.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// Render linked facts as one compact, cited reference for the prompt.
@@ -1090,6 +1231,10 @@ pub fn facts_reference(evidence: &GraphEvidence) -> Option<AgentReference> {
             let pages = page_label(first.page, first.page).map(|p| format!(", {p}")).unwrap_or_default();
             line.push_str(&format!(" [{file}{pages}]"));
         }
+        if let Some(by) = &fact.superseded_by {
+            let by = by.rsplit('/').next().unwrap_or(by);
+            line.push_str(&format!(" (older version — superseded by {by}; check it for the current value)"));
+        }
         lines.push(line);
     }
     Some(AgentReference {
@@ -1098,8 +1243,146 @@ pub fn facts_reference(evidence: &GraphEvidence) -> Option<AgentReference> {
         kind: "graph".to_string(),
         snippet: Some(trim_text(&lines.join("\n"), MAX_FACT_REFERENCE_CHARS)),
         score: None,
-        knowledge_context: None,
+        knowledge_context: Some(crate::agent::types::AgentKnowledgeContext {
+            related_to: evidence.entities.clone(),
+            tags: Vec::new(),
+            outgoing_links: Vec::new(),
+            backlinks: Vec::new(),
+            link_count: evidence.facts.len(),
+            latest_version: None,
+            facts: evidence.facts.iter().map(to_agent_fact).collect(),
+        }),
     })
+}
+
+// ── Neighbourhood (graph views) ─────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeighborhoodNode {
+    pub id: i64,
+    pub name: String,
+    pub entity_type: String,
+    pub mentions: i32,
+    pub description: String,
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeighborhoodEdge {
+    pub id: i64,
+    pub source: i64,
+    /// Target entity; `None` for value facts (see `value`).
+    pub target: Option<i64>,
+    pub value: Option<String>,
+    pub predicate: String,
+    pub statement: String,
+    pub date: Option<String>,
+    pub evidence: Vec<GraphEvidenceRef>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Neighborhood {
+    pub nodes: Vec<NeighborhoodNode>,
+    pub edges: Vec<NeighborhoodEdge>,
+}
+
+/// Subgraph for the graph views: facts around the entities a query names (or
+/// one entity id), or the most-mentioned entities and the facts among them.
+pub async fn neighborhood(
+    project_path: &str,
+    query: Option<&str>,
+    entity_id: Option<i64>,
+    limit: i64,
+) -> Result<Neighborhood, String> {
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let limit = limit.clamp(10, 500);
+    let (focus, overview): (Vec<i64>, bool) = match (entity_id, query.map(str::trim).filter(|q| !q.is_empty())) {
+        (Some(id), _) => (vec![id], false),
+        (None, Some(q)) => (link_entities(&client, &key, q).await?.into_iter().map(|(id, _)| id).collect(), false),
+        (None, None) => {
+            let rows = client
+                .query(
+                    "SELECT id FROM llmwiki_kg_entities WHERE project_key = $1 ORDER BY mention_count DESC, id LIMIT 40",
+                    &[&key],
+                )
+                .await
+                .map_err(|err| db_error("overview failed", err))?;
+            (rows.into_iter().map(|row| row.get(0)).collect(), true)
+        }
+    };
+    if focus.is_empty() {
+        return Ok(Neighborhood::default());
+    }
+    let edge_filter = if overview {
+        "f.subject_id = ANY($2) AND f.object_id = ANY($2)"
+    } else {
+        "(f.subject_id = ANY($2) OR f.object_id = ANY($2))"
+    };
+    let rows = client
+        .query(
+            &format!(
+                "SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate, f.statement, f.valid_from \
+                 FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND f.invalid_at IS NULL AND {edge_filter} \
+                 ORDER BY f.confidence DESC, f.id LIMIT $3"
+            ),
+            &[&key, &focus, &limit],
+        )
+        .await
+        .map_err(|err| db_error("neighbourhood facts failed", err))?;
+    let mut edges: Vec<NeighborhoodEdge> = rows
+        .into_iter()
+        .map(|row| NeighborhoodEdge {
+            id: row.get(0),
+            source: row.get(1),
+            target: row.get(2),
+            value: row.get(3),
+            predicate: row.get(4),
+            statement: row.get(5),
+            date: row.get(6),
+            evidence: Vec::new(),
+        })
+        .collect();
+    let edge_ids: Vec<i64> = edges.iter().map(|e| e.id).collect();
+    let mut evidence = load_evidence(&client, &edge_ids).await?;
+    for edge in &mut edges {
+        edge.evidence = evidence.remove(&edge.id).unwrap_or_default().into_iter().take(3).collect();
+    }
+    let mut node_ids: BTreeSet<i64> = focus.iter().copied().collect();
+    for edge in &edges {
+        node_ids.insert(edge.source);
+        if let Some(target) = edge.target {
+            node_ids.insert(target);
+        }
+    }
+    let node_ids: Vec<i64> = node_ids.into_iter().collect();
+    let focus_set: BTreeSet<i64> = if overview { BTreeSet::new() } else { focus.iter().copied().collect() };
+    let rows = client
+        .query(
+            "SELECT id, name, entity_type, mention_count, description FROM llmwiki_kg_entities WHERE id = ANY($1)",
+            &[&node_ids],
+        )
+        .await
+        .map_err(|err| db_error("neighbourhood entities failed", err))?;
+    let nodes = rows
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.get(0);
+            NeighborhoodNode {
+                id,
+                name: row.get(1),
+                entity_type: row.get(2),
+                mentions: row.get(3),
+                description: row.get(4),
+                focus: focus_set.contains(&id),
+            }
+        })
+        .collect();
+    Ok(Neighborhood { nodes, edges })
 }
 
 // ── Tauri commands ──────────────────────────────────────────────────────
@@ -1115,7 +1398,7 @@ pub async fn kg_build(
 ) -> Result<(), String> {
     let llm = crate::api_server::llm_config_for_project(&app, &project_id)
         .ok_or_else(|| "Configure a chat model to build the knowledge graph".to_string())?;
-    start_project_build(project_path, llm, force.unwrap_or(false))
+    start_project_build(project_path, llm, crate::api_server::figure_step_for_project(&app, &project_id), force.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -1128,7 +1411,21 @@ pub async fn kg_build_source(
     run_guarded_async("kg_build_source", async move {
         let llm = crate::api_server::llm_config_for_project(&app, &project_id)
             .ok_or_else(|| "Configure a chat model to build the knowledge graph".to_string())?;
-        build_source_graph(&project_path, &source_path, &llm, false).await
+        let figures = crate::api_server::figure_step_for_project(&app, &project_id);
+        enrich_source(&project_path, &source_path, &llm, figures.as_ref(), false).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn kg_neighborhood(
+    project_path: String,
+    query: Option<String>,
+    entity_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Neighborhood, String> {
+    run_guarded_async("kg_neighborhood", async move {
+        neighborhood(&project_path, query.as_deref(), entity_id, limit.unwrap_or(150)).await
     })
     .await
 }
@@ -1210,7 +1507,7 @@ mod tests {
         let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
             return;
         };
-        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url }));
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let project = format!("/tmp/llm-wiki-kg-test-{}", uuid::Uuid::new_v4());
         let key = project_key(&project);
         let rel = "raw/sources/history.txt";
@@ -1267,6 +1564,42 @@ mod tests {
         assert_eq!(refs[0].path, "kg:facts");
         assert!(refs[0].snippet.as_deref().unwrap().contains("defeated Harshavardhana"));
         assert!(refs.iter().any(|r| r.kind == "source" && r.snippet.as_deref().unwrap_or("").contains("Narmada")));
+
+        // Structured facts travel with the reference for the answer graph.
+        let facts = &refs[0].knowledge_context.as_ref().unwrap().facts;
+        let defeated = facts.iter().find(|f| f.predicate == "defeated").unwrap();
+        assert_eq!(defeated.subject_type, "person");
+        assert_eq!(defeated.object_type.as_deref(), Some("person"));
+        assert_eq!(defeated.evidence[0].page, Some(302));
+
+        // Neighbourhood for the graph view.
+        let hood = neighborhood(&project, Some("Pulakesin II"), None, 50).await.unwrap();
+        assert!(hood.nodes.iter().any(|n| n.name == "Harshavardhana"), "{:?}", hood.nodes);
+        assert!(hood.nodes.iter().any(|n| n.focus && n.name == "Pulakesin II"));
+        assert!(hood.edges.iter().any(|e| e.predicate == "defeated" && e.evidence[0].page == Some(302)));
+        let overview = neighborhood(&project, None, None, 50).await.unwrap();
+        assert!(overview.nodes.len() >= 2);
+
+        // A figure passage is found and returned as an image reference, and
+        // adding it updates the graph incrementally.
+        client
+            .execute(
+                "INSERT INTO llmwiki_source_chunks (project_key, source_path, chunk_index, heading_path, page_start, page_end, content, embedding_model, dims, embedding, kind, media_path) \
+                 VALUES ($1,$2,$3,'Chalukyas',303,303,'[Figure, p. 303] Fig. 4.1 Map of the Chalukya kingdom showing Vatapi and Kanchi.','test',3,'[0,1,0]'::text::vector,'image','wiki/media/history/img-1.png')",
+                &[&key, &rel, &crate::commands::source_images::IMAGE_CHUNK_BASE],
+            )
+            .await
+            .unwrap();
+        let figure_refs = hybrid_search(&project, "map of the Chalukya kingdom", None, &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() })
+            .await
+            .unwrap()
+            .unwrap();
+        let figure = figure_refs.iter().find(|r| r.kind == "image").expect("figure reference");
+        assert_eq!(figure.path, "wiki/media/history/img-1.png");
+        assert!(figure.title.contains("p. 303"), "{}", figure.title);
+        let rebuilt = build_source_graph(&project, rel, &llm, false).await.unwrap();
+        assert_eq!(rebuilt.status, "figures_added", "{rebuilt:?}");
+        assert_eq!(rebuilt.facts, 2, "text facts kept when only figures change");
 
         let status = graph_status(&project).await;
         assert_eq!(status.facts, 2);
@@ -1337,12 +1670,15 @@ mod tests {
             entities: vec!["Pulakesin II".into()],
             facts: vec![GraphFact {
                 subject: "Pulakesin II".into(),
+                subject_type: "person".into(),
                 predicate: "defeated".into(),
                 object: "Harshavardhana".into(),
+                object_type: Some("person".into()),
                 statement: "Pulakesin II defeated Harshavardhana.".into(),
                 date: Some("c. AD 620".into()),
                 confidence: 0.9,
-                evidence: vec![GraphEvidenceRef { source_path: "raw/sources/History.pdf".into(), chunk_index: 3, page: Some(312), quote: String::new() }],
+                evidence: vec![GraphEvidenceRef { source_path: "raw/sources/History.pdf".into(), chunk_index: 3, page: Some(312), quote: String::new(), media_path: None }],
+                superseded_by: None,
             }],
             chunks: Vec::new(),
         };

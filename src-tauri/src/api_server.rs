@@ -387,6 +387,9 @@ fn handle_request(
             handle_source_index_status(app, project_id)
         }
         (&Method::Get, ["projects", project_id, "kg"]) => handle_kg_status(app, project_id),
+        (&Method::Get, ["projects", project_id, "kg", "neighborhood"]) => {
+            handle_kg_neighborhood(app, project_id, query)
+        }
         (&Method::Post, ["projects", project_id, "kg", "build"]) => handle_kg_build(app, project_id, body),
         (&Method::Post, ["projects", project_id, "kg", "search"]) => handle_kg_search(app, project_id, body),
         (&Method::Post, ["projects", project_id, "sources", "index"]) => {
@@ -2468,6 +2471,34 @@ fn project_llm_config(parsed: &Value, project_id: &str) -> Option<agent::provide
     serde_json::from_value(profile).ok()
 }
 
+/// Vision model for describing figures: the Multimodal settings when they
+/// name their own model, otherwise the project's main model.
+pub(crate) fn vision_llm_config_for_project(app: &AppHandle, project_id: &str) -> Option<agent::provider::LlmConfig> {
+    let parsed = load_app_state(app)?;
+    if let Some(mm) = parsed.get("multimodalConfig") {
+        let use_main = mm.get("useMainLlm").and_then(Value::as_bool).unwrap_or(true);
+        if !use_main {
+            if let Ok(config) = serde_json::from_value::<agent::provider::LlmConfig>(mm.clone()) {
+                if config.is_usable_for_backend_http() {
+                    return Some(config);
+                }
+            }
+        }
+    }
+    llm_config_for_project(app, project_id)
+}
+
+/// Vision + embedding configs for indexing figures, when both are available.
+pub(crate) fn figure_step_for_project(
+    app: &AppHandle,
+    project_id: &str,
+) -> Option<commands::knowledge_graph::FigureStep> {
+    Some(commands::knowledge_graph::FigureStep {
+        vision: vision_llm_config_for_project(app, project_id)?,
+        embedding: load_embedding_config(app)?,
+    })
+}
+
 /// LLM config the Agent would use for this project (project override or global).
 pub(crate) fn llm_config_for_project(app: &AppHandle, project_id: &str) -> Option<agent::provider::LlmConfig> {
     load_agent_runtime_config(app, Some(project_id)).llm
@@ -2980,6 +3011,29 @@ fn handle_kg_status(app: &AppHandle, project_id: &str) -> ApiResponse {
     ok(json!({ "ok": true, "projectId": project.id, "status": status }))
 }
 
+fn handle_kg_neighborhood(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    let entity = match params.get("entity").map(|v| v.parse::<i64>()) {
+        Some(Ok(id)) => Some(id),
+        Some(Err(_)) => return err(400, "entity must be a numeric entity id"),
+        None => None,
+    };
+    let limit = params.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(150);
+    match tauri::async_runtime::block_on(commands::knowledge_graph::neighborhood(
+        &project.path,
+        params.get("q").map(String::as_str),
+        entity,
+        limit,
+    )) {
+        Ok(graph) => ok(json!({ "ok": true, "projectId": project.id, "nodes": graph.nodes, "edges": graph.edges })),
+        Err(e) => err(400, e),
+    }
+}
+
 fn handle_kg_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
     let project = match resolve_project(app, project_id) {
         Ok(project) => project,
@@ -2996,7 +3050,8 @@ fn handle_kg_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse
     let Some(llm) = llm_config_for_project(app, &project.id) else {
         return err(400, "Configure a chat model to build the knowledge graph");
     };
-    match commands::knowledge_graph::start_project_build(project.path.clone(), llm, req.force) {
+    let figures = figure_step_for_project(app, &project.id);
+    match commands::knowledge_graph::start_project_build(project.path.clone(), llm, figures, req.force) {
         Ok(()) => ok(json!({ "ok": true, "projectId": project.id, "started": true })),
         Err(e) => err(409, e),
     }

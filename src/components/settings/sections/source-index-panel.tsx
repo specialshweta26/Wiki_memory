@@ -87,7 +87,8 @@ export function SourceIndexPanel() {
     saved === null ||
     saved.enabled !== config.enabled ||
     saved.postgresUrl !== config.postgresUrl ||
-    Boolean(saved.knowledgeGraph) !== Boolean(config.knowledgeGraph)
+    Boolean(saved.knowledgeGraph) !== Boolean(config.knowledgeGraph) ||
+    Boolean(saved.images) !== Boolean(config.images)
 
   async function run<T>(kind: "save" | "test" | "index", action: () => Promise<T>, done: (value: T) => Message) {
     setBusy(kind)
@@ -209,6 +210,14 @@ export function SourceIndexPanel() {
               onChange={(e) => setConfig((c) => ({ ...c, knowledgeGraph: e.target.checked }))}
             />
             {t("settings.sections.embedding.kgAuto")}
+          </label>
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={Boolean(config.images)}
+              onChange={(e) => setConfig((c) => ({ ...c, images: e.target.checked }))}
+            />
+            {t("settings.sections.embedding.kgImages")}
           </label>
           <div className="flex flex-wrap items-center gap-2">
             <Button

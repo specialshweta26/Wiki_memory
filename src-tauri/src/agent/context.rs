@@ -72,6 +72,7 @@ fn build_system_context(
         "You are the LLM Wiki backend Agent.",
         "Answer using the current project context, available tools, and cited references.",
         "If evidence is insufficient, say what is missing instead of inventing facts.",
+        "Passages may come from several versions of the same document and are labelled with version, effective date and status. Use the version in effect on the date the question concerns (the current version for present or future dates; an older version only for dates before the update took effect). Sections an update does not change remain valid from the older version. State which version and effective date you used, and mention the superseded value when it differs.",
         "Read every retrieved snippet, including [source] passages from the original documents, before concluding that a fact is not stated. When a snippet states a name, owner, author, date, or version, quote it exactly and cite its path. Never guess names or dates, and never present a wiki page's created/updated date as the document's date.",
         "When using references, mention the relevant page paths naturally.",
         "Do not claim that internet or local-source search is unavailable when those tools are enabled; use the provided tool context and tool hints.",
@@ -419,6 +420,7 @@ mod tests {
                     author: "agent".to_string(),
                     tool: "wiki.write_page".to_string(),
                 }),
+                facts: Vec::new(),
             }),
         }];
         let rendered = build_user_context(AgentContextInput {

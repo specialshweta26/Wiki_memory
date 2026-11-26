@@ -32,7 +32,6 @@ use super::workspace::{agent_workspace_display, AGENT_WORKSPACE_DIR};
 // React UI. API and MCP callers bypass the UI, so safety and cost boundaries
 // must live here.
 const DEFAULT_CHAT_SEARCH_RESULTS: usize = 5;
-const SUBSTANTIVE_PLAIN_ANSWER_CHARS: usize = 600;
 const MAX_CHAT_SEARCH_RESULTS: usize = 10;
 const MAX_IMAGES_PER_TURN: usize = 5;
 const MAX_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
@@ -1582,16 +1581,32 @@ impl AgentRuntime {
                 });
             }
 
-            // Accept a long plain-text reply as the final answer once
-            // evidence has been retrieved: the model answered without the
-            // JSON envelope, and regenerating it would double the wait.
+            // Models often answer in plain text instead of the JSON
+            // envelope. Recover without surfacing a rejection: once evidence
+            // exists (or for small talk) the text is the answer; before any
+            // retrieval, run the search the answer needs and continue.
             let action = if action.action.eq_ignore_ascii_case("invalid_tool_json")
-                && is_substantive_plain_answer(&raw, &references)
+                && !looks_like_agent_tool_json(raw.trim())
             {
-                AgentLoopAction {
-                    action: "final".to_string(),
-                    answer: Some(raw.trim().to_string()),
-                    ..AgentLoopAction::default()
+                match plain_text_recovery(
+                    &raw,
+                    &references,
+                    retrieval_steps > 0,
+                    router.intent,
+                    request.tools.wiki,
+                    request.retrieval_mode,
+                ) {
+                    PlainTextRecovery::Final => AgentLoopAction {
+                        action: "final".to_string(),
+                        answer: Some(raw.trim().to_string()),
+                        ..AgentLoopAction::default()
+                    },
+                    PlainTextRecovery::Retrieve(tool) => AgentLoopAction {
+                        action: "tool".to_string(),
+                        tool: Some(tool.to_string()),
+                        query: Some(message.to_string()),
+                        ..AgentLoopAction::default()
+                    },
                 }
             } else {
                 action
@@ -3309,14 +3324,33 @@ fn contextualize_retrieval_query(
     trim_chars(&format!("{} {}", subject.join(" "), query.trim()), 200)
 }
 
-/// A plain-text model reply that is clearly an answer, not a plan: long
-/// enough to be one, not tool JSON, and produced after retrieval returned
-/// evidence. Shorter replies go through the finalize step instead.
-fn is_substantive_plain_answer(raw: &str, references: &[AgentReference]) -> bool {
-    let trimmed = raw.trim();
-    !references.is_empty()
-        && !looks_like_agent_tool_json(trimmed)
-        && trimmed.chars().count() >= SUBSTANTIVE_PLAIN_ANSWER_CHARS
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlainTextRecovery {
+    /// Use the plain text as the final answer.
+    Final,
+    /// Run this retrieval tool with the user's message first.
+    Retrieve(&'static str),
+}
+
+/// What to do with a plain-text reply that was not tool JSON.
+fn plain_text_recovery(
+    raw: &str,
+    references: &[AgentReference],
+    retrieval_done: bool,
+    intent: super::router::QueryIntent,
+    wiki_tools: bool,
+    retrieval_mode: AgentRetrievalMode,
+) -> PlainTextRecovery {
+    let has_evidence = !references.is_empty() || retrieval_done;
+    let small_talk = matches!(intent, super::router::QueryIntent::SimpleConversational);
+    if has_evidence || small_talk || !wiki_tools || raw.trim().is_empty() {
+        return PlainTextRecovery::Final;
+    }
+    PlainTextRecovery::Retrieve(if retrieval_mode == AgentRetrievalMode::Faithful {
+        "source.search"
+    } else {
+        "wiki.search"
+    })
 }
 
 fn looks_like_agent_tool_json(value: &str) -> bool {
@@ -5462,7 +5496,8 @@ mod tests {
     }
 
     #[test]
-    fn long_plain_text_after_retrieval_is_accepted_as_an_answer() {
+    fn plain_text_replies_recover_without_rejection() {
+        use super::super::router::QueryIntent;
         let reference = AgentReference {
             title: "PRD".to_string(),
             path: "raw/sources/prd.docx".to_string(),
@@ -5471,13 +5506,30 @@ mod tests {
             score: None,
             knowledge_context: None,
         };
-        let answer = "## Functional requirements\n\n".to_string() + &"- EXE-01 Growth Score on the executive dashboard.\n".repeat(20);
-        assert!(is_substantive_plain_answer(&answer, std::slice::from_ref(&reference)));
-        // No evidence yet, a short plan, or tool JSON are not answers.
-        assert!(!is_substantive_plain_answer(&answer, &[]));
-        assert!(!is_substantive_plain_answer("I need to read the PRD first.", std::slice::from_ref(&reference)));
-        let tool_json = format!("{{\"action\":\"tool\",\"tool\":\"wiki.search\",\"query\":\"{}\"", "x".repeat(700));
-        assert!(!is_substantive_plain_answer(&tool_json, std::slice::from_ref(&reference)));
+        let evidence = std::slice::from_ref(&reference);
+        // Short answers after retrieval are accepted as they are.
+        assert_eq!(
+            plain_text_recovery("Gouri owns the PRD.", evidence, false, QueryIntent::Ambiguous, true, AgentRetrievalMode::Standard),
+            PlainTextRecovery::Final
+        );
+        // Small talk needs no retrieval.
+        assert_eq!(
+            plain_text_recovery("Hi! How can I help?", &[], false, QueryIntent::SimpleConversational, true, AgentRetrievalMode::Standard),
+            PlainTextRecovery::Final
+        );
+        // Before any evidence, retrieve first (source.search in faithful mode).
+        assert_eq!(
+            plain_text_recovery("I'll look that up.", &[], false, QueryIntent::Ambiguous, true, AgentRetrievalMode::Standard),
+            PlainTextRecovery::Retrieve("wiki.search")
+        );
+        assert_eq!(
+            plain_text_recovery("Let me check.", &[], false, QueryIntent::Ambiguous, true, AgentRetrievalMode::Faithful),
+            PlainTextRecovery::Retrieve("source.search")
+        );
+        assert_eq!(
+            plain_text_recovery("Answer.", &[], false, QueryIntent::Ambiguous, false, AgentRetrievalMode::Standard),
+            PlainTextRecovery::Final
+        );
     }
 
     #[test]
