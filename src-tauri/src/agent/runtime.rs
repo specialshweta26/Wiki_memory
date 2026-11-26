@@ -2279,6 +2279,8 @@ impl AgentRuntime {
                     .map(str::trim)
                     .filter(|query| !query.is_empty())
                     .ok_or_else(|| format!("{tool} requires query"))?;
+                let query = contextualize_retrieval_query(query, &request.history);
+                let query = query.as_str();
                 let mut input = serde_json::json!({
                     "query": query,
                     "topK": top_k,
@@ -3080,6 +3082,7 @@ Choose exactly one action per turn:\n\
 3b. {{\"action\":\"tool\",\"tool\":\"workspace.append_file\",\"path\":\"deck/index.html\",\"content\":\"...\"}}\n\
 4. {{\"action\":\"final\",\"answer\":\"...\"}}\n\
 Use tools when they are useful, then wait for the observation in the next turn before deciding the next step.\n\
+	Search queries must be standalone. When the latest message is a follow-up such as \"yes\", \"tell me more\", \"about 1\" or \"what about him\", resolve it from the conversation history and search for the named subject (for example \"Pulakesin I Chalukya\"), never the literal follow-up words. A new subject needs its own search: never say the sources lack information about something you have not searched for by name in this turn.\n\
 	Do not return natural-language plans such as \"I need to read...\" or \"Let me search...\". If you intend to read/search/write/run something, return the matching tool JSON action in this turn.\n\
 	Do not merely announce that you will use a skill or tool. If a skill references a file under its own directory, call skill.read_file with a relative path. If a skill requires an actual command-line generation step, call shell.exec.\n\
 	Use skill.read_file for skill Markdown/reference files. Do not use shell.exec, test, cat, or ls merely to inspect skill files or optional preference files.\n\
@@ -3243,6 +3246,67 @@ fn parse_agent_loop_action(raw: &str) -> AgentLoopAction {
         ),
         ..AgentLoopAction::default()
     }
+}
+
+/// Turn a follow-up query with no searchable words ("yes", "about 1",
+/// "more") into one about the subject under discussion, taken from recent
+/// conversation: bold spans and capitalised names in the last assistant
+/// reply, then capitalised names and content words from earlier user turns.
+/// Queries that already contain content words are returned unchanged.
+fn contextualize_retrieval_query(
+    query: &str,
+    history: &[super::types::AgentConversationMessage],
+) -> String {
+    if !tools::source_query_term_list(&query.to_lowercase()).is_empty() || history.is_empty() {
+        return query.to_string();
+    }
+    let mut subject: Vec<String> = Vec::new();
+    let mut push = |value: &str, subject: &mut Vec<String>| {
+        let value = value.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+        if value.chars().count() >= 2
+            && !subject.iter().any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            subject.push(value);
+        }
+    };
+    let recent: Vec<&super::types::AgentConversationMessage> = history.iter().rev().take(4).collect();
+    for message in &recent {
+        if message.role != "assistant" {
+            continue;
+        }
+        for (index, part) in message.content.split("**").enumerate() {
+            if index % 2 == 1 && part.chars().count() <= 60 {
+                push(part, &mut subject);
+            }
+        }
+        break;
+    }
+    for message in &recent {
+        let mut sentence_start = true;
+        for word in message.content.split_whitespace() {
+            let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let capitalised = clean.chars().next().is_some_and(char::is_uppercase)
+                && clean.chars().count() >= 3
+                && !tools::source_query_term_list(&clean.to_lowercase()).is_empty();
+            if capitalised && !sentence_start {
+                push(clean, &mut subject);
+            }
+            sentence_start = word.ends_with(['.', '?', '!', ':']);
+        }
+        if subject.len() >= 4 {
+            break;
+        }
+    }
+    if subject.is_empty() {
+        if let Some(user) = recent.iter().find(|m| m.role == "user" && !tools::source_query_term_list(&m.content.to_lowercase()).is_empty()) {
+            push(&user.content, &mut subject);
+        }
+    }
+    if subject.is_empty() {
+        return query.to_string();
+    }
+    subject.truncate(4);
+    trim_chars(&format!("{} {}", subject.join(" "), query.trim()), 200)
 }
 
 /// A plain-text model reply that is clearly an answer, not a plan: long
@@ -5374,6 +5438,27 @@ mod tests {
         assert!(sanitize_user_input_request(&invalid)
             .unwrap_err()
             .contains("at least one valid field"));
+    }
+
+    #[test]
+    fn follow_up_queries_are_resolved_from_conversation() {
+        use super::super::types::AgentConversationMessage as Msg;
+        let msg = |role: &str, content: &str| Msg { role: role.to_string(), content: content.to_string() };
+        let history = vec![
+            msg("user", "tell me more about pulakesin"),
+            msg("assistant", "Pulakesin II was the greatest ruler of the Badami Chalukyas."),
+            msg("user", "About 1"),
+            msg("assistant", "Do you mean **Pulakesin I**? If so, what would you like to know about him?"),
+        ];
+        let query = contextualize_retrieval_query("yes", &history);
+        assert!(query.starts_with("Pulakesin I"), "{query}");
+        // Queries with real content words are left alone.
+        assert_eq!(contextualize_retrieval_query("Ashoka edicts", &history), "Ashoka edicts");
+        // No history: unchanged.
+        assert_eq!(contextualize_retrieval_query("yes", &[]), "yes");
+        // Without bold or names, fall back to the last user question with content.
+        let plain = vec![msg("user", "kings of badami"), msg("assistant", "there were several kings.")];
+        assert!(contextualize_retrieval_query("more", &plain).contains("kings of badami"));
     }
 
     #[test]

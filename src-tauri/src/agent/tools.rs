@@ -3044,7 +3044,9 @@ const SOURCE_STOPWORDS: &[&str] = &[
     "the", "their", "them", "then", "there", "these", "they", "this", "those", "through",
     "to", "under", "up", "us", "was", "we", "were", "what", "when", "where", "which", "while",
     "who", "whom", "why", "will", "with", "would", "you", "your", "raw", "source", "sources",
-    "file", "files", "wiki", "document", "documents", "according", "原始资料", "原始文件",
+    "file", "files", "wiki", "document", "documents", "according", "yes", "yeah", "yep", "yup",
+    "okay", "sure", "thanks", "thank", "continue", "elaborate", "else", "again", "that's",
+    "it's", "原始资料", "原始文件",
     "源文件",
 ];
 
