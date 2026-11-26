@@ -15,6 +15,25 @@ const STORE_KEY = "sourceIndexConfig"
 export interface SourceIndexConfig {
   enabled: boolean
   postgresUrl: string
+  /** Extract the evidence-backed knowledge graph after each import. */
+  knowledgeGraph?: boolean
+}
+
+export interface KnowledgeGraphStatus {
+  entities: number
+  facts: number
+  sourcesBuilt: number
+  sourcesIndexed: number
+  progress: {
+    state: "idle" | "running" | "done" | "error"
+    currentSource: string | null
+    sourcesDone: number
+    sourcesTotal: number
+    batchesDone: number
+    batchesTotal: number
+    errors: string[]
+  }
+  error?: string
 }
 
 export interface SourceIndexStatus {
@@ -43,7 +62,7 @@ export interface SourceIndexSummary {
 }
 
 export function defaultSourceIndexConfig(): SourceIndexConfig {
-  return { enabled: false, postgresUrl: DEFAULT_SOURCE_INDEX_URL }
+  return { enabled: false, postgresUrl: DEFAULT_SOURCE_INDEX_URL, knowledgeGraph: false }
 }
 
 export async function loadSourceIndexConfig(): Promise<SourceIndexConfig> {
@@ -54,7 +73,11 @@ export async function loadSourceIndexConfig(): Promise<SourceIndexConfig> {
 
 /** Persist the config and apply it to the running backend immediately. */
 export async function saveSourceIndexConfig(config: SourceIndexConfig): Promise<void> {
-  const normalized = { enabled: config.enabled, postgresUrl: config.postgresUrl.trim() }
+  const normalized = {
+    enabled: config.enabled,
+    postgresUrl: config.postgresUrl.trim(),
+    knowledgeGraph: Boolean(config.knowledgeGraph),
+  }
   const store = await load("app-state.json", { autoSave: true, defaults: {} })
   await store.set(STORE_KEY, normalized)
   await store.save()
@@ -100,7 +123,16 @@ export async function indexSourceAfterIngest(
   }
   if (!config.enabled || !config.postgresUrl.trim()) return null
   try {
-    return await invoke<SourceIndexOutcome>("source_index_document", { projectPath, sourcePath, cfg })
+    const outcome = await invoke<SourceIndexOutcome>("source_index_document", { projectPath, sourcePath, cfg })
+    const projectId = useWikiStore.getState().project?.id
+    if (config.knowledgeGraph && projectId && (outcome.status === "indexed" || outcome.status === "unchanged")) {
+      // Graph extraction calls the LLM per batch and can take minutes for a
+      // large book; run it in the background so the import finishes now.
+      void invoke("kg_build_source", { projectId, projectPath, sourcePath }).catch((err) =>
+        console.warn(`[knowledge-graph] build failed for "${sourcePath}":`, err instanceof Error ? err.message : err),
+      )
+    }
+    return outcome
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     console.warn(`[source-index] indexing failed for "${sourcePath}": ${message}`)
@@ -109,7 +141,20 @@ export async function indexSourceAfterIngest(
 }
 
 /** Remove a deleted source's chunks. Never throws. */
+export function getKnowledgeGraphStatus(projectPath: string): Promise<KnowledgeGraphStatus> {
+  return invoke<KnowledgeGraphStatus>("kg_status", { projectPath })
+}
+
+export function buildKnowledgeGraph(projectId: string, projectPath: string, force = false): Promise<void> {
+  return invoke("kg_build", { projectId, projectPath, force })
+}
+
 export async function removeSourceFromIndex(projectPath: string, sourcePath: string): Promise<void> {
+  try {
+    await invoke("kg_remove_source", { projectPath, sourcePath })
+  } catch (err) {
+    console.warn(`[knowledge-graph] remove failed for "${sourcePath}":`, err instanceof Error ? err.message : err)
+  }
   try {
     await invoke("source_index_remove", { projectPath, sourcePath })
   } catch (err) {

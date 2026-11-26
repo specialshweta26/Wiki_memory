@@ -146,7 +146,7 @@ fn client_cell() -> &'static tokio::sync::Mutex<Option<CachedClient>> {
 
 /// Writes use explicit BEGIN/COMMIT on the shared connection, so they are
 /// serialised. Reads may run concurrently.
-fn write_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn write_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -187,7 +187,7 @@ async fn connect(url: &str) -> Result<Arc<Client>, String> {
     Ok(client)
 }
 
-async fn active_client() -> Result<Arc<Client>, String> {
+pub(crate) async fn active_client() -> Result<Arc<Client>, String> {
     let cfg = active_config().ok_or_else(|| "Source index is not enabled".to_string())?;
     connect(cfg.url().unwrap_or_default()).await
 }
@@ -461,7 +461,7 @@ pub struct IndexStatus {
     pub error: Option<String>,
 }
 
-fn source_rel_for(project_path: &str, source_path: &str) -> Result<String, String> {
+pub(crate) fn source_rel_for(project_path: &str, source_path: &str) -> Result<String, String> {
     let normalized = source_path.replace('\\', "/");
     let project = project_key(project_path);
     let rel = normalized
@@ -474,7 +474,7 @@ fn source_rel_for(project_path: &str, source_path: &str) -> Result<String, Strin
     Ok(rel)
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -883,7 +883,7 @@ fn build_spans(hits: &[Hit], radius: i32, max_spans: usize) -> Vec<Span> {
     spans
 }
 
-fn page_label(start: Option<i32>, end: Option<i32>) -> Option<String> {
+pub(crate) fn page_label(start: Option<i32>, end: Option<i32>) -> Option<String> {
     match (start, end) {
         (Some(a), Some(b)) if a != b => Some(format!("pp. {}–{}", a.min(b), a.max(b))),
         (Some(a), _) | (None, Some(a)) => Some(format!("p. {a}")),
@@ -965,8 +965,23 @@ pub async fn hybrid_search(
             *fused.entry((row.get(0), row.get(1))).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
+    // Graph leg: chunks cited as evidence by facts about entities named in
+    // the query. A graph error never fails the search.
+    let graph = match crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 30).await {
+        Ok(graph) => graph,
+        Err(err) => {
+            eprintln!("[SourceIndex] knowledge graph leg skipped: {err}");
+            None
+        }
+    };
+    if let Some(graph) = graph.as_ref() {
+        for (rank, (source_path, chunk_index, _)) in graph.chunks.iter().take(candidate_limit as usize).enumerate() {
+            *fused.entry((source_path.clone(), *chunk_index)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    let fact_reference = graph.as_ref().and_then(crate::commands::knowledge_graph::facts_reference);
     if fused.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(fact_reference.into_iter().collect()));
     }
 
     let preferred: BTreeSet<String> = options
@@ -1017,6 +1032,10 @@ pub async fn hybrid_search(
 
     let mut remaining = max_chars;
     let mut references = Vec::new();
+    if let Some(reference) = fact_reference {
+        remaining = remaining.saturating_sub(reference.snippet.as_deref().map(|s| s.chars().count()).unwrap_or(0));
+        references.push(reference);
+    }
     for span in spans {
         if remaining < 400 {
             break;

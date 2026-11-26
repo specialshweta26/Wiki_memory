@@ -386,6 +386,9 @@ fn handle_request(
         (&Method::Get, ["projects", project_id, "sources", "index"]) => {
             handle_source_index_status(app, project_id)
         }
+        (&Method::Get, ["projects", project_id, "kg"]) => handle_kg_status(app, project_id),
+        (&Method::Post, ["projects", project_id, "kg", "build"]) => handle_kg_build(app, project_id, body),
+        (&Method::Post, ["projects", project_id, "kg", "search"]) => handle_kg_search(app, project_id, body),
         (&Method::Post, ["projects", project_id, "sources", "index"]) => {
             handle_source_index_build(app, project_id, body)
         }
@@ -2465,6 +2468,11 @@ fn project_llm_config(parsed: &Value, project_id: &str) -> Option<agent::provide
     serde_json::from_value(profile).ok()
 }
 
+/// LLM config the Agent would use for this project (project override or global).
+pub(crate) fn llm_config_for_project(app: &AppHandle, project_id: &str) -> Option<agent::provider::LlmConfig> {
+    load_agent_runtime_config(app, Some(project_id)).llm
+}
+
 fn load_agent_runtime_config(app: &AppHandle, project_id: Option<&str>) -> AgentRuntimeConfig {
     let Some(parsed) = load_app_state(app) else {
         return AgentRuntimeConfig::default();
@@ -2953,6 +2961,68 @@ fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRes
             "results": results,
         })),
         Err(e) => err(500, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KgSearchRequest {
+    query: String,
+    max_facts: Option<i64>,
+}
+
+fn handle_kg_status(app: &AppHandle, project_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let status = tauri::async_runtime::block_on(commands::knowledge_graph::graph_status(&project.path));
+    ok(json!({ "ok": true, "projectId": project.id, "status": status }))
+}
+
+fn handle_kg_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: SourceIndexBuildRequest = if body.trim().is_empty() {
+        SourceIndexBuildRequest::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(req) => req,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let Some(llm) = llm_config_for_project(app, &project.id) else {
+        return err(400, "Configure a chat model to build the knowledge graph");
+    };
+    match commands::knowledge_graph::start_project_build(project.path.clone(), llm, req.force) {
+        Ok(()) => ok(json!({ "ok": true, "projectId": project.id, "started": true })),
+        Err(e) => err(409, e),
+    }
+}
+
+fn handle_kg_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: KgSearchRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    let key = commands::source_index::project_key(&project.path);
+    let result = tauri::async_runtime::block_on(async {
+        let client = commands::source_index::active_client().await?;
+        commands::knowledge_graph::graph_evidence(&client, &key, &req.query, req.max_facts.unwrap_or(30).clamp(1, 100)).await
+    });
+    match result {
+        Ok(Some(evidence)) => ok(json!({ "ok": true, "projectId": project.id, "entities": evidence.entities, "facts": evidence.facts })),
+        Ok(None) => ok(json!({ "ok": true, "projectId": project.id, "entities": [], "facts": [], "note": "This project has no knowledge graph yet. Build it first." })),
+        Err(e) => err(400, e),
     }
 }
 

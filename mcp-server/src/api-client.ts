@@ -267,6 +267,13 @@ export class LlmWikiApiClient {
     }
   }
 
+  async knowledgeGraph(projectId = "current", action: "status" | "build" | "search", options: { query?: string; force?: boolean; maxFacts?: number } = {}): Promise<Record<string, unknown>> {
+    const base = `/projects/${encodeURIComponent(projectId)}/kg`
+    if (action === "status") return this.request(base)
+    if (action === "build") return this.request(`${base}/build`, { method: "POST", body: { force: options.force ?? false } })
+    return this.request(`${base}/search`, { method: "POST", body: { query: options.query, maxFacts: options.maxFacts } })
+  }
+
   async sourceIndex(projectId = "current", action: "status" | "build", force = false): Promise<Record<string, unknown>> {
     const path = `/projects/${encodeURIComponent(projectId)}/sources/index`
     return action === "status"

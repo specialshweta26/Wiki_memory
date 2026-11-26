@@ -6,11 +6,14 @@ import { Label } from "@/components/ui/label"
 import { useWikiStore } from "@/stores/wiki-store"
 import {
   DEFAULT_SOURCE_INDEX_URL,
+  buildKnowledgeGraph,
+  getKnowledgeGraphStatus,
   getSourceIndexStatus,
   indexAllSources,
   loadSourceIndexConfig,
   saveSourceIndexConfig,
   testSourceIndexConnection,
+  type KnowledgeGraphStatus,
   type SourceIndexConfig,
   type SourceIndexStatus,
 } from "@/lib/source-index"
@@ -26,6 +29,8 @@ type Message = { kind: "ok" | "error"; text: string } | null
 export function SourceIndexPanel() {
   const { t } = useTranslation()
   const projectPath = useWikiStore((s) => s.project?.path ?? null)
+  const projectId = useWikiStore((s) => s.project?.id ?? null)
+  const [graph, setGraph] = useState<KnowledgeGraphStatus | null>(null)
   const embeddingReady = useWikiStore((s) => {
     const cfg = s.embeddingConfig
     return Boolean(cfg.enabled && cfg.endpoint && cfg.model)
@@ -55,11 +60,34 @@ export function SourceIndexPanel() {
       .catch(() => {})
   }, [])
 
-  useEffect(() => {
-    if (saved?.enabled) void refreshStatus()
-  }, [saved, refreshStatus])
+  const refreshGraph = useCallback(async () => {
+    if (!projectPath) return
+    try {
+      setGraph(await getKnowledgeGraphStatus(projectPath))
+    } catch {
+      setGraph(null)
+    }
+  }, [projectPath])
 
-  const dirty = saved === null || saved.enabled !== config.enabled || saved.postgresUrl !== config.postgresUrl
+  useEffect(() => {
+    if (saved?.enabled) {
+      void refreshStatus()
+      void refreshGraph()
+    }
+  }, [saved, refreshStatus, refreshGraph])
+
+  // Poll while a background graph build is running.
+  useEffect(() => {
+    if (graph?.progress.state !== "running") return
+    const timer = window.setInterval(() => void refreshGraph(), 3000)
+    return () => window.clearInterval(timer)
+  }, [graph?.progress.state, refreshGraph])
+
+  const dirty =
+    saved === null ||
+    saved.enabled !== config.enabled ||
+    saved.postgresUrl !== config.postgresUrl ||
+    Boolean(saved.knowledgeGraph) !== Boolean(config.knowledgeGraph)
 
   async function run<T>(kind: "save" | "test" | "index", action: () => Promise<T>, done: (value: T) => Message) {
     setBusy(kind)
@@ -167,6 +195,57 @@ export function SourceIndexPanel() {
               })
             : status.error}
           {status.models.length > 0 && ` · ${status.models.join(", ")}`}
+        </div>
+      )}
+
+      {saved?.enabled && (
+        <div className="space-y-2 rounded-md border border-dashed p-3">
+          <div className="text-sm font-medium">{t("settings.sections.embedding.kgTitle")}</div>
+          <p className="text-xs text-muted-foreground">{t("settings.sections.embedding.kgHint")}</p>
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={Boolean(config.knowledgeGraph)}
+              onChange={(e) => setConfig((c) => ({ ...c, knowledgeGraph: e.target.checked }))}
+            />
+            {t("settings.sections.embedding.kgAuto")}
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy !== null || !projectId || !projectPath || graph?.progress.state === "running"}
+              onClick={() =>
+                run("index", async () => {
+                  await buildKnowledgeGraph(projectId!, projectPath!)
+                  await refreshGraph()
+                }, () => ({ kind: "ok", text: t("settings.sections.embedding.kgStarted") }))
+              }
+            >
+              {graph?.progress.state === "running" ? t("settings.sections.embedding.kgBuilding") : t("settings.sections.embedding.kgBuild")}
+            </Button>
+            {graph && (
+              <span className="text-xs text-muted-foreground">
+                {t("settings.sections.embedding.kgStatus", {
+                  entities: graph.entities,
+                  facts: graph.facts,
+                  built: graph.sourcesBuilt,
+                  indexed: graph.sourcesIndexed,
+                })}
+                {graph.progress.state === "running" &&
+                  ` · ${t("settings.sections.embedding.kgProgress", {
+                    done: graph.progress.batchesDone,
+                    total: graph.progress.batchesTotal,
+                    source: graph.progress.currentSource ?? "",
+                  })}`}
+              </span>
+            )}
+          </div>
+          {graph && graph.progress.errors.length > 0 && (
+            <pre className="max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/50 p-2 text-[11px] text-destructive">
+              {graph.progress.errors.join("\n")}
+            </pre>
+          )}
         </div>
       )}
 

@@ -145,6 +145,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "llm_wiki_knowledge_graph",
+      description: "Evidence-backed knowledge graph of the project's source documents: typed facts (subject, predicate, object, dates) extracted from the original text, each cited to the document and page. action 'search' returns the facts about the people, organisations, places, products or concepts named in query — use it for relationship, who/what/when and multi-hop questions, then read the cited passages with llm_wiki_search_sources for detail. 'status' reports entities, facts and build progress; 'build' extracts the graph from indexed sources in the background.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          action: { type: "string", enum: ["search", "status", "build"], description: "Defaults to search." },
+          query: { type: "string", description: "With search: a question or entity names." },
+          max_facts: { type: "number", description: "With search: maximum facts, 1-100. Defaults to 30." },
+          force: { type: "boolean", description: "With build: re-extract every source." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: "llm_wiki_source_index",
       description: "Check or rebuild the project's raw-source passage index (Postgres + pgvector embeddings) that powers llm_wiki_search_sources. action 'status' reports indexed documents, chunks and unindexed files; 'build' indexes new or changed sources (force re-embeds everything).",
       inputSchema: {
@@ -315,6 +330,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           maxChars: numberArg(args.max_chars),
         })
         return textResult(withActiveProject(formatSourcePassages(query, search.results), scope.project, scope.id))
+      }
+      case "llm_wiki_knowledge_graph": {
+        await assertMcpEnabled()
+        const scope = await resolveProjectScope(args)
+        const action = enumArg(args.action, ["search", "status", "build"] as const, "search")
+        const result = await client.knowledgeGraph(scope.id, action, {
+          query: action === "search" ? stringArg(args.query, "query") : undefined,
+          force: boolArg(args.force, false),
+          maxFacts: numberArg(args.max_facts),
+        })
+        const text = action === "search" ? formatGraphFacts(result) : JSON.stringify(result, null, 2)
+        return textResult(withActiveProject(text, scope.project, scope.id))
       }
       case "llm_wiki_source_index": {
         await assertMcpEnabled()
@@ -538,6 +565,23 @@ function formatSearchResults(query: string, search: { results: ApiSearchResult[]
     }
     lines.push("")
   })
+  return lines.join("\n")
+}
+
+function formatGraphFacts(result: Record<string, unknown>): string {
+  const entities = Array.isArray(result.entities) ? (result.entities as string[]) : []
+  const facts = Array.isArray(result.facts) ? (result.facts as Array<Record<string, unknown>>) : []
+  if (facts.length === 0) return typeof result.note === "string" ? result.note : "No knowledge graph facts matched."
+  const lines = [`# Knowledge graph facts${entities.length ? ` — ${entities.join(", ")}` : ""}`, ""]
+  for (const fact of facts) {
+    const evidence = Array.isArray(fact.evidence) ? (fact.evidence as Array<Record<string, unknown>>) : []
+    const cites = evidence
+      .slice(0, 2)
+      .map((e) => `${String(e.sourcePath ?? "")}${typeof e.page === "number" ? ` p. ${e.page}` : ""}`)
+      .join("; ")
+    const date = typeof fact.date === "string" && fact.date ? ` (${fact.date})` : ""
+    lines.push(`- ${String(fact.statement ?? "")}${date}${cites ? ` [${cites}]` : ""}`)
+  }
   return lines.join("\n")
 }
 
