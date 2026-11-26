@@ -145,6 +145,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "llm_wiki_source_history",
+      description: "Revision history of the project's source documents (kept like slowly changing data: replaced passages are retained, not deleted). Lists each revision with its effective date, when it was recorded, passages added/retired/kept, and the sections added, removed or changed. Use it for 'what changed', 'when did this change' and 'what was the policy before' questions; llm_wiki_search_sources with a date in the query also searches the text that was in force then.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          path: { type: "string", description: "Optional raw/sources/... path; omit for every document." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: "llm_wiki_knowledge_graph",
       description: "Evidence-backed knowledge graph of the project's source documents: typed facts (subject, predicate, object, dates) extracted from the original text, each cited to the document and page. action 'search' returns the facts about the people, organisations, places, products or concepts named in query — use it for relationship, who/what/when and multi-hop questions, then read the cited passages with llm_wiki_search_sources for detail. 'status' reports entities, facts and build progress; 'build' extracts the graph from indexed sources in the background.",
       inputSchema: {
@@ -330,6 +342,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           maxChars: numberArg(args.max_chars),
         })
         return textResult(withActiveProject(formatSourcePassages(query, search.results), scope.project, scope.id))
+      }
+      case "llm_wiki_source_history": {
+        await assertMcpEnabled()
+        const scope = await resolveProjectScope(args)
+        const result = await client.sourceHistory(scope.id, optionalStringArg(args.path))
+        return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
       }
       case "llm_wiki_knowledge_graph": {
         await assertMcpEnabled()

@@ -105,6 +105,32 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_sources (
     PRIMARY KEY (project_key, source_path)
 );
 ALTER TABLE llmwiki_kg_sources ADD COLUMN IF NOT EXISTS figures_hash text NOT NULL DEFAULT '';
+-- Bi-temporal facts: valid_from/valid_to are the dates the document states;
+-- recorded_from/invalid_at are when the graph learned the fact and when its
+-- evidence was replaced. Evidence is tied to passage content (chunk_hash),
+-- and retired evidence is kept as history.
+ALTER TABLE llmwiki_kg_facts ADD COLUMN IF NOT EXISTS recorded_from timestamptz NOT NULL DEFAULT now();
+ALTER TABLE llmwiki_kg_evidence ADD COLUMN IF NOT EXISTS chunk_hash text;
+ALTER TABLE llmwiki_kg_evidence ADD COLUMN IF NOT EXISTS retired_at timestamptz;
+UPDATE llmwiki_kg_evidence e SET chunk_hash = c.content_hash FROM llmwiki_source_chunks c
+ WHERE e.chunk_hash IS NULL AND c.project_key = e.project_key AND c.source_path = e.source_path AND c.chunk_index = e.chunk_index;
+ALTER TABLE llmwiki_kg_evidence DROP CONSTRAINT IF EXISTS llmwiki_kg_evidence_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS llmwiki_kg_evidence_hash ON llmwiki_kg_evidence (fact_id, source_path, chunk_hash);
+CREATE TABLE IF NOT EXISTS llmwiki_kg_chunks_done (
+    project_key text        NOT NULL,
+    source_path text        NOT NULL,
+    chunk_hash  text        NOT NULL,
+    model       text        NOT NULL,
+    done_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_key, source_path, chunk_hash)
+);
+-- Sources built before incremental tracking: every current passage was
+-- extracted, so mark them done once.
+INSERT INTO llmwiki_kg_chunks_done (project_key, source_path, chunk_hash, model)
+SELECT c.project_key, c.source_path, c.content_hash, s.model FROM llmwiki_source_chunks c
+JOIN llmwiki_kg_sources s ON s.project_key = c.project_key AND s.source_path = c.source_path
+WHERE NOT EXISTS (SELECT 1 FROM llmwiki_kg_chunks_done d WHERE d.project_key = c.project_key AND d.source_path = c.source_path)
+ON CONFLICT DO NOTHING;
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -300,6 +326,8 @@ pub(crate) struct Extraction {
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkText {
     pub index: i32,
+    /// md5 of the passage text (matches the chunk table's content_hash).
+    pub hash: String,
     pub heading: String,
     pub page: Option<i32>,
     pub content: String,
@@ -457,7 +485,7 @@ pub struct SourceGraphOutcome {
 async fn load_chunks(client: &Client, key: &str, rel: &str) -> Result<Vec<ChunkText>, String> {
     let rows = client
         .query(
-            "SELECT chunk_index, heading_path, page_start, content FROM llmwiki_source_chunks \
+            "SELECT chunk_index, heading_path, page_start, content, content_hash FROM llmwiki_source_chunks \
              WHERE project_key = $1 AND source_path = $2 ORDER BY chunk_index",
             &[&key, &rel],
         )
@@ -465,7 +493,7 @@ async fn load_chunks(client: &Client, key: &str, rel: &str) -> Result<Vec<ChunkT
         .map_err(|err| format!("load chunks failed: {err}"))?;
     Ok(rows
         .into_iter()
-        .map(|row| ChunkText { index: row.get(0), heading: row.get(1), page: row.get(2), content: row.get(3) })
+        .map(|row| ChunkText { index: row.get(0), heading: row.get(1), page: row.get(2), content: row.get(3), hash: row.get(4) })
         .collect())
 }
 
@@ -496,52 +524,30 @@ pub async fn build_source_graph(
         return Ok(SourceGraphOutcome { source_path: rel, status: "not_indexed".to_string(), entities: 0, facts: 0, failed_batches: 0 });
     };
     let content_hash: String = doc.get(0);
-    // Figures are tracked separately: when only they change, only the figure
-    // passages are extracted and merged into the existing graph.
-    let figures: String = client
-        .query_one(
-            "SELECT COALESCE(string_agg(md5(content), ',' ORDER BY chunk_index), '') FROM llmwiki_source_chunks \
-             WHERE project_key = $1 AND source_path = $2 AND kind = 'image'",
-            &[&key, &rel],
+    let model = llm.model.trim().to_string();
+    let had_graph = client
+        .query_opt("SELECT 1 FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .await
+        .map_err(|err| format!("graph lookup failed: {err}"))?
+        .is_some();
+    if force {
+        clear_source_graph(&client, &key, &rel).await?;
+    }
+    let chunks = load_chunks(&client, &key, &rel).await?;
+    let current_hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
+    // Only passages never extracted with this model go to the LLM.
+    let done: BTreeSet<String> = client
+        .query(
+            "SELECT chunk_hash FROM llmwiki_kg_chunks_done WHERE project_key = $1 AND source_path = $2 AND model = $3",
+            &[&key, &rel, &model],
         )
         .await
-        .map_err(|err| db_error("figure lookup failed", err))?
-        .get(0);
-    let figures_hash = if figures.is_empty() { String::new() } else { sha256_hex(&figures) };
-    let model = llm.model.trim().to_string();
-    let mut from_chunk = 0i32;
-    if !force {
-        if let Some(row) = client
-            .query_opt(
-                "SELECT content_hash, model, entities, facts, figures_hash FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2",
-                &[&key, &rel],
-            )
-            .await
-            .map_err(|err| format!("graph lookup failed: {err}"))?
-        {
-            let (hash, built_model, entities, facts, built_figures): (String, String, i32, i32, String) =
-                (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
-            if hash == content_hash && built_model == model {
-                if built_figures == figures_hash {
-                    return Ok(SourceGraphOutcome {
-                        source_path: rel,
-                        status: "unchanged".to_string(),
-                        entities: entities as usize,
-                        facts: facts as usize,
-                        failed_batches: 0,
-                    });
-                }
-                from_chunk = crate::commands::source_images::IMAGE_CHUNK_BASE;
-            }
-        }
-    }
-
-    let chunks: Vec<ChunkText> = load_chunks(&client, &key, &rel)
-        .await?
+        .map_err(|err| format!("graph progress lookup failed: {err}"))?
         .into_iter()
-        .filter(|chunk| chunk.index >= from_chunk)
+        .map(|row| row.get(0))
         .collect();
-    let batches = batch_chunks(&chunks);
+    let to_extract: Vec<ChunkText> = chunks.iter().filter(|c| !done.contains(&c.hash)).cloned().collect();
+    let batches = batch_chunks(&to_extract);
     update_progress(&key, |p| {
         p.current_source = Some(rel.clone());
         p.batches_done = 0;
@@ -552,45 +558,87 @@ pub async fn build_source_graph(
         .and_then(|s| s.to_str())
         .unwrap_or(&rel)
         .to_string();
-    let mut config = llm.clone();
-    config.max_tokens = Some(config.max_tokens.unwrap_or(MAX_EXTRACTION_TOKENS).max(MAX_EXTRACTION_TOKENS));
-    config.streaming_enabled = Some(false);
-    let llm_client = std::sync::Arc::new(LlmClient::new(config)?);
-    let batch_count = batches.len();
-    let tasks: Vec<_> = batches
-        .into_iter()
-        .map(|batch| {
-            let client = llm_client.clone();
-            let title = title.clone();
-            let key = key.clone();
-            async move {
-                let result = extract_batch(&client, &title, &batch).await;
-                update_progress(&key, |p| p.batches_done += 1);
-                result
-            }
-        })
-        .collect();
-    let results: Vec<Result<Extraction, String>> =
-        stream::iter(tasks).buffer_unordered(EXTRACTION_CONCURRENCY).collect().await;
-    let failed = results.iter().filter(|r| r.is_err()).count();
-    if batch_count > 0 && failed * 2 > batch_count {
-        let first = results.iter().find_map(|r| r.as_ref().err().cloned()).unwrap_or_default();
-        return Err(format!("{failed} of {batch_count} extraction batches failed: {first}"));
+    let mut failed = 0usize;
+    let mut extractions: Vec<(Extraction, Vec<ChunkText>)> = Vec::new();
+    if !batches.is_empty() {
+        let mut config = llm.clone();
+        config.max_tokens = Some(config.max_tokens.unwrap_or(MAX_EXTRACTION_TOKENS).max(MAX_EXTRACTION_TOKENS));
+        config.streaming_enabled = Some(false);
+        let llm_client = std::sync::Arc::new(LlmClient::new(config)?);
+        let batch_count = batches.len();
+        let tasks: Vec<_> = batches
+            .into_iter()
+            .map(|batch| {
+                let client = llm_client.clone();
+                let title = title.clone();
+                let key = key.clone();
+                async move {
+                    let result = extract_batch(&client, &title, &batch).await;
+                    update_progress(&key, |p| p.batches_done += 1);
+                    (result, batch)
+                }
+            })
+            .collect();
+        let results: Vec<(Result<Extraction, String>, Vec<ChunkText>)> =
+            stream::iter(tasks).buffer_unordered(EXTRACTION_CONCURRENCY).collect().await;
+        failed = results.iter().filter(|(r, _)| r.is_err()).count();
+        if failed * 2 > batch_count {
+            let first = results.iter().find_map(|(r, _)| r.as_ref().err().cloned()).unwrap_or_default();
+            return Err(format!("{failed} of {batch_count} extraction batches failed: {first}"));
+        }
+        extractions = results.into_iter().filter_map(|(r, batch)| r.ok().map(|e| (e, batch))).collect();
     }
-    let extractions: Vec<Extraction> = results.into_iter().filter_map(Result::ok).collect();
-    let (entities, facts) = store_extractions(&client, &key, &rel, &extractions, from_chunk).await?;
+    let (entities, facts) =
+        store_extractions(&client, &key, &rel, &extractions, &current_hashes, &model).await?;
     client
         .execute(
-            "INSERT INTO llmwiki_kg_sources (project_key, source_path, content_hash, model, entities, facts, figures_hash, built_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (project_key, source_path) DO UPDATE SET \
+            "INSERT INTO llmwiki_kg_sources (project_key, source_path, content_hash, model, entities, facts, built_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT (project_key, source_path) DO UPDATE SET \
              content_hash = EXCLUDED.content_hash, model = EXCLUDED.model, entities = EXCLUDED.entities, \
-             facts = EXCLUDED.facts, figures_hash = EXCLUDED.figures_hash, built_at = now()",
-            &[&key, &rel, &content_hash, &model, &(entities as i32), &(facts as i32), &figures_hash],
+             facts = EXCLUDED.facts, built_at = now()",
+            &[&key, &rel, &content_hash, &model, &(entities as i32), &(facts as i32)],
         )
         .await
         .map_err(|err| format!("record graph build failed: {err}"))?;
-    let status = if from_chunk > 0 { "figures_added" } else { "built" };
+    let status = if !had_graph || force {
+        "built"
+    } else if to_extract.is_empty() {
+        "unchanged"
+    } else {
+        "updated"
+    };
     Ok(SourceGraphOutcome { source_path: rel, status: status.to_string(), entities, facts, failed_batches: failed })
+}
+
+/// Remove a source's evidence, extraction markers, and facts/entities that
+/// nothing else supports (forced rebuilds and source deletion).
+async fn clear_source_graph(client: &Client, key: &str, rel: &str) -> Result<(), String> {
+    let db = |err: tokio_postgres::Error| db_error("graph clear failed", err);
+    let _guard = write_lock().lock().await;
+    client
+        .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .await
+        .map_err(db)?;
+    client
+        .execute("DELETE FROM llmwiki_kg_chunks_done WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .await
+        .map_err(db)?;
+    client
+        .execute(
+            "DELETE FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_evidence e WHERE e.fact_id = f.id)",
+            &[&key],
+        )
+        .await
+        .map_err(db)?;
+    client
+        .execute(
+            "DELETE FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND NOT EXISTS \
+             (SELECT 1 FROM llmwiki_kg_facts f WHERE f.subject_id = n.id OR f.object_id = n.id)",
+            &[&key],
+        )
+        .await
+        .map_err(db)?;
+    Ok(())
 }
 
 /// Replace this source's contribution to the graph with new extractions,
@@ -601,12 +649,13 @@ pub(crate) async fn store_extractions(
     client: &Client,
     key: &str,
     rel: &str,
-    extractions: &[Extraction],
-    from_chunk: i32,
+    extractions: &[(Extraction, Vec<ChunkText>)],
+    current_hashes: &[String],
+    model: &str,
 ) -> Result<(usize, usize), String> {
     let _guard = write_lock().lock().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
-    let result = store_extractions_inner(client, key, rel, extractions, from_chunk).await;
+    let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model).await;
     match result {
         Ok(counts) => {
             client.batch_execute("COMMIT").await.map_err(|err| format!("graph commit failed: {err}"))?;
@@ -623,31 +672,14 @@ async fn store_extractions_inner(
     client: &Client,
     key: &str,
     rel: &str,
-    extractions: &[Extraction],
-    from_chunk: i32,
+    extractions: &[(Extraction, Vec<ChunkText>)],
+    current_hashes: &[String],
+    model: &str,
 ) -> Result<(usize, usize), String> {
     let db = |err: tokio_postgres::Error| db_error("graph write failed", err);
-    // Replace this source's evidence from `from_chunk` on (0 = everything;
-    // IMAGE_CHUNK_BASE = only figure passages).
-    client
-        .execute(
-            "DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2 AND chunk_index >= $3",
-            &[&key, &rel, &from_chunk],
-        )
-        .await
-        .map_err(db)?;
-    client
-        .execute(
-            "DELETE FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND NOT EXISTS \
-             (SELECT 1 FROM llmwiki_kg_evidence e WHERE e.fact_id = f.id)",
-            &[&key],
-        )
-        .await
-        .map_err(db)?;
-
     let mut ids: HashMap<String, i64> = HashMap::new();
     let mut touched_entities: BTreeSet<i64> = BTreeSet::new();
-    for extraction in extractions {
+    for (extraction, _) in extractions {
         for entity in &extraction.entities {
             let id = upsert_entity(client, key, entity).await?;
             ids.insert(canonical_key(&entity.name), id);
@@ -662,7 +694,8 @@ async fn store_extractions_inner(
     }
 
     let mut fact_ids: BTreeSet<i64> = BTreeSet::new();
-    for extraction in extractions {
+    for (extraction, batch) in extractions {
+        let hash_of: HashMap<i32, &str> = batch.iter().map(|c| (c.index, c.hash.as_str())).collect();
         for fact in &extraction.facts {
             let subject_key = canonical_key(&fact.subject);
             let subject_id = match ids.get(&subject_key) {
@@ -711,7 +744,7 @@ async fn store_extractions_inner(
                     "INSERT INTO llmwiki_kg_facts (tenant_id, project_key, fact_key, subject_id, predicate, object_id, \
                      object_value, statement, valid_from, confidence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
                      ON CONFLICT (project_key, fact_key) DO UPDATE SET confidence = GREATEST(llmwiki_kg_facts.confidence, EXCLUDED.confidence), \
-                     valid_from = COALESCE(llmwiki_kg_facts.valid_from, EXCLUDED.valid_from) RETURNING id",
+                     valid_from = COALESCE(llmwiki_kg_facts.valid_from, EXCLUDED.valid_from), invalid_at = NULL RETURNING id",
                     &[&DEFAULT_TENANT, &key, &fact_key, &subject_id, &predicate, &object_id, &object_value, &statement, &date, &confidence],
                 )
                 .await
@@ -719,11 +752,15 @@ async fn store_extractions_inner(
             let fact_id: i64 = row.get(0);
             fact_ids.insert(fact_id);
             let chunk = fact.chunk.unwrap_or(0) as i32;
+            let Some(chunk_hash) = hash_of.get(&chunk).copied() else {
+                continue;
+            };
             client
                 .execute(
-                    "INSERT INTO llmwiki_kg_evidence (fact_id, project_key, source_path, chunk_index, quote) \
-                     VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
-                    &[&fact_id, &key, &rel, &chunk, &trim_text(fact.quote.trim(), 300)],
+                    "INSERT INTO llmwiki_kg_evidence (fact_id, project_key, source_path, chunk_index, quote, chunk_hash) \
+                     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (fact_id, source_path, chunk_hash) \
+                     DO UPDATE SET retired_at = NULL, chunk_index = EXCLUDED.chunk_index",
+                    &[&fact_id, &key, &rel, &chunk, &trim_text(fact.quote.trim(), 300), &chunk_hash],
                 )
                 .await
                 .map_err(db)?;
@@ -733,10 +770,51 @@ async fn store_extractions_inner(
             }
         }
     }
+    // Mark extracted passages done (successful batches only).
+    for (_, batch) in extractions {
+        let hashes: Vec<String> = batch.iter().map(|c| c.hash.clone()).collect();
+        client
+            .execute(
+                "INSERT INTO llmwiki_kg_chunks_done (project_key, source_path, chunk_hash, model) \
+                 SELECT $1, $2, h, $4 FROM unnest($3::text[]) h ON CONFLICT (project_key, source_path, chunk_hash) DO UPDATE SET model = EXCLUDED.model",
+                &[&key, &rel, &hashes, &model],
+            )
+            .await
+            .map_err(db)?;
+    }
+    // History, not deletion: evidence from passages no longer current is
+    // retired, and evidence whose passage came back is reactivated; facts
+    // with no active evidence are closed (invalid_at), and reopened when
+    // evidence returns.
+    let current: Vec<String> = current_hashes.to_vec();
     client
         .execute(
-            "DELETE FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND NOT EXISTS \
-             (SELECT 1 FROM llmwiki_kg_facts f WHERE f.subject_id = n.id OR f.object_id = n.id)",
+            "UPDATE llmwiki_kg_evidence SET retired_at = now() WHERE project_key = $1 AND source_path = $2 \
+             AND retired_at IS NULL AND chunk_hash IS NOT NULL AND NOT (chunk_hash = ANY($3))",
+            &[&key, &rel, &current],
+        )
+        .await
+        .map_err(db)?;
+    client
+        .execute(
+            "UPDATE llmwiki_kg_evidence SET retired_at = NULL WHERE project_key = $1 AND source_path = $2 \
+             AND retired_at IS NOT NULL AND chunk_hash = ANY($3)",
+            &[&key, &rel, &current],
+        )
+        .await
+        .map_err(db)?;
+    client
+        .execute(
+            "UPDATE llmwiki_kg_facts f SET invalid_at = now() WHERE f.project_key = $1 AND f.invalid_at IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_evidence e WHERE e.fact_id = f.id AND e.retired_at IS NULL)",
+            &[&key],
+        )
+        .await
+        .map_err(db)?;
+    client
+        .execute(
+            "UPDATE llmwiki_kg_facts f SET invalid_at = NULL WHERE f.project_key = $1 AND f.invalid_at IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM llmwiki_kg_evidence e WHERE e.fact_id = f.id AND e.retired_at IS NULL)",
             &[&key],
         )
         .await
@@ -745,7 +823,7 @@ async fn store_extractions_inner(
         .query_one(
             "SELECT count(DISTINCT n.id) FROM llmwiki_kg_entities n JOIN llmwiki_kg_facts f \
              ON (f.subject_id = n.id OR f.object_id = n.id) JOIN llmwiki_kg_evidence e ON e.fact_id = f.id \
-             WHERE n.project_key = $1 AND e.source_path = $2",
+             WHERE n.project_key = $1 AND e.source_path = $2 AND e.retired_at IS NULL AND f.invalid_at IS NULL",
             &[&key, &rel],
         )
         .await
@@ -754,7 +832,7 @@ async fn store_extractions_inner(
     let _ = fact_ids;
     let source_facts = client
         .query_one(
-            "SELECT count(DISTINCT fact_id) FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2",
+            "SELECT count(DISTINCT fact_id) FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2 AND retired_at IS NULL",
             &[&key, &rel],
         )
         .await
@@ -827,7 +905,7 @@ pub async fn remove_source_graph(project_path: &str, source_path: &str) -> Resul
     let key = project_key(project_path);
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    store_extractions(&client, &key, &rel, &[], 0).await?;
+    clear_source_graph(&client, &key, &rel).await?;
     client
         .execute("DELETE FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
         .await
@@ -989,6 +1067,12 @@ pub struct GraphEvidenceRef {
     pub quote: String,
     /// Image file when the evidence is a figure passage.
     pub media_path: Option<String>,
+    /// The passage was replaced by a later revision (history).
+    #[serde(default)]
+    pub retired: bool,
+    /// Section heading of the evidence passage.
+    #[serde(default)]
+    pub heading: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1126,16 +1210,26 @@ pub async fn graph_evidence(
         })
         .collect();
     let fact_ids: Vec<i64> = facts.iter().map(|(id, _)| *id).collect();
-    let mut by_fact = load_evidence(client, &fact_ids).await?;
+    let mut by_fact = load_evidence(client, &fact_ids, false).await?;
     // Facts known only from superseded document versions rank after current
     // ones and are marked, so an update's values win.
     let versions = crate::commands::doc_versions::project_versions(client, key).await.unwrap_or_default();
+    let links = crate::commands::section_links::project_links(client, key, &versions).await.unwrap_or_default();
     for (id, fact) in facts.iter_mut() {
         fact.evidence = by_fact.remove(id).unwrap_or_default();
+        // Superseded when every source passage is in an older version — and,
+        // where section links exist, in a section the update replaced.
         let superseded: Vec<&String> = fact
             .evidence
             .iter()
-            .filter_map(|e| versions.get(&e.source_path).and_then(|v| v.superseded_by.as_ref()))
+            .filter_map(|e| {
+                let by = versions.get(&e.source_path).and_then(|v| v.superseded_by.as_ref())?;
+                let sectioned = links.iter().any(|l| l.older_source == e.source_path);
+                let replaced = links.iter().any(|l| {
+                    l.older_source == e.source_path && l.older_section == e.heading && l.relation == "replaces"
+                });
+                (!sectioned || replaced).then_some(by)
+            })
             .collect();
         if !fact.evidence.is_empty() && superseded.len() == fact.evidence.len() {
             fact.superseded_by = superseded.first().map(|s| (*s).clone());
@@ -1160,13 +1254,25 @@ pub async fn graph_evidence(
     }))
 }
 
-async fn load_evidence(client: &Client, fact_ids: &[i64]) -> Result<BTreeMap<i64, Vec<GraphEvidenceRef>>, String> {
+async fn load_evidence(
+    client: &Client,
+    fact_ids: &[i64],
+    include_history: bool,
+) -> Result<BTreeMap<i64, Vec<GraphEvidenceRef>>, String> {
+    // Evidence resolves to its passage by content hash, so a passage that
+    // moved keeps its citation; retired evidence resolves via history.
     let rows = client
         .query(
-            "SELECT e.fact_id, e.source_path, e.chunk_index, c.page_start, e.quote, c.media_path FROM llmwiki_kg_evidence e \
+            "SELECT e.fact_id, e.source_path, COALESCE(c.chunk_index, e.chunk_index), COALESCE(c.page_start, h.page_start), \
+                    e.quote, COALESCE(c.media_path, h.media_path), e.retired_at IS NOT NULL, COALESCE(c.heading_path, h.heading_path, '') \
+             FROM llmwiki_kg_evidence e \
              LEFT JOIN llmwiki_source_chunks c ON c.project_key = e.project_key AND c.source_path = e.source_path \
-             AND c.chunk_index = e.chunk_index WHERE e.fact_id = ANY($1) ORDER BY e.source_path, e.chunk_index",
-            &[&fact_ids],
+               AND c.content_hash = e.chunk_hash \
+             LEFT JOIN LATERAL (SELECT hh.page_start, hh.media_path, hh.heading_path FROM llmwiki_source_chunks_history hh \
+               WHERE hh.project_key = e.project_key AND hh.source_path = e.source_path AND hh.content_hash = e.chunk_hash \
+               ORDER BY hh.valid_to DESC LIMIT 1) h ON c.id IS NULL \
+             WHERE e.fact_id = ANY($1) AND ($2 OR e.retired_at IS NULL) ORDER BY e.retired_at NULLS FIRST, e.source_path, e.chunk_index",
+            &[&fact_ids, &include_history],
         )
         .await
         .map_err(|err| db_error("evidence lookup failed", err))?;
@@ -1178,6 +1284,8 @@ async fn load_evidence(client: &Client, fact_ids: &[i64]) -> Result<BTreeMap<i64
             page: row.get(3),
             quote: row.get(4),
             media_path: row.get(5),
+            retired: row.get(6),
+            heading: row.get(7),
         });
     }
     Ok(by_fact)
@@ -1272,6 +1380,10 @@ pub struct NeighborhoodNode {
 #[serde(rename_all = "camelCase")]
 pub struct NeighborhoodEdge {
     pub id: i64,
+    /// When the graph recorded the fact, and when its evidence was replaced
+    /// (`None` while current).
+    pub recorded_from: Option<String>,
+    pub invalid_at: Option<String>,
     pub source: i64,
     /// Target entity; `None` for value facts (see `value`).
     pub target: Option<i64>,
@@ -1296,6 +1408,7 @@ pub async fn neighborhood(
     query: Option<&str>,
     entity_id: Option<i64>,
     limit: i64,
+    include_history: bool,
 ) -> Result<Neighborhood, String> {
     let key = project_key(project_path);
     let client = active_client().await?;
@@ -1326,11 +1439,12 @@ pub async fn neighborhood(
     let rows = client
         .query(
             &format!(
-                "SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate, f.statement, f.valid_from \
-                 FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND f.invalid_at IS NULL AND {edge_filter} \
-                 ORDER BY f.confidence DESC, f.id LIMIT $3"
+                "SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate, f.statement, f.valid_from, \
+                        to_char(f.recorded_from, 'YYYY-MM-DD HH24:MI'), to_char(f.invalid_at, 'YYYY-MM-DD HH24:MI') \
+                 FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND ($4 OR f.invalid_at IS NULL) AND {edge_filter} \
+                 ORDER BY f.invalid_at NULLS FIRST, f.confidence DESC, f.id LIMIT $3"
             ),
-            &[&key, &focus, &limit],
+            &[&key, &focus, &limit, &include_history],
         )
         .await
         .map_err(|err| db_error("neighbourhood facts failed", err))?;
@@ -1338,6 +1452,8 @@ pub async fn neighborhood(
         .into_iter()
         .map(|row| NeighborhoodEdge {
             id: row.get(0),
+            recorded_from: row.get(7),
+            invalid_at: row.get(8),
             source: row.get(1),
             target: row.get(2),
             value: row.get(3),
@@ -1348,7 +1464,7 @@ pub async fn neighborhood(
         })
         .collect();
     let edge_ids: Vec<i64> = edges.iter().map(|e| e.id).collect();
-    let mut evidence = load_evidence(&client, &edge_ids).await?;
+    let mut evidence = load_evidence(&client, &edge_ids, include_history).await?;
     for edge in &mut edges {
         edge.evidence = evidence.remove(&edge.id).unwrap_or_default().into_iter().take(3).collect();
     }
@@ -1423,9 +1539,10 @@ pub async fn kg_neighborhood(
     query: Option<String>,
     entity_id: Option<i64>,
     limit: Option<i64>,
+    include_history: Option<bool>,
 ) -> Result<Neighborhood, String> {
     run_guarded_async("kg_neighborhood", async move {
-        neighborhood(&project_path, query.as_deref(), entity_id, limit.unwrap_or(150)).await
+        neighborhood(&project_path, query.as_deref(), entity_id, limit.unwrap_or(150), include_history.unwrap_or(false)).await
     })
     .await
 }
@@ -1496,6 +1613,110 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// Fake chat server for the policy text that counts extraction calls.
+    fn spawn_counting_llm() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(request.as_reader(), &mut body);
+                let value: Value = serde_json::from_str(&body).unwrap_or_default();
+                let prompt = value["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                let mut chunk = 0i64;
+                let mut facts = Vec::new();
+                for line in prompt.lines() {
+                    if let Some(rest) = line.strip_prefix("[chunk ") {
+                        chunk = rest.split(']').next().unwrap_or("0").parse().unwrap_or(0);
+                    }
+                    for threshold in ["Rs 1499", "Rs 1999"] {
+                        if line.contains(&format!("free for orders of {threshold}")) {
+                            facts.push(serde_json::json!({"subject":"Standard shipping","predicate":"free_shipping_threshold","object":threshold,"object_is_entity":false,"statement":format!("Standard shipping is free for orders of {threshold} or more."),"chunk":chunk,"quote":threshold}));
+                        }
+                    }
+                    if line.contains("before 2:00 PM IST") {
+                        facts.push(serde_json::json!({"subject":"Same-day processing","predicate":"cutoff","object":"2:00 PM IST","object_is_entity":false,"statement":"Orders before 2:00 PM IST are processed the same day.","chunk":chunk,"quote":"before 2:00 PM IST"}));
+                    }
+                }
+                let content = serde_json::json!({ "entities": [{"name":"Standard shipping","type":"concept"},{"name":"Same-day processing","type":"concept"}], "facts": facts }).to_string();
+                let response = serde_json::json!({"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}]});
+                let _ = request.respond(
+                    tiny_http::Response::from_string(response.to_string())
+                        .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()),
+                );
+            }
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    /// Editing one section re-extracts only that section; its old fact is
+    /// closed (history), the untouched fact stays current.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn graph_keeps_fact_history_across_revisions() {
+        use crate::commands::source_index::tests::{fake_embedding_config, policy_text};
+        use crate::commands::source_index::{index_source, set_active_config, SourceIndexConfig};
+        use std::sync::atomic::Ordering;
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let (llm_url, calls) = spawn_counting_llm();
+        let llm: LlmConfig = serde_json::from_value(serde_json::json!({"provider":"custom","model":"fake-extractor","customEndpoint":llm_url})).unwrap();
+        let root = std::env::temp_dir().join(format!("llm-wiki-kg-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("raw/sources")).unwrap();
+        let project = root.to_string_lossy().to_string();
+        let file = root.join("raw/sources/policy.txt");
+        let rel = "raw/sources/policy.txt";
+        std::fs::write(&file, policy_text("1.0", "1 November 2026", "Rs 1499", "Rs 99")).unwrap();
+        index_source(&project, rel, &embedding, false).await.unwrap();
+        assert_eq!(build_source_graph(&project, rel, &llm, false).await.unwrap().status, "built");
+        let first_calls = calls.load(Ordering::SeqCst);
+
+        std::fs::write(&file, policy_text("2.0", "1 December 2026", "Rs 1999", "Rs 129")).unwrap();
+        index_source(&project, rel, &embedding, false).await.unwrap();
+        let updated = build_source_graph(&project, rel, &llm, false).await.unwrap();
+        assert_eq!(updated.status, "updated", "{updated:?}");
+        assert_eq!(calls.load(Ordering::SeqCst) - first_calls, 1, "only the changed passages are re-extracted");
+
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let state = |statement: &'static str| {
+            let client = client.clone();
+            let key = key.clone();
+            async move {
+                client
+                    .query_one(
+                        "SELECT invalid_at IS NULL FROM llmwiki_kg_facts WHERE project_key = $1 AND statement LIKE $2",
+                        &[&key, &format!("%{statement}%")],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+            }
+        };
+        assert!(!state("Rs 1499").await, "old threshold fact is closed, not deleted");
+        assert!(state("Rs 1999").await, "new threshold fact is current");
+        assert!(state("2:00 PM IST").await, "untouched section's fact stays current");
+
+        let current = neighborhood(&project, Some("Standard shipping"), None, 50, false).await.unwrap();
+        assert!(current.edges.iter().all(|e| e.invalid_at.is_none()));
+        let with_history = neighborhood(&project, Some("Standard shipping"), None, 50, true).await.unwrap();
+        let old = with_history.edges.iter().find(|e| e.statement.contains("Rs 1499")).expect("history edge");
+        assert!(old.invalid_at.is_some());
+        assert!(old.evidence.iter().any(|e| e.retired), "{:?}", old.evidence);
+
+        remove_source_graph(&project, rel).await.unwrap();
+        crate::commands::source_index::remove_source(&project, rel).await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        set_active_config(None);
     }
 
     /// Build → search → hybrid search → remove, against a real Postgres.
@@ -1573,11 +1794,11 @@ mod tests {
         assert_eq!(defeated.evidence[0].page, Some(302));
 
         // Neighbourhood for the graph view.
-        let hood = neighborhood(&project, Some("Pulakesin II"), None, 50).await.unwrap();
+        let hood = neighborhood(&project, Some("Pulakesin II"), None, 50, false).await.unwrap();
         assert!(hood.nodes.iter().any(|n| n.name == "Harshavardhana"), "{:?}", hood.nodes);
         assert!(hood.nodes.iter().any(|n| n.focus && n.name == "Pulakesin II"));
         assert!(hood.edges.iter().any(|e| e.predicate == "defeated" && e.evidence[0].page == Some(302)));
-        let overview = neighborhood(&project, None, None, 50).await.unwrap();
+        let overview = neighborhood(&project, None, None, 50, false).await.unwrap();
         assert!(overview.nodes.len() >= 2);
 
         // A figure passage is found and returned as an image reference, and
@@ -1598,7 +1819,7 @@ mod tests {
         assert_eq!(figure.path, "wiki/media/history/img-1.png");
         assert!(figure.title.contains("p. 303"), "{}", figure.title);
         let rebuilt = build_source_graph(&project, rel, &llm, false).await.unwrap();
-        assert_eq!(rebuilt.status, "figures_added", "{rebuilt:?}");
+        assert_eq!(rebuilt.status, "updated", "{rebuilt:?}");
         assert_eq!(rebuilt.facts, 2, "text facts kept when only figures change");
 
         let status = graph_status(&project).await;
@@ -1658,7 +1879,7 @@ mod tests {
 
     #[test]
     fn chunks_are_batched_by_size() {
-        let chunk = |i: i32| ChunkText { index: i, heading: String::new(), page: None, content: "x".repeat(2_500) };
+        let chunk = |i: i32| ChunkText { index: i, hash: format!("h{i}"), heading: String::new(), page: None, content: "x".repeat(2_500) };
         let batches = batch_chunks(&(0..5).map(chunk).collect::<Vec<_>>());
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2, 1]);
         assert!(batch_chunks(&[]).is_empty());
@@ -1677,7 +1898,7 @@ mod tests {
                 statement: "Pulakesin II defeated Harshavardhana.".into(),
                 date: Some("c. AD 620".into()),
                 confidence: 0.9,
-                evidence: vec![GraphEvidenceRef { source_path: "raw/sources/History.pdf".into(), chunk_index: 3, page: Some(312), quote: String::new(), media_path: None }],
+                evidence: vec![GraphEvidenceRef { source_path: "raw/sources/History.pdf".into(), chunk_index: 3, page: Some(312), quote: String::new(), media_path: None, retired: false, heading: String::new() }],
                 superseded_by: None,
             }],
             chunks: Vec::new(),

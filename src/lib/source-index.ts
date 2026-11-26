@@ -150,6 +150,23 @@ export async function indexSourceAfterIngest(
 }
 
 /** Remove a deleted source's chunks. Never throws. */
+export interface SourceRevision {
+  sourcePath: string
+  revision: number
+  effectiveFrom?: string | null
+  recordedAt: string
+  added: number
+  retired: number
+  kept: number
+  changes: { addedSections?: string[]; removedSections?: string[]; changedSections?: string[] }
+  current: boolean
+}
+
+/** Revision history (replaced passages are kept, like SCD Type 2 data). */
+export function getSourceHistory(projectPath: string, sourcePath?: string): Promise<SourceRevision[]> {
+  return invoke<SourceRevision[]>("source_history_cmd", { projectPath, sourcePath: sourcePath ?? null })
+}
+
 export function getKnowledgeGraphStatus(projectPath: string): Promise<KnowledgeGraphStatus> {
   return invoke<KnowledgeGraphStatus>("kg_status", { projectPath })
 }

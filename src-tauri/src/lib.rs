@@ -671,6 +671,7 @@ pub fn run() {
             commands::source_index::source_index_document,
             commands::source_index::source_index_project,
             commands::source_index::source_index_remove,
+            commands::source_index::source_history_cmd,
             commands::knowledge_graph::kg_build,
             commands::source_images::source_index_images,
             commands::knowledge_graph::kg_build_source,

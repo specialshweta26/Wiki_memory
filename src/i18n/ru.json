@@ -679,6 +679,12 @@
         "kgHint": "Extract people, organisations, places, events and the facts connecting them from indexed sources, each cited to its passage and page. Chat uses these facts and their passages for relationship and detail questions. Uses your chat model (one call per ~6,000 characters).",
         "kgAuto": "Build the graph automatically after each import (save to apply)",
         "kgImages": "Describe figures with the vision model and index them (maps, charts, tables, photos)",
+        "historyTitle": "Document history",
+        "historyHint": "Updated documents keep their earlier text (like slowly changing data): replaced passages move to history instead of being deleted. Questions about a past date also search the text that was in force then.",
+        "historyRevision": "revision {{revision}}",
+        "historyCurrent": "current",
+        "historyEffective": "effective {{date}}",
+        "historyCounts": "{{added}} new · {{retired}} replaced · {{kept}} unchanged passages",
         "kgBuild": "Build knowledge graph",
         "kgBuilding": "Building…",
         "kgStarted": "Knowledge graph build started in the background.",
@@ -1129,6 +1135,10 @@
     "openProjectFolderFailed": "Не удалось открыть папку проекта."
   },
   "graph": {
+    "evidenceHistory": "Show history",
+    "evidenceRecorded": "Recorded {{at}}",
+    "evidenceReplaced": "replaced {{at}}",
+    "evidenceRetired": "Earlier revision",
     "modeWiki": "Wiki pages",
     "modeEvidence": "Evidence graph",
     "evidenceSearchPlaceholder": "Search a person, place, organisation or question…",

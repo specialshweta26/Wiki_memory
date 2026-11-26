@@ -3276,7 +3276,7 @@ fn contextualize_retrieval_query(
         return query.to_string();
     }
     let mut subject: Vec<String> = Vec::new();
-    let mut push = |value: &str, subject: &mut Vec<String>| {
+    let push = |value: &str, subject: &mut Vec<String>| {
         let value = value.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_string();
         if value.chars().count() >= 2
             && !subject.iter().any(|existing| existing.eq_ignore_ascii_case(&value))

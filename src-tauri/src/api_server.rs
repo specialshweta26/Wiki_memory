@@ -387,6 +387,9 @@ fn handle_request(
             handle_source_index_status(app, project_id)
         }
         (&Method::Get, ["projects", project_id, "kg"]) => handle_kg_status(app, project_id),
+        (&Method::Get, ["projects", project_id, "sources", "history"]) => {
+            handle_source_history(app, project_id, query)
+        }
         (&Method::Get, ["projects", project_id, "kg", "neighborhood"]) => {
             handle_kg_neighborhood(app, project_id, query)
         }
@@ -3011,6 +3014,21 @@ fn handle_kg_status(app: &AppHandle, project_id: &str) -> ApiResponse {
     ok(json!({ "ok": true, "projectId": project.id, "status": status }))
 }
 
+fn handle_source_history(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    match tauri::async_runtime::block_on(commands::source_index::source_history(
+        &project.path,
+        params.get("path").map(String::as_str),
+    )) {
+        Ok(revisions) => ok(json!({ "ok": true, "projectId": project.id, "revisions": revisions })),
+        Err(e) => err(400, e),
+    }
+}
+
 fn handle_kg_neighborhood(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
     let project = match resolve_project(app, project_id) {
         Ok(project) => project,
@@ -3028,6 +3046,7 @@ fn handle_kg_neighborhood(app: &AppHandle, project_id: &str, query: &str) -> Api
         params.get("q").map(String::as_str),
         entity,
         limit,
+        params.get("history").is_some_and(|v| v == "1" || v == "true"),
     )) {
         Ok(graph) => ok(json!({ "ok": true, "projectId": project.id, "nodes": graph.nodes, "edges": graph.edges })),
         Err(e) => err(400, e),

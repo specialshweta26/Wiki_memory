@@ -267,6 +267,11 @@ export class LlmWikiApiClient {
     }
   }
 
+  async sourceHistory(projectId = "current", path?: string): Promise<Record<string, unknown>> {
+    const query = path ? `?path=${encodeURIComponent(path)}` : ""
+    return this.request(`/projects/${encodeURIComponent(projectId)}/sources/history${query}`)
+  }
+
   async knowledgeGraph(projectId = "current", action: "status" | "build" | "search", options: { query?: string; force?: boolean; maxFacts?: number } = {}): Promise<Record<string, unknown>> {
     const base = `/projects/${encodeURIComponent(projectId)}/kg`
     if (action === "status") return this.request(base)

@@ -8,6 +8,7 @@ import {
   DEFAULT_SOURCE_INDEX_URL,
   buildKnowledgeGraph,
   getKnowledgeGraphStatus,
+  getSourceHistory,
   getSourceIndexStatus,
   indexAllSources,
   loadSourceIndexConfig,
@@ -15,6 +16,7 @@ import {
   testSourceIndexConnection,
   type KnowledgeGraphStatus,
   type SourceIndexConfig,
+  type SourceRevision,
   type SourceIndexStatus,
 } from "@/lib/source-index"
 
@@ -31,6 +33,7 @@ export function SourceIndexPanel() {
   const projectPath = useWikiStore((s) => s.project?.path ?? null)
   const projectId = useWikiStore((s) => s.project?.id ?? null)
   const [graph, setGraph] = useState<KnowledgeGraphStatus | null>(null)
+  const [history, setHistory] = useState<SourceRevision[]>([])
   const embeddingReady = useWikiStore((s) => {
     const cfg = s.embeddingConfig
     return Boolean(cfg.enabled && cfg.endpoint && cfg.model)
@@ -73,8 +76,9 @@ export function SourceIndexPanel() {
     if (saved?.enabled) {
       void refreshStatus()
       void refreshGraph()
+      if (projectPath) getSourceHistory(projectPath).then(setHistory).catch(() => setHistory([]))
     }
-  }, [saved, refreshStatus, refreshGraph])
+  }, [saved, refreshStatus, refreshGraph, projectPath])
 
   // Poll while a background graph build is running.
   useEffect(() => {
@@ -255,6 +259,38 @@ export function SourceIndexPanel() {
               {graph.progress.errors.join("\n")}
             </pre>
           )}
+        </div>
+      )}
+
+      {saved?.enabled && history.length > 0 && (
+        <div className="space-y-1.5 rounded-md border border-dashed p-3">
+          <div className="text-sm font-medium">{t("settings.sections.embedding.historyTitle")}</div>
+          <p className="text-xs text-muted-foreground">{t("settings.sections.embedding.historyHint")}</p>
+          <div className="max-h-56 space-y-1.5 overflow-auto text-xs">
+            {history.map((rev) => {
+              const sections = [
+                ...(rev.changes.changedSections ?? []).map((s) => `~ ${s}`),
+                ...(rev.changes.addedSections ?? []).map((s) => `+ ${s}`),
+                ...(rev.changes.removedSections ?? []).map((s) => `− ${s}`),
+              ]
+              return (
+                <div key={`${rev.sourcePath}-${rev.revision}`} className="rounded bg-muted/40 px-2 py-1">
+                  <div className="flex flex-wrap items-center gap-x-2">
+                    <span className="font-medium">{rev.sourcePath.split("/").pop()}</span>
+                    <span>{t("settings.sections.embedding.historyRevision", { revision: rev.revision })}</span>
+                    {rev.current && <span className="rounded bg-primary/15 px-1 text-[10px] text-primary">{t("settings.sections.embedding.historyCurrent")}</span>}
+                    <span className="text-muted-foreground">
+                      {rev.effectiveFrom ? t("settings.sections.embedding.historyEffective", { date: rev.effectiveFrom }) : ""} · {rev.recordedAt}
+                    </span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    {t("settings.sections.embedding.historyCounts", { added: rev.added, retired: rev.retired, kept: rev.kept })}
+                  </div>
+                  {sections.length > 0 && <div className="truncate" title={sections.join("\n")}>{sections.slice(0, 4).join(" · ")}</div>}
+                </div>
+              )
+            })}
+          </div>
         </div>
       )}
 

@@ -679,6 +679,12 @@
         "kgHint": "从已索引的原文中抽取人物、组织、地点、事件及其相互关系的事实，每条事实都关联到原文段落和页码。聊天会使用这些事实及其段落回答关系与细节问题。使用你的聊天模型（约每 6,000 字符一次调用）。",
         "kgAuto": "每次导入后自动构建图谱（保存后生效）",
         "kgImages": "使用视觉模型描述并索引图片（地图、图表、表格、照片）",
+        "historyTitle": "文档历史",
+        "historyHint": "更新后的文档会保留早期文本（类似缓慢变化维度）：被替换的段落进入历史而不是被删除。询问过去某个日期时，也会检索当时有效的文本。",
+        "historyRevision": "修订 {{revision}}",
+        "historyCurrent": "当前",
+        "historyEffective": "生效 {{date}}",
+        "historyCounts": "新增 {{added}} · 替换 {{retired}} · 未变 {{kept}} 个段落",
         "kgBuild": "构建知识图谱",
         "kgBuilding": "构建中…",
         "kgStarted": "已在后台开始构建知识图谱。",
@@ -1129,6 +1135,10 @@
     "openProjectFolderFailed": "无法打开项目目录。"
   },
   "graph": {
+    "evidenceHistory": "显示历史",
+    "evidenceRecorded": "记录于 {{at}}",
+    "evidenceReplaced": "于 {{at}} 被替换",
+    "evidenceRetired": "早期版本",
     "modeWiki": "Wiki 页面",
     "modeEvidence": "证据图谱",
     "evidenceSearchPlaceholder": "搜索人物、地点、组织或问题…",

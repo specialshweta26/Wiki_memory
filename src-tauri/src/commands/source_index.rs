@@ -16,7 +16,7 @@
 //! project has no indexed sources, callers fall back to the keyword passage
 //! scan in `agent::tools::search_sources`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -82,6 +82,41 @@ ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS kind text NOT NULL DE
 ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS media_path text;
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_doc
     ON llmwiki_source_chunks (project_key, source_path, chunk_index);
+-- Slowly-changing history (SCD Type 2): this table holds current rows only;
+-- rows replaced by a later revision move to llmwiki_source_chunks_history
+-- with their validity window, embeddings included, so the past stays
+-- searchable. Deleting a source is a real delete (right to erasure).
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS content_hash text GENERATED ALWAYS AS (md5(content)) STORED;
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS valid_from timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_hash ON llmwiki_source_chunks (project_key, source_path, content_hash);
+CREATE TABLE IF NOT EXISTS llmwiki_source_chunks_history (LIKE llmwiki_source_chunks INCLUDING DEFAULTS INCLUDING GENERATED);
+ALTER TABLE llmwiki_source_chunks_history ADD COLUMN IF NOT EXISTS valid_to timestamptz NOT NULL DEFAULT now();
+ALTER TABLE llmwiki_source_chunks_history ADD COLUMN IF NOT EXISTS retired_revision integer NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_history_doc
+    ON llmwiki_source_chunks_history (project_key, source_path, revision, retired_revision);
+CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_history_tsv
+    ON llmwiki_source_chunks_history USING gin (tsv);
+ALTER TABLE llmwiki_source_documents ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
+CREATE TABLE IF NOT EXISTS llmwiki_source_revisions (
+    project_key    text        NOT NULL,
+    source_path    text        NOT NULL,
+    revision       integer     NOT NULL,
+    content_hash   text        NOT NULL,
+    effective_from text,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    added          integer     NOT NULL DEFAULT 0,
+    retired        integer     NOT NULL DEFAULT 0,
+    kept           integer     NOT NULL DEFAULT 0,
+    changes        jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (project_key, source_path, revision)
+);
+-- Documents indexed before revision tracking: record their first revision.
+INSERT INTO llmwiki_source_revisions (project_key, source_path, revision, content_hash, created_at, added, kept)
+SELECT d.project_key, d.source_path, d.revision, d.content_hash, d.indexed_at, d.chunk_count, 0
+FROM llmwiki_source_documents d
+WHERE NOT EXISTS (SELECT 1 FROM llmwiki_source_revisions r WHERE r.project_key = d.project_key AND r.source_path = d.source_path)
+ON CONFLICT DO NOTHING;
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_tsv
     ON llmwiki_source_chunks USING gin (tsv);
 "#;
@@ -363,7 +398,9 @@ pub fn chunk_source_text(text: &str) -> Vec<SourceChunk> {
             continue;
         }
         if let Some((level, title)) = heading(line) {
-            if builder.has_body && builder.buf.trim().chars().count() >= CHUNK_MIN_SECTION_CHARS {
+            // Sections (levels 1-3) always start a new passage, so a revision
+            // that edits one section changes only that section's passages.
+            if builder.has_body && (level <= 3 || builder.buf.trim().chars().count() >= CHUNK_MIN_SECTION_CHARS) {
                 builder.flush(current_page);
             }
             headings.retain(|(existing, _)| *existing < level);
@@ -444,6 +481,24 @@ pub struct IndexOutcome {
     /// `indexed`, `unchanged`, `empty`, or `unsupported`.
     pub status: String,
     pub chunks: usize,
+    /// Document revision after this run (1 = first import).
+    #[serde(default)]
+    pub revision: i32,
+    /// Passages new in this revision (embedded now).
+    #[serde(default)]
+    pub added: usize,
+    /// Passages moved to history by this revision.
+    #[serde(default)]
+    pub retired: usize,
+    /// Passages carried over unchanged (embeddings reused).
+    #[serde(default)]
+    pub kept: usize,
+}
+
+impl IndexOutcome {
+    fn simple(source_path: String, status: &str, chunks: usize) -> Self {
+        Self { source_path, status: status.to_string(), chunks, revision: 0, added: 0, retired: 0, kept: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -516,7 +571,7 @@ pub async fn index_source(
             .map_err(|err| format!("source read worker failed: {err}"))?
     };
     let Some(text) = text else {
-        return Ok(IndexOutcome { source_path: rel, status: "unsupported".to_string(), chunks: 0 });
+        return Ok(IndexOutcome::simple(rel, "unsupported", 0));
     };
     let hash = sha256_hex(&text);
     let model = embedding.model.trim().to_string();
@@ -533,7 +588,7 @@ pub async fn index_source(
         if let Some(row) = existing {
             let (old_hash, old_model, count): (String, String, i32) = (row.get(0), row.get(1), row.get(2));
             if old_hash == hash && old_model == model {
-                return Ok(IndexOutcome { source_path: rel, status: "unchanged".to_string(), chunks: count as usize });
+                return Ok(IndexOutcome::simple(rel, "unchanged", count as usize));
             }
         }
     }
@@ -541,23 +596,100 @@ pub async fn index_source(
     let chunks = chunk_source_text(&text);
     if chunks.is_empty() {
         remove_source(project_path, &rel).await?;
-        return Ok(IndexOutcome { source_path: rel, status: "empty".to_string(), chunks: 0 });
+        return Ok(IndexOutcome::simple(rel, "empty", 0));
     }
     let title = Path::new(&rel)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&rel)
         .to_string();
-    let inputs: Vec<String> = chunks.iter().map(|chunk| embedding_input(&title, chunk)).collect();
-    let vectors = embed_texts(&inputs, embedding).await?;
-    if vectors.len() != chunks.len() {
-        return Err(format!("embedding returned {} vectors for {} chunks", vectors.len(), chunks.len()));
+
+    // SCD2 merge: match new passages to current rows by content hash.
+    let prior = client
+        .query_opt(
+            "SELECT embedding_model, revision FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("source index lookup failed: {err}"))?;
+    let (prior_model, prior_revision): (Option<String>, i32) =
+        prior.map(|row| (Some(row.get(0)), row.get(1))).unwrap_or((None, 0));
+    // A different embedding model re-embeds everything; content is the same,
+    // so this is not a new revision of the document.
+    let reembed_all = force || prior_model.as_deref().is_some_and(|m| m != model);
+    let current_rows = client
+        .query(
+            "SELECT id, content_hash, heading_path FROM llmwiki_source_chunks \
+             WHERE project_key = $1 AND source_path = $2 AND kind = 'text'",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("current passages lookup failed: {err}"))?;
+    let mut available: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for row in &current_rows {
+        available.entry(row.get::<_, String>(1)).or_default().push((row.get(0), row.get(2)));
     }
-    let dims = vectors[0].len();
-    if dims == 0 || vectors.iter().any(|v| v.len() != dims || v.iter().any(|x| !x.is_finite())) {
-        return Err("embedding returned inconsistent or invalid vectors".to_string());
+    // Match by content: unmatched current rows are real content changes and
+    // go to history; matched rows are kept, or re-embedded in place (no
+    // history) when the embedding model changed or a re-index is forced.
+    let mut keep: Vec<(i64, &SourceChunk)> = Vec::new();
+    let mut fresh: Vec<&SourceChunk> = Vec::new();
+    let mut replace_all_ids: Vec<i64> = Vec::new();
+    let mut new_chunks: Vec<&SourceChunk> = Vec::new();
+    for chunk in &chunks {
+        let digest = md5_hex(&chunk.content.replace('\0', ""));
+        match available.get_mut(&digest).and_then(|rows| rows.pop()) {
+            Some((id, _)) if reembed_all => {
+                replace_all_ids.push(id);
+                fresh.push(chunk);
+            }
+            Some((id, _)) => keep.push((id, chunk)),
+            None => {
+                fresh.push(chunk);
+                new_chunks.push(chunk);
+            }
+        }
     }
-    let dims = dims as i32;
+    let retired: Vec<(i64, String)> = available.into_values().flatten().collect();
+    let new_content = new_chunks.len();
+
+    let inputs: Vec<String> = fresh.iter().map(|chunk| embedding_input(&title, chunk)).collect();
+    let vectors = if inputs.is_empty() { Vec::new() } else { embed_texts(&inputs, embedding).await? };
+    if vectors.len() != fresh.len() {
+        return Err(format!("embedding returned {} vectors for {} chunks", vectors.len(), fresh.len()));
+    }
+    if vectors.iter().any(|v| v.is_empty() || v.iter().any(|x| !x.is_finite())) {
+        return Err("embedding returned invalid vectors".to_string());
+    }
+    let dims: i32 = match vectors.first() {
+        Some(v) => v.len() as i32,
+        None => client
+            .query_opt("SELECT dims FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+            .await
+            .map_err(|err| format!("dims lookup failed: {err}"))?
+            .map(|row| row.get(0))
+            .unwrap_or(0),
+    };
+    if vectors.iter().any(|v| v.len() as i32 != dims) {
+        return Err("embedding returned inconsistent vector sizes".to_string());
+    }
+
+    let content_changed = new_content > 0 || !retired.is_empty();
+    let revision = if prior_revision == 0 {
+        1
+    } else if content_changed {
+        prior_revision + 1
+    } else {
+        prior_revision
+    };
+    let retired_ids: Vec<i64> = retired.iter().map(|(id, _)| *id).collect();
+    let changes = change_summary(
+        retired.iter().map(|(_, heading)| heading.as_str()),
+        new_chunks.iter().map(|chunk| chunk.heading_path.as_str()),
+        current_rows.iter().map(|row| row.get::<_, String>(2)).collect::<Vec<_>>().iter().map(String::as_str),
+        chunks.iter().map(|chunk| chunk.heading_path.as_str()),
+    );
+    let effective_from = crate::commands::doc_versions::parse_header_detail(&text).1;
 
     let _guard = write_lock().lock().await;
     client
@@ -565,17 +697,42 @@ pub async fn index_source(
         .await
         .map_err(|err| format!("source index transaction failed: {err}"))?;
     let result: Result<(), String> = async {
-        client
-            .execute(
-                "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 AND kind = 'text'",
-                &[&key, &rel],
-            )
-            .await
-            .map_err(|err| format!("delete old chunks failed: {err}"))?;
-        for (batch_index, batch) in chunks.chunks(INSERT_BATCH_SIZE).enumerate() {
+        if !retired_ids.is_empty() {
+            client
+                .execute(
+                    &format!(
+                        "INSERT INTO llmwiki_source_chunks_history ({HISTORY_COLUMNS}, valid_to, retired_revision) \
+                         SELECT {HISTORY_COLUMNS}, now(), $2 FROM llmwiki_source_chunks WHERE id = ANY($1)"
+                    ),
+                    &[&retired_ids, &revision],
+                )
+                .await
+                .map_err(|err| format!("archive passages failed: {err}"))?;
+            client
+                .execute("DELETE FROM llmwiki_source_chunks WHERE id = ANY($1)", &[&retired_ids])
+                .await
+                .map_err(|err| format!("retire passages failed: {err}"))?;
+        }
+        if !replace_all_ids.is_empty() {
+            client
+                .execute("DELETE FROM llmwiki_source_chunks WHERE id = ANY($1)", &[&replace_all_ids])
+                .await
+                .map_err(|err| format!("replace passages failed: {err}"))?;
+        }
+        // Kept passages may have moved; refresh position, heading and pages.
+        for (id, chunk) in &keep {
+            client
+                .execute(
+                    "UPDATE llmwiki_source_chunks SET chunk_index = $2, heading_path = $3, page_start = $4, page_end = $5 WHERE id = $1",
+                    &[id, &(chunk.index as i32), &chunk.heading_path, &chunk.page_start, &chunk.page_end],
+                )
+                .await
+                .map_err(|err| format!("update kept passage failed: {err}"))?;
+        }
+        for (batch_index, batch) in fresh.chunks(INSERT_BATCH_SIZE).enumerate() {
             let mut sql = String::from(
                 "INSERT INTO llmwiki_source_chunks (project_key, source_path, chunk_index, heading_path, \
-                 page_start, page_end, content, embedding_model, dims, embedding) VALUES ",
+                 page_start, page_end, content, embedding_model, dims, embedding, revision) VALUES ",
             );
             let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
             for (row, chunk) in batch.iter().enumerate() {
@@ -584,9 +741,9 @@ pub async fn index_source(
                 }
                 let base = params.len();
                 sql.push_str(&format!(
-                    "(${},${},${},${},${},${},${},${},${},${}::text::vector)",
+                    "(${},${},${},${},${},${},${},${},${},${}::text::vector,${})",
                     base + 1, base + 2, base + 3, base + 4, base + 5,
-                    base + 6, base + 7, base + 8, base + 9, base + 10
+                    base + 6, base + 7, base + 8, base + 9, base + 10, base + 11
                 ));
                 let vector = &vectors[batch_index * INSERT_BATCH_SIZE + row];
                 params.push(Box::new(key.clone()));
@@ -599,6 +756,7 @@ pub async fn index_source(
                 params.push(Box::new(model.clone()));
                 params.push(Box::new(dims));
                 params.push(Box::new(vector_literal(vector)));
+                params.push(Box::new(revision));
             }
             let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
                 params.iter().map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
@@ -609,14 +767,25 @@ pub async fn index_source(
         }
         client
             .execute(
-                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, indexed_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,now()) \
+                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,now()) \
                  ON CONFLICT (project_key, source_path) DO UPDATE SET content_hash = EXCLUDED.content_hash, \
-                 embedding_model = EXCLUDED.embedding_model, dims = EXCLUDED.dims, chunk_count = EXCLUDED.chunk_count, indexed_at = now()",
-                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32)],
+                 embedding_model = EXCLUDED.embedding_model, dims = EXCLUDED.dims, chunk_count = EXCLUDED.chunk_count, \
+                 revision = EXCLUDED.revision, indexed_at = now()",
+                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32), &revision],
             )
             .await
             .map_err(|err| format!("record document failed: {err}"))?;
+        if revision != prior_revision {
+            client
+                .execute(
+                    "INSERT INTO llmwiki_source_revisions (project_key, source_path, revision, content_hash, effective_from, added, retired, kept, changes) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text::jsonb) ON CONFLICT (project_key, source_path, revision) DO NOTHING",
+                    &[&key, &rel, &revision, &hash, &effective_from, &(new_content as i32), &(retired_ids.len() as i32), &((keep.len() + replace_all_ids.len()) as i32), &changes.to_string()],
+                )
+                .await
+                .map_err(|err| format!("record revision failed: {err}"))?;
+        }
         Ok(())
     }
     .await;
@@ -633,8 +802,45 @@ pub async fn index_source(
         }
     }
     drop(_guard);
-    ensure_vector_index(&client, &url, dims).await?;
-    Ok(IndexOutcome { source_path: rel, status: "indexed".to_string(), chunks: chunks.len() })
+    if dims > 0 {
+        ensure_vector_index(&client, &url, dims).await?;
+    }
+    Ok(IndexOutcome {
+        source_path: rel,
+        status: "indexed".to_string(),
+        chunks: chunks.len(),
+        revision,
+        added: new_content,
+        retired: retired_ids.len(),
+        kept: keep.len() + replace_all_ids.len(),
+    })
+}
+
+/// Non-generated chunk columns, for archiving rows into the history table.
+const HISTORY_COLUMNS: &str = "id, project_key, source_path, chunk_index, heading_path, page_start, page_end, content, \
+     embedding_model, dims, embedding, kind, media_path, revision, valid_from";
+
+pub(crate) fn md5_hex(text: &str) -> String {
+    use md5::{Digest, Md5};
+    Md5::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Section-level summary of a revision: sections added, removed, and changed
+/// (present before and after, with different passages).
+pub(crate) fn change_summary<'a>(
+    retired_headings: impl Iterator<Item = &'a str>,
+    added_headings: impl Iterator<Item = &'a str>,
+    before_headings: impl Iterator<Item = &'a str>,
+    after_headings: impl Iterator<Item = &'a str>,
+) -> serde_json::Value {
+    let label = |h: &str| if h.is_empty() { "(untitled)".to_string() } else { h.to_string() };
+    let before: BTreeSet<String> = before_headings.map(label).collect();
+    let after: BTreeSet<String> = after_headings.map(label).collect();
+    let touched: BTreeSet<String> = retired_headings.chain(added_headings).map(label).collect();
+    let added: Vec<&String> = after.difference(&before).collect();
+    let removed: Vec<&String> = before.difference(&after).collect();
+    let changed: Vec<&String> = touched.iter().filter(|h| before.contains(*h) && after.contains(*h)).collect();
+    serde_json::json!({ "addedSections": added, "removedSections": removed, "changedSections": changed })
 }
 
 pub async fn remove_source(project_path: &str, source_path: &str) -> Result<(), String> {
@@ -649,6 +855,20 @@ pub async fn remove_source(project_path: &str, source_path: &str) -> Result<(), 
         )
         .await
         .map_err(|err| format!("remove chunks failed: {err}"))?;
+    client
+        .execute(
+            "DELETE FROM llmwiki_source_chunks_history WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("remove history failed: {err}"))?;
+    client
+        .execute(
+            "DELETE FROM llmwiki_source_revisions WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("remove revisions failed: {err}"))?;
     client
         .execute(
             "DELETE FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
@@ -857,13 +1077,22 @@ fn tsquery_prefix_len(len: usize) -> usize {
 }
 
 /// Widen hits to neighbouring chunks and merge overlapping windows per file.
+#[cfg(test)]
 fn build_spans(hits: &[Hit], radius: i32, max_spans: usize) -> Vec<Span> {
+    build_spans_with_exact(hits, radius, max_spans, &BTreeSet::new())
+}
+
+/// Like `build_spans`; hits from `exact_sources` are not widened, so their
+/// version/section labels describe exactly one passage.
+fn build_spans_with_exact(hits: &[Hit], radius: i32, max_spans: usize, exact_sources: &BTreeSet<String>) -> Vec<Span> {
     let mut by_source: BTreeMap<&str, Vec<(i32, i32, i32, f64)>> = BTreeMap::new();
     for hit in hits {
         by_source
             .entry(hit.source_path.as_str())
             .or_default()
-            .push(if hit.chunk_index >= crate::commands::source_images::IMAGE_CHUNK_BASE {
+            .push(if hit.chunk_index >= crate::commands::source_images::IMAGE_CHUNK_BASE
+                || exact_sources.contains(&hit.source_path)
+            {
                 // Figures stand alone: never widen them to neighbouring indexes.
                 (hit.chunk_index, hit.chunk_index, hit.chunk_index, hit.score)
             } else {
@@ -1068,12 +1297,67 @@ pub async fn hybrid_search(
             eprintln!("[SourceIndex] document versions skipped: {err}");
             Default::default()
         });
+    let links = crate::commands::section_links::project_links(&client, &key, &versions)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("[SourceIndex] section links skipped: {err}");
+            Vec::new()
+        });
+    let linked_older: BTreeSet<String> = links.iter().map(|l| l.older_source.clone()).collect();
+    // Headings of retrieved passages from superseded documents.
+    let mut hit_headings: HashMap<(String, i32), String> = HashMap::new();
+    let superseded_sources: BTreeSet<String> = hits
+        .iter()
+        .filter(|h| versions.get(&h.source_path).is_some_and(|v| v.status == "superseded"))
+        .map(|h| h.source_path.clone())
+        .collect();
+    for source in superseded_sources {
+        let indexes: Vec<i32> = hits.iter().filter(|h| h.source_path == source).map(|h| h.chunk_index).collect();
+        for row in client
+            .query(
+                "SELECT chunk_index, heading_path FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 AND chunk_index = ANY($3)",
+                &[&key, &source, &indexes],
+            )
+            .await
+            .map_err(|err| format!("heading lookup failed: {err}"))?
+        {
+            hit_headings.insert((source.clone(), row.get(0)), row.get(1));
+        }
+    }
     let mut current_needed: BTreeMap<String, f64> = BTreeMap::new();
+    let mut sections_needed: BTreeMap<(String, String), f64> = BTreeMap::new();
     for hit in &hits {
-        if let Some(by) = versions.get(&hit.source_path).and_then(|v| v.superseded_by.clone()) {
-            if !hits.iter().any(|h| h.source_path == by) {
-                let entry = current_needed.entry(by).or_insert(0.0);
+        let Some(by) = versions.get(&hit.source_path).and_then(|v| v.superseded_by.clone()) else {
+            continue;
+        };
+        if linked_older.contains(&hit.source_path) {
+            // Section-level: bring the section that replaces this one; a
+            // section with no replacement is still in force.
+            let heading = hit_headings.get(&(hit.source_path.clone(), hit.chunk_index)).cloned().unwrap_or_default();
+            if let Some(link) = links.iter().find(|l| {
+                l.older_source == hit.source_path && l.older_section == heading && l.relation == "replaces"
+            }) {
+                let entry = sections_needed.entry((link.newer_source.clone(), link.newer_section.clone())).or_insert(0.0);
                 *entry = entry.max(hit.score);
+            }
+        } else if !hits.iter().any(|h| h.source_path == by) {
+            let entry = current_needed.entry(by).or_insert(0.0);
+            *entry = entry.max(hit.score);
+        }
+    }
+    for ((source, section), score) in sections_needed {
+        let rows = client
+            .query(
+                "SELECT chunk_index FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 \
+                 AND heading_path = $3 AND kind = 'text' ORDER BY chunk_index LIMIT 4",
+                &[&key, &source, &section],
+            )
+            .await
+            .map_err(|err| format!("replacing section lookup failed: {err}"))?;
+        for (rank, row) in rows.iter().enumerate() {
+            let chunk_index: i32 = row.get(0);
+            if !hits.iter().any(|h| h.source_path == source && h.chunk_index == chunk_index) {
+                hits.push(Hit { source_path: source.clone(), chunk_index, score: score * (1.06 - rank as f64 * 0.02) });
             }
         }
     }
@@ -1086,7 +1370,12 @@ pub async fn hybrid_search(
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     let radius = if max_chars >= 30_000 { 2 } else { 1 };
     // Room for the current-version passages added above.
-    let spans = build_spans(&hits, radius, hits.len().max(seeds));
+    let exact: BTreeSet<String> = versions
+        .iter()
+        .filter(|(_, v)| v.status == "superseded")
+        .map(|(path, _)| path.clone())
+        .collect();
+    let spans = build_spans_with_exact(&hits, radius, hits.len().max(seeds), &exact);
 
     // Fetch chunk text for every span, one query per source.
     let mut needed: BTreeMap<String, Vec<i32>> = BTreeMap::new();
@@ -1166,7 +1455,7 @@ pub async fn hybrid_search(
         if let Some(pages) = page_label(page_start, page_end) {
             title.push_str(&format!(" ({pages})"));
         }
-        let version_label = versions.get(&span.source_path).and_then(|v| v.label());
+        let version_label = span_version_label(&versions, &links, &span.source_path, &heading);
         if let Some(label) = &version_label {
             title.push_str(&format!(" [{label}]"));
         }
@@ -1201,12 +1490,218 @@ pub async fn hybrid_search(
             knowledge_context: None,
         });
     }
+    // As-of questions: a date earlier than a document's latest revision also
+    // searches the passages that were in force then (history table).
+    if let Some(as_of) = crate::commands::doc_versions::find_date(query) {
+        match history_references(&client, &key, &as_of, vector.as_ref(), tsquery.as_deref()).await {
+            Ok(mut history) => references.append(&mut history),
+            Err(err) => eprintln!("[SourceIndex] history search skipped: {err}"),
+        }
+    }
     Ok(Some(references))
+}
+
+/// Version/section label for a passage: document version and date, plus
+/// whether its section was replaced, confirmed, or is still in force.
+fn span_version_label(
+    versions: &HashMap<String, crate::commands::doc_versions::DocVersion>,
+    links: &[crate::commands::section_links::SectionLink],
+    source: &str,
+    heading: &str,
+) -> Option<String> {
+    let doc = versions.get(source)?;
+    let base = doc.label()?;
+    let file = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let section = |h: &str| if h.is_empty() { "header".to_string() } else { format!("§ {h}") };
+    if doc.status == "superseded" {
+        let newer = doc.superseded_by.clone().unwrap_or_default();
+        let from = versions.get(&newer).and_then(|v| v.effective.clone());
+        let has_links = links.iter().any(|l| l.older_source == source);
+        if let Some(link) = links.iter().find(|l| l.older_source == source && l.older_section == heading) {
+            let when = from.map(|d| format!(" from {d}")).unwrap_or_default();
+            return Some(if link.relation == "confirms" {
+                format!("{base}; this section is confirmed unchanged by {} {} — still in force", file(&newer), section(&link.newer_section))
+            } else {
+                format!("{base}; this section was replaced{when} by {} {}", file(&newer), section(&link.newer_section))
+            });
+        }
+        if has_links {
+            return Some(format!("{base}; this section is not changed by {} — still in force", file(&newer)));
+        }
+        return Some(base);
+    }
+    if let Some(link) = links.iter().find(|l| l.newer_source == source && l.newer_section == heading && l.relation == "replaces") {
+        return Some(format!("{base}; replaces {} {}", file(&link.older_source), section(&link.older_section)));
+    }
+    Some(base)
+}
+
+/// Passages from earlier revisions of in-place-edited documents that were in
+/// force on `as_of` (YYYY-MM-DD) but were later replaced.
+async fn history_references(
+    client: &Client,
+    key: &str,
+    as_of: &str,
+    vector: Option<&(String, i32, String)>,
+    tsquery: Option<&str>,
+) -> Result<Vec<AgentReference>, String> {
+    let rows = client
+        .query(
+            "SELECT source_path, revision, COALESCE(effective_from, to_char(created_at, 'YYYY-MM-DD')) \
+             FROM llmwiki_source_revisions WHERE project_key = $1 ORDER BY source_path, revision",
+            &[&key],
+        )
+        .await
+        .map_err(|err| format!("revision lookup failed: {err}"))?;
+    let mut by_source: BTreeMap<String, Vec<(i32, String)>> = BTreeMap::new();
+    for row in rows {
+        by_source.entry(row.get(0)).or_default().push((row.get(1), row.get(2)));
+    }
+    let mut references = Vec::new();
+    for (source, revisions) in by_source {
+        let Some(latest) = revisions.last().map(|(r, _)| *r) else {
+            continue;
+        };
+        // Revision in force on the date: the last one effective on or before it.
+        let active = revisions.iter().filter(|(_, eff)| eff.as_str() <= as_of).map(|(r, _)| *r).last();
+        let Some(active) = active.filter(|r| *r < latest) else {
+            continue;
+        };
+        let until = revisions.iter().find(|(r, _)| *r == active + 1).map(|(_, eff)| eff.clone()).unwrap_or_default();
+        let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
+        if let Some(tsquery) = tsquery {
+            for (rank, row) in client
+                .query(
+                    "SELECT id FROM llmwiki_source_chunks_history, to_tsquery('simple', $4) q WHERE project_key = $1 AND source_path = $2 \
+                     AND revision <= $3 AND retired_revision > $3 AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT 6",
+                    &[&key, &source, &active, &tsquery],
+                )
+                .await
+                .map_err(|err| format!("history keyword search failed: {err}"))?
+                .iter()
+                .enumerate()
+            {
+                *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            }
+        }
+        if let Some((model, dims, literal)) = vector {
+            let (expr, cast) = vector_cast(*dims);
+            let sql = format!(
+                "SELECT id FROM llmwiki_source_chunks_history WHERE project_key = $1 AND source_path = $2 AND revision <= $3 \
+                 AND retired_revision > $3 AND embedding_model = $4 AND dims = $5 ORDER BY {expr} <=> $6::text::{cast} LIMIT 6"
+            );
+            for (rank, row) in client
+                .query(sql.as_str(), &[&key, &source, &active, model, dims, literal])
+                .await
+                .map_err(|err| format!("history vector search failed: {err}"))?
+                .iter()
+                .enumerate()
+            {
+                *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            }
+        }
+        let mut ranked: Vec<(i64, f64)> = fused.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let ids: Vec<i64> = ranked.iter().take(3).map(|(id, _)| *id).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let file = source.rsplit('/').next().unwrap_or(&source).to_string();
+        for row in client
+            .query(
+                "SELECT id, heading_path, page_start, page_end, content FROM llmwiki_source_chunks_history WHERE id = ANY($1)",
+                &[&ids],
+            )
+            .await
+            .map_err(|err| format!("history fetch failed: {err}"))?
+        {
+            let heading: String = row.get(1);
+            let label = format!(
+                "revision {active}, in force until {}",
+                if until.is_empty() { "a later revision".to_string() } else { until.clone() }
+            );
+            let mut title = if heading.is_empty() {
+                format!("{file} (history)")
+            } else {
+                format!("{file} — {} (history)", trim_text(&heading, 100))
+            };
+            if let Some(pages) = page_label(row.get(2), row.get(3)) {
+                title.push_str(&format!(" ({pages})"));
+            }
+            title.push_str(&format!(" [{label}] #h{}", row.get::<_, i64>(0)));
+            references.push(AgentReference {
+                title,
+                path: source.clone(),
+                kind: "source".to_string(),
+                snippet: Some(format!(
+                    "[Historical text — {label}; replaced by revision {}]\n{}",
+                    active + 1,
+                    trim_text(&row.get::<_, String>(4), MAX_SPAN_CHARS)
+                )),
+                score: None,
+                knowledge_context: None,
+            });
+        }
+    }
+    Ok(references)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionInfo {
+    pub source_path: String,
+    pub revision: i32,
+    pub effective_from: Option<String>,
+    pub recorded_at: String,
+    pub added: i32,
+    pub retired: i32,
+    pub kept: i32,
+    pub changes: serde_json::Value,
+    pub current: bool,
+}
+
+/// Revision history (SCD2 changelog) for one source or every source.
+pub async fn source_history(project_path: &str, source_path: Option<&str>) -> Result<Vec<RevisionInfo>, String> {
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    let rel = match source_path {
+        Some(path) => Some(source_rel_for(project_path, path)?),
+        None => None,
+    };
+    let rows = client
+        .query(
+            "SELECT r.source_path, r.revision, r.effective_from, to_char(r.created_at, 'YYYY-MM-DD HH24:MI'), r.added, r.retired, r.kept, \
+                    r.changes::text, r.revision = d.revision \
+             FROM llmwiki_source_revisions r JOIN llmwiki_source_documents d ON d.project_key = r.project_key AND d.source_path = r.source_path \
+             WHERE r.project_key = $1 AND ($2::text IS NULL OR r.source_path = $2) ORDER BY r.source_path, r.revision DESC",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("history lookup failed: {err}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| RevisionInfo {
+            source_path: row.get(0),
+            revision: row.get(1),
+            effective_from: row.get(2),
+            recorded_at: row.get(3),
+            added: row.get(4),
+            retired: row.get(5),
+            kept: row.get(6),
+            changes: serde_json::from_str(&row.get::<_, String>(7)).unwrap_or_default(),
+            current: row.get(8),
+        })
+        .collect())
 }
 
 // ── Tauri commands ──────────────────────────────────────────────────────
 
 use crate::panic_guard::run_guarded_async;
+
+#[tauri::command]
+pub async fn source_history_cmd(project_path: String, source_path: Option<String>) -> Result<Vec<RevisionInfo>, String> {
+    run_guarded_async("source_history", async move { source_history(&project_path, source_path.as_deref()).await }).await
+}
 
 #[tauri::command]
 pub async fn source_index_set_config(config: Option<SourceIndexConfig>) -> Result<(), String> {
@@ -1268,7 +1763,7 @@ pub async fn source_index_remove(project_path: String, source_path: String) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1361,6 +1856,165 @@ mod tests {
         assert_eq!(page_marker("## Pages of history"), None);
     }
 
+    pub(crate) fn fake_embedding_config() -> SearchEmbeddingConfig {
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "endpoint": spawn_fake_embedding_server(),
+            "apiKey": "",
+            "model": "fake-bow-64",
+        }))
+        .unwrap()
+    }
+
+    pub(crate) fn policy_text(version: &str, effective: &str, threshold: &str, charge: &str) -> String {
+        format!(
+            "# Northstar Policy\n\nVersion: {version} | Effective: {effective}\n\n\
+             ## Order Dispatch\n\nOrders placed before 2:00 PM IST on a business day are processed by the warehouse the same day. \
+             Later orders are processed on the next business day. Processing does not guarantee courier pickup.\n\n\
+             ## Shipping Charges\n\nStandard shipping is free for orders of {threshold} or more. Orders below the threshold \
+             pay a standard shipping charge of {charge}. Express shipping is not offered by Northstar.\n"
+        )
+    }
+
+    /// Editing a document in place keeps history (SCD2): unchanged passages
+    /// are kept, replaced ones move to history, and a past date retrieves
+    /// the text that was in force then.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn in_place_revision_keeps_history_and_answers_as_of() {
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let root = std::env::temp_dir().join(format!("llm-wiki-revision-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("raw/sources")).unwrap();
+        let project = root.to_string_lossy().to_string();
+        let file = root.join("raw/sources/policy.txt");
+        std::fs::write(&file, policy_text("1.0", "1 November 2026", "Rs 1499", "Rs 99")).unwrap();
+        let v1 = index_source(&project, "raw/sources/policy.txt", &embedding, false).await.unwrap();
+        assert_eq!((v1.revision, v1.retired), (1, 0), "{v1:?}");
+        std::fs::write(&file, policy_text("2.0", "1 December 2026", "Rs 1999", "Rs 129")).unwrap();
+        let v2 = index_source(&project, "raw/sources/policy.txt", &embedding, false).await.unwrap();
+        assert_eq!(v2.revision, 2, "{v2:?}");
+        assert!(v2.kept >= 1, "unchanged Order Dispatch passage kept: {v2:?}");
+        assert!(v2.retired >= 1 && v2.added >= 1, "{v2:?}");
+
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let old_in_history: i64 = client
+            .query_one(
+                "SELECT count(*) FROM llmwiki_source_chunks_history WHERE project_key = $1 AND content LIKE '%Rs 1499%' AND retired_revision = 2",
+                &[&key],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(old_in_history, 1);
+        let old_current: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_source_chunks WHERE project_key = $1 AND content LIKE '%Rs 1499%'", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(old_current, 0);
+
+        let history = source_history(&project, Some("raw/sources/policy.txt")).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0].current && history[0].revision == 2);
+        assert_eq!(history[0].effective_from.as_deref(), Some("2026-12-01"));
+        let changed = history[0].changes["changedSections"].to_string();
+        assert!(changed.contains("Shipping Charges"), "{changed}");
+        assert!(!changed.contains("Order Dispatch"), "{changed}");
+
+        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() };
+        let past = hybrid_search(&project, "What was the shipping charge on November 20, 2026?", Some(&embedding), &options)
+            .await
+            .unwrap()
+            .unwrap();
+        let historical = past
+            .iter()
+            .find(|r| r.title.contains("(history)") && r.snippet.as_deref().unwrap_or("").contains("Rs 1499"))
+            .expect("old shipping text from history for a past date");
+        assert!(historical.title.contains("revision 1, in force until 2026-12-01"), "{}", historical.title);
+        assert!(past.iter().any(|r| r.snippet.as_deref().unwrap_or("").contains("Rs 1999")));
+        let now = hybrid_search(&project, "What is the shipping charge?", Some(&embedding), &options).await.unwrap().unwrap();
+        assert!(now.iter().all(|r| !r.title.contains("(history)")));
+
+        remove_source(&project, "raw/sources/policy.txt").await.unwrap();
+        let left: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_source_chunks_history WHERE project_key = $1", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 0, "deleting a source erases its history too");
+        let _ = std::fs::remove_dir_all(root);
+        set_active_config(None);
+    }
+
+    /// An update with an unrelated file name that says it supersedes the
+    /// knowledge base: linked by that statement, with section-level labels.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn partial_update_links_sections_by_content() {
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let root = std::env::temp_dir().join(format!("llm-wiki-partial-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("raw/sources")).unwrap();
+        let project = root.to_string_lossy().to_string();
+        std::fs::write(
+            root.join("raw/sources/ops-kb.txt"),
+            "# Northstar Operations Knowledge Base\n\nVersion: 1.0 | Published: 10 November 2026\n\n\
+             ## Warranty and Repair\n\nFootwear carries a six month warranty against manufacturing defects. Tents and packs carry a two year warranty. \
+             Repairs are booked through the service desk with the original invoice and serial number.\n\n\
+             ## Shipping Charges\n\nStandard shipping is free for orders of Rs 1499 or more. Orders below the threshold pay a standard \
+             shipping charge of Rs 99. Express shipping is not offered.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("raw/sources/december-changes.txt"),
+            "# December changes\n\nVersion: 2.0 | Effective: 1 December 2026\n\n\
+             This update supersedes specific facts in the Northstar Operations Knowledge Base (Version 1.0).\n\n\
+             ## Updated Shipping Charges\n\nFrom 1 December standard shipping is free for orders of Rs 1999 or more. Orders below the threshold \
+             pay a standard shipping charge of Rs 129. Express shipping is still not offered.\n",
+        )
+        .unwrap();
+        index_source(&project, "raw/sources/ops-kb.txt", &embedding, false).await.unwrap();
+        index_source(&project, "raw/sources/december-changes.txt", &embedding, false).await.unwrap();
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let versions = crate::commands::doc_versions::project_versions(&client, &key).await.unwrap();
+        assert_eq!(versions["raw/sources/december-changes.txt"].status, "current");
+        assert_eq!(versions["raw/sources/ops-kb.txt"].status, "superseded");
+        let links = crate::commands::section_links::project_links(&client, &key, &versions).await.unwrap();
+        assert!(
+            links.iter().any(|l| l.older_section.ends_with("Shipping Charges") && l.newer_section.ends_with("Updated Shipping Charges") && l.relation == "replaces"),
+            "{links:#?}"
+        );
+        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() };
+        let refs = hybrid_search(&project, "Is standard shipping free, and what about the warranty for tents?", Some(&embedding), &options)
+            .await
+            .unwrap()
+            .unwrap();
+        let old_shipping = refs
+            .iter()
+            .find(|r| r.path.ends_with("ops-kb.txt") && r.snippet.as_deref().unwrap_or("").contains("Rs 1499"))
+            .expect("baseline shipping passage");
+        assert!(old_shipping.title.contains("replaced from 2026-12-01 by december-changes.txt"), "{}", old_shipping.title);
+        assert!(refs.iter().any(|r| r.path.ends_with("december-changes.txt") && r.snippet.as_deref().unwrap_or("").contains("Rs 1999")));
+        if let Some(warranty) = refs.iter().find(|r| r.title.contains("Warranty and Repair")) {
+            assert!(warranty.title.contains("still in force"), "{}", warranty.title);
+        }
+        for source in ["raw/sources/ops-kb.txt", "raw/sources/december-changes.txt"] {
+            remove_source(&project, source).await.unwrap();
+        }
+        client.execute("DELETE FROM llmwiki_section_links WHERE project_key = $1", &[&key]).await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        set_active_config(None);
+    }
+
     /// A baseline and an approved update: retrieving the baseline's passage
     /// also brings the update's, and both are labelled with their versions.
     #[tokio::test(flavor = "multi_thread")]
@@ -1411,7 +2065,7 @@ mod tests {
         assert!(baseline.title.contains("superseded by Northstar_Policy_Update.docx"), "{}", baseline.title);
         assert!(update.title.contains("current version"), "{}", update.title);
         assert!(update.snippet.as_deref().unwrap().contains("Rs 1999"));
-        assert!(update.snippet.as_deref().unwrap().starts_with("[Document version: v2.0, effective 2026-12-01, current version]"));
+        assert!(update.snippet.as_deref().unwrap().starts_with("[Document version: v2.0, effective 2026-12-01, current version"));
         client.execute("DELETE FROM llmwiki_source_chunks WHERE project_key = $1", &[&key]).await.unwrap();
         client.execute("DELETE FROM llmwiki_source_documents WHERE project_key = $1", &[&key]).await.unwrap();
         set_active_config(None);
@@ -1419,17 +2073,17 @@ mod tests {
 
     /// Deterministic bag-of-words embedding: texts sharing words get similar
     /// vectors, which is enough to exercise the vector leg end to end.
-    fn fake_embedding(text: &str) -> Vec<f32> {
-        let mut v = vec![0f32; 16];
+    pub(crate) fn fake_embedding(text: &str) -> Vec<f32> {
+        let mut v = vec![0f32; 64];
         for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3) {
             let h = word.bytes().fold(7u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-            v[(h % 16) as usize] += 1.0;
+            v[(h % 64) as usize] += 1.0;
         }
         let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
         v.into_iter().map(|x| x / norm).collect()
     }
 
-    fn spawn_fake_embedding_server() -> String {
+    pub(crate) fn spawn_fake_embedding_server() -> String {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         std::thread::spawn(move || {

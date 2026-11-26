@@ -23,6 +23,8 @@ export interface FactGraphEdge {
   source: string
   target: string
   label: string
+  /** Fact replaced by a later revision (drawn faded). */
+  historical?: boolean
 }
 
 export const ENTITY_TYPE_COLORS: Record<string, string> = {
@@ -76,7 +78,7 @@ function Loader({ nodes, edges, selectedEdge }: { nodes: FactGraphNode[]; edges:
       graph.addDirectedEdgeWithKey(edge.id, edge.source, edge.target, {
         label: edge.label.replace(/_/g, " "),
         size: selected ? 3 : 1.5,
-        color: selected ? "#f97316" : "rgba(100,116,139,0.6)",
+        color: selected ? "#f97316" : edge.historical ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.6)",
         forceLabel: selected || edges.length <= 20,
       })
     })

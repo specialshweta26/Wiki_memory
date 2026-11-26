@@ -11,7 +11,7 @@
 //! document's opening passage, and documents are grouped into a family by file
 //! name with version words removed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -109,7 +109,7 @@ pub fn parse_date(text: &str) -> Option<String> {
     let tokens: Vec<&str> = cleaned
         .split_whitespace()
         .take(8)
-        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ';' | ')' | '(' | '"' | '*')))
+        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ';' | ')' | '(' | '"' | '*' | '?' | '!' | ':')))
         .collect();
     // ISO first.
     for token in &tokens {
@@ -142,9 +142,24 @@ pub fn parse_date(text: &str) -> Option<String> {
     None
 }
 
+/// First date written anywhere in a question ("on December 8, 2026", "as of
+/// 2025-11-20"), as ISO `YYYY-MM-DD`.
+pub fn find_date(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (0..words.len()).find_map(|i| {
+        let first = words[i].trim_matches(|c: char| !c.is_alphanumeric());
+        let starts = first.chars().next().is_some_and(|c| c.is_ascii_digit()) || month_number(first).is_some();
+        if !starts {
+            return None;
+        }
+        parse_date(&words[i..words.len().min(i + 4)].join(" "))
+    })
+}
+
 /// Version fields from a document's opening text: labelled `Version:`,
 /// `Effective:`, `Approved:`, `Published:`, `Date:` values (separated by
 /// new lines or `|`), and whether it declares that it supersedes another.
+#[cfg(test)]
 pub fn parse_header(text: &str) -> (Option<String>, Option<String>, bool) {
     let (version, date, declares, _) = parse_header_detail(text);
     (version, date, declares)
@@ -153,7 +168,6 @@ pub fn parse_header(text: &str) -> (Option<String>, Option<String>, bool) {
 /// Like `parse_header`, also reporting whether the date is an explicit
 /// effective date (as opposed to an approval or publication date).
 pub fn parse_header_detail(text: &str) -> (Option<String>, Option<String>, bool, bool) {
-    let mut explicit_effective = false;
     let head: String = text.chars().take(HEADER_CHARS).collect();
     let mut version = None;
     let mut dates: BTreeMap<u8, String> = BTreeMap::new();
@@ -199,12 +213,64 @@ pub fn parse_header_detail(text: &str) -> (Option<String>, Option<String>, bool,
             }
         }
     }
-    explicit_effective = dates.contains_key(&0);
+    let explicit_effective = dates.contains_key(&0);
     let lower = head.to_lowercase();
     let declares = ["supersedes", "superseded", "replaces the", "replacing the", "amends the"]
         .iter()
         .any(|needle| lower.contains(needle));
     (version, dates.into_values().next(), declares, explicit_effective)
+}
+
+const TITLE_STOPWORDS: &[&str] = &["the", "a", "an", "of", "and", "for", "to", "in", "on", "this", "that", "with", "by", "document"];
+
+fn content_tokens(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !TITLE_STOPWORDS.contains(w) && !w.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A document's title: its first non-empty line, without Markdown marks.
+pub fn document_title(text: &str) -> String {
+    text.lines()
+        .map(|line| line.replace("**", "").replace("__", "").trim_start_matches('#').trim().to_string())
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
+
+/// The sentence in which a document says it supersedes / replaces / amends
+/// another, if any.
+pub fn supersede_statement(text: &str) -> Option<String> {
+    let head: String = text.chars().take(HEADER_CHARS).collect();
+    let lower = head.to_lowercase();
+    let pos = ["supersedes", "replaces the", "amends the", "updates the", "revises the"]
+        .iter()
+        .filter_map(|needle| lower.find(needle))
+        .min()?;
+    let start = lower[..pos].rfind(['.', '\n']).map(|i| i + 1).unwrap_or(0);
+    let end = lower[pos..].find(['.', '\n']).map(|i| pos + i).unwrap_or(lower.len());
+    Some(head[start..end].trim().to_string())
+}
+
+/// Which other document a supersede statement names: the document whose
+/// title words are mostly present in the statement (at least 60%).
+pub fn resolve_declared_target<'a>(
+    statement: &str,
+    candidates: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
+    let said = content_tokens(statement);
+    candidates
+        .filter_map(|(path, title)| {
+            let words = content_tokens(title);
+            if words.is_empty() {
+                return None;
+            }
+            let overlap = words.intersection(&said).count() as f64 / words.len() as f64;
+            (overlap >= 0.6).then_some((path, overlap))
+        })
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(path, _)| path)
 }
 
 fn version_number(version: &Option<String>) -> Vec<u32> {
@@ -285,12 +351,14 @@ pub async fn project_versions(client: &Client, key: &str) -> Result<HashMap<Stri
             }
         }
     }
-    let docs: Vec<(String, DocVersion, String)> = rows
+    let mut texts: HashMap<String, String> = HashMap::new();
+    let mut docs: Vec<(String, DocVersion, String)> = rows
         .into_iter()
         .map(|row| {
             let path: String = row.get(0);
             let indexed: String = row.get(2);
             let first: Option<String> = row.get(3);
+            texts.insert(path.clone(), first.clone().unwrap_or_default());
             let (version, effective, declares, explicit) = parse_header_detail(first.as_deref().unwrap_or(""));
             let doc = DocVersion {
                 family: family_key(&path),
@@ -304,6 +372,27 @@ pub async fn project_versions(client: &Client, key: &str) -> Result<HashMap<Stri
             (path, doc, indexed)
         })
         .collect();
+    // Updates with unrelated file names join the family of the document
+    // their own "supersedes …" statement names.
+    let titles: Vec<(String, String)> = docs
+        .iter()
+        .map(|(path, _, _)| (path.clone(), document_title(texts.get(path).map(String::as_str).unwrap_or(""))))
+        .collect();
+    let families: HashMap<String, String> = docs.iter().map(|(p, d, _)| (p.clone(), d.family.clone())).collect();
+    for (path, doc, _) in docs.iter_mut() {
+        if !doc.declares_supersede {
+            continue;
+        }
+        let Some(statement) = supersede_statement(texts.get(path).map(String::as_str).unwrap_or("")) else {
+            continue;
+        };
+        let candidates = titles.iter().filter(|(p, _)| p != path).map(|(p, t)| (p.as_str(), t.as_str()));
+        if let Some(target) = resolve_declared_target(&statement, candidates) {
+            if let Some(family) = families.get(target) {
+                doc.family = family.clone();
+            }
+        }
+    }
     let versions = assign_status(docs);
     if let Ok(mut map) = cache().lock() {
         map.insert(key.to_string(), (signature, versions.clone()));
@@ -338,6 +427,14 @@ mod tests {
     }
 
     #[test]
+    fn dates_are_found_inside_questions() {
+        assert_eq!(find_date("A customer orders at 12:30 PM on a Tuesday on December 8, 2026. Eligible?").as_deref(), Some("2026-12-08"));
+        assert_eq!(find_date("What was the threshold as of 2026-11-20?").as_deref(), Some("2026-11-20"));
+        assert_eq!(find_date("Who owns the platform?"), None);
+        assert_eq!(find_date("May I return it?"), None);
+    }
+
+    #[test]
     fn headers_yield_version_effective_date_and_supersede() {
         // "…an approved update explicitly replaces it" does not declare that
         // the baseline itself supersedes anything.
@@ -347,6 +444,20 @@ mod tests {
         // Fields on the title line, and a date followed by a full stop.
         let inline = parse_header("Northstar Policy (Approved Update) Version: 2.0 | Effective: 1 December 2026. This update supersedes the Baseline.");
         assert_eq!(inline, (Some("2.0".into()), Some("2026-12-01".into()), true));
+    }
+
+    #[test]
+    fn declared_supersede_links_documents_with_unrelated_names() {
+        let statement = supersede_statement(UPDATE).unwrap();
+        assert!(statement.contains("supersedes specific facts in the Baseline"), "{statement}");
+        let titles = [
+            ("raw/sources/ops-kb.docx", document_title(BASELINE)),
+            ("raw/sources/prd.docx", "Growth Intelligence Platform PRD".to_string()),
+        ];
+        assert_eq!(document_title(BASELINE), "Northstar Outdoor — Operations Knowledge Base (Baseline)");
+        let target = resolve_declared_target(&statement, titles.iter().map(|(p, t)| (*p, t.as_str())));
+        assert_eq!(target, Some("raw/sources/ops-kb.docx"));
+        assert!(supersede_statement(BASELINE).is_none());
     }
 
     #[test]

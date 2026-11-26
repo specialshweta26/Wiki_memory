@@ -18,6 +18,7 @@ interface EvidenceRef {
   page?: number | null
   quote: string
   mediaPath?: string | null
+  retired?: boolean
 }
 
 interface NeighborhoodNode {
@@ -31,6 +32,8 @@ interface NeighborhoodNode {
 
 interface NeighborhoodEdge {
   id: number
+  recordedFrom?: string | null
+  invalidAt?: string | null
   source: number
   target?: number | null
   value?: string | null
@@ -65,10 +68,13 @@ export function EvidenceGraphView() {
   const [error, setError] = useState<string | null>(null)
   const [selection, setSelection] = useState<Selection>(null)
   const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set())
+  const [showHistory, setShowHistory] = useState(false)
+  const [lastArgs, setLastArgs] = useState<{ query?: string; entityId?: number }>({})
 
   const load = useCallback(
-    async (args: { query?: string; entityId?: number }) => {
+    async (args: { query?: string; entityId?: number }, history = showHistory) => {
       if (!project) return
+      setLastArgs(args)
       setLoading(true)
       setError(null)
       try {
@@ -77,6 +83,7 @@ export function EvidenceGraphView() {
           query: args.query || null,
           entityId: args.entityId ?? null,
           limit: 200,
+          includeHistory: history,
         })
         setGraph(result)
         setSelection(null)
@@ -86,7 +93,7 @@ export function EvidenceGraphView() {
         setLoading(false)
       }
     },
-    [project],
+    [project, showHistory],
   )
 
   useEffect(() => {
@@ -124,7 +131,13 @@ export function EvidenceGraphView() {
         const label = (edge.value ?? "").length > 40 ? `${(edge.value ?? "").slice(0, 38)}…` : edge.value ?? ""
         nodes.push({ id: target, label, type: "value" })
       }
-      edges.push({ id: `f:${edge.id}`, source, target, label: edge.predicate })
+      edges.push({
+        id: `f:${edge.id}`,
+        source,
+        target,
+        label: edge.invalidAt ? `${edge.predicate} (until ${edge.invalidAt.slice(0, 10)})` : edge.predicate,
+        historical: Boolean(edge.invalidAt),
+      })
     }
     return { nodes, edges }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -154,6 +167,7 @@ export function EvidenceGraphView() {
           )}
           <div className="min-w-0">
             {evidence.quote && <div className="italic text-muted-foreground">“{evidence.quote}”</div>}
+            {evidence.retired && <div className="text-[10px] uppercase text-amber-600">{t("graph.evidenceRetired")}</div>}
             <button type="button" className="text-primary hover:underline" onClick={() => openEvidence(evidence)}>
               {fileName(evidence.sourcePath)}
               {evidence.page != null ? ` · p. ${evidence.page}` : ""}
@@ -207,6 +221,17 @@ export function EvidenceGraphView() {
               {type}
             </label>
           ))}
+          <label className="inline-flex items-center gap-1 font-medium">
+            <input
+              type="checkbox"
+              checked={showHistory}
+              onChange={(e) => {
+                setShowHistory(e.target.checked)
+                void load(lastArgs, e.target.checked)
+              }}
+            />
+            {t("graph.evidenceHistory")}
+          </label>
           <span className="ml-auto text-muted-foreground">
             {t("graph.evidenceCounts", { entities: graph?.nodes.length ?? 0, facts: graph?.edges.length ?? 0 })}
           </span>
@@ -237,6 +262,10 @@ export function EvidenceGraphView() {
             </div>
             <div className="font-medium">{selectedEdge.statement}</div>
             {selectedEdge.date && <div className="text-xs text-muted-foreground">{selectedEdge.date}</div>}
+            <div className="text-[11px] text-muted-foreground">
+              {t("graph.evidenceRecorded", { at: selectedEdge.recordedFrom ?? "—" })}
+              {selectedEdge.invalidAt && ` · ${t("graph.evidenceReplaced", { at: selectedEdge.invalidAt })}`}
+            </div>
             {evidenceList(selectedEdge)}
           </div>
         ) : selectedNode ? (

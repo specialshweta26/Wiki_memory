@@ -446,6 +446,18 @@ async fn replace_image_chunks(
     let _guard = write_lock().lock().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("figure transaction failed: {err}"))?;
     let result: Result<(), String> = async {
+        // Figures replaced by a new set move to history like text passages.
+        client
+            .execute(
+                "INSERT INTO llmwiki_source_chunks_history (id, project_key, source_path, chunk_index, heading_path, page_start, page_end, \
+                 content, embedding_model, dims, embedding, kind, media_path, revision, valid_from, valid_to, retired_revision) \
+                 SELECT id, project_key, source_path, chunk_index, heading_path, page_start, page_end, content, embedding_model, dims, \
+                 embedding, kind, media_path, revision, valid_from, now(), revision + 1 FROM llmwiki_source_chunks \
+                 WHERE project_key = $1 AND source_path = $2 AND kind = 'image'",
+                &[&key, &rel],
+            )
+            .await
+            .map_err(|err| format!("archive figures failed: {err}"))?;
         client
             .execute(
                 "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 AND kind = 'image'",
