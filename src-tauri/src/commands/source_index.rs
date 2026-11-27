@@ -80,6 +80,12 @@ CREATE TABLE IF NOT EXISTS llmwiki_source_chunks (
 -- Image passages: kind = 'image', media_path = project-relative image file.
 ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'text';
 ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS media_path text;
+-- wiki and raw sources share this table. document_type is 'source' (default), 'wiki', or 'image'.
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS document_type text NOT NULL DEFAULT 'source';
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS title text NOT NULL DEFAULT '';
+ALTER TABLE llmwiki_source_chunks ADD COLUMN IF NOT EXISTS provenance text NOT NULL DEFAULT '';
+ALTER TABLE llmwiki_source_documents ADD COLUMN IF NOT EXISTS document_type text NOT NULL DEFAULT 'source';
+CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_type ON llmwiki_source_chunks (project_key, document_type);
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_doc
     ON llmwiki_source_chunks (project_key, source_path, chunk_index);
 -- Slowly-changing history (SCD Type 2): this table holds current rows only;
@@ -348,7 +354,13 @@ pub fn chunk_source_text(text: &str) -> Vec<SourceChunk> {
             self.has_body = false;
             let content = owned.trim();
             if content.chars().any(char::is_alphanumeric) {
-                if content.chars().count() > CHUNK_MAX_CHARS {
+                if let Some(parts) = table_chunks(content, CHUNK_TARGET_CHARS) {
+                    for piece in parts {
+                        if piece.chars().any(char::is_alphanumeric) {
+                            self.push(piece, page_end);
+                        }
+                    }
+                } else if content.chars().count() > CHUNK_MAX_CHARS {
                     for (start, end) in split_source_passages(content, CHUNK_TARGET_CHARS) {
                         let piece = content[start..end].trim();
                         if piece.chars().any(char::is_alphanumeric) {
@@ -430,6 +442,126 @@ pub fn chunk_source_text(text: &str) -> Vec<SourceChunk> {
     }
     builder.flush(current_page);
     builder.chunks
+}
+
+fn is_markdown_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && trimmed.matches('|').count() >= 2
+}
+
+fn is_markdown_separator(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('|');
+    !trimmed.is_empty()
+        && trimmed.chars().all(|ch| matches!(ch, '-' | ':' | ' ' | '|'))
+        && trimmed.contains('-')
+}
+
+/// Split a passage that contains a markdown table so every piece repeats the
+/// header and separator. Returns `None` when there is no table. Prose around
+/// the table is kept as its own pieces.
+pub(crate) fn table_chunks(content: &str, target: usize) -> Option<Vec<String>> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut index = 0;
+    let mut parts = Vec::new();
+    let mut saw_table = false;
+    while index < lines.len() {
+        let starts_table = is_markdown_row(lines[index])
+            && index + 1 < lines.len()
+            && is_markdown_separator(lines[index + 1]);
+        if !starts_table {
+            let start = index;
+            while index < lines.len() {
+                let next_table = is_markdown_row(lines[index])
+                    && index + 1 < lines.len()
+                    && is_markdown_separator(lines[index + 1]);
+                if next_table {
+                    break;
+                }
+                index += 1;
+            }
+            let prose = lines[start..index].join("\n");
+            let prose = prose.trim();
+            if !prose.is_empty() {
+                if prose.chars().count() > CHUNK_MAX_CHARS {
+                    for (start, end) in split_source_passages(prose, target) {
+                        let piece = prose[start..end].trim();
+                        if !piece.is_empty() {
+                            parts.push(piece.to_string());
+                        }
+                    }
+                } else {
+                    parts.push(prose.to_string());
+                }
+            }
+            continue;
+        }
+        saw_table = true;
+        let header = lines[index];
+        let separator = lines[index + 1];
+        index += 2;
+        let mut rows: Vec<&str> = Vec::new();
+        let header_len = header.chars().count() + separator.chars().count() + 2;
+        let mut size = header_len;
+        while index < lines.len() && is_markdown_row(lines[index]) {
+            let row_len = lines[index].chars().count() + 1;
+            if !rows.is_empty() && size + row_len > target.max(header_len + row_len) {
+                parts.push(format!("{header}\n{separator}\n{}", rows.join("\n")));
+                rows.clear();
+                size = header_len;
+            }
+            rows.push(lines[index]);
+            size += row_len;
+            index += 1;
+        }
+        if !rows.is_empty() {
+            parts.push(format!("{header}\n{separator}\n{}", rows.join("\n")));
+        }
+    }
+    saw_table.then_some(parts)
+}
+
+/// `sources:` entries in wiki frontmatter, used as provenance on each chunk.
+pub(crate) fn frontmatter_sources(content: &str) -> Vec<String> {
+    let normalized = content.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return Vec::new();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = rest[..end].lines().collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let Some(value) = lines[index].trim().strip_prefix("sources:") else {
+            index += 1;
+            continue;
+        };
+        let value = value.trim();
+        if value.starts_with('[') && value.ends_with(']') {
+            for item in value[1..value.len() - 1].split(',') {
+                let item = item.trim().trim_matches('"').trim_matches('\'');
+                if !item.is_empty() {
+                    out.push(item.to_string());
+                }
+            }
+        } else if value.is_empty() {
+            index += 1;
+            while index < lines.len() {
+                let Some(item) = lines[index].trim().strip_prefix('-') else {
+                    break;
+                };
+                let item = item.trim().trim_matches('"').trim_matches('\'');
+                if !item.is_empty() {
+                    out.push(item.to_string());
+                }
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    out
 }
 
 fn embedding_input(title: &str, chunk: &SourceChunk) -> String {
@@ -908,6 +1040,533 @@ async fn indexed_documents(client: &Client, key: &str) -> Result<BTreeMap<String
         .collect())
 }
 
+fn list_wiki_files(project_path: &str) -> Vec<String> {
+    let root = Path::new(project_path).join("wiki");
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    WalkDir::new(&root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("md")
+        })
+        .take(MAX_INDEX_FILES)
+        .map(|entry| relative_to_project(project_path, entry.path()))
+        .filter(|rel| rel.starts_with("wiki/") && !is_hidden_rel(rel))
+        .collect()
+}
+
+async fn remove_wiki_document(client: &Client, key: &str, rel: &str) -> Result<(), String> {
+    client
+        .execute(
+            "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("remove wiki chunks failed: {err}"))?;
+    client
+        .execute(
+            "DELETE FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| format!("remove wiki document failed: {err}"))?;
+    Ok(())
+}
+
+/// Index wiki markdown into the same chunk table as raw sources.
+/// Unchanged pages are skipped. Deleted pages drop their rows.
+pub async fn index_wiki_project(
+    project_path: &str,
+    embedding: &SearchEmbeddingConfig,
+    force: bool,
+) -> Result<ProjectIndexSummary, String> {
+    if !embedding_usable(embedding) {
+        return Err("Configure an embedding model (Settings → Embeddings) to index the wiki".to_string());
+    }
+    let cfg = active_config().ok_or_else(|| "Source index is not enabled".to_string())?;
+    let url = cfg.url().unwrap_or_default().to_string();
+    let client = connect(&url).await?;
+    let key = project_key(project_path);
+    let files = {
+        let path = project_path.to_string();
+        tokio::task::spawn_blocking(move || list_wiki_files(&path))
+            .await
+            .map_err(|err| format!("wiki listing failed: {err}"))?
+    };
+    let mut summary = ProjectIndexSummary::default();
+    let existing: BTreeSet<String> = files.iter().cloned().collect();
+    let indexed = client
+        .query(
+            "SELECT source_path FROM llmwiki_source_documents WHERE project_key = $1 AND document_type = 'wiki'",
+            &[&key],
+        )
+        .await
+        .map_err(|err| format!("list wiki documents failed: {err}"))?;
+    for row in indexed {
+        let rel: String = row.get(0);
+        if !existing.contains(&rel) {
+            remove_wiki_document(&client, &key, &rel).await?;
+            summary.removed += 1;
+        }
+    }
+    let model = embedding.model.trim().to_string();
+    for rel in files {
+        match index_one_wiki(&client, &url, &key, project_path, &rel, embedding, &model, force).await {
+            Ok(outcome) => {
+                match outcome.status.as_str() {
+                    "indexed" => summary.indexed += 1,
+                    "unchanged" => summary.unchanged += 1,
+                    _ => summary.skipped += 1,
+                }
+                summary.chunks += outcome.chunks;
+            }
+            Err(err) => summary.errors.push(format!("{rel}: {err}")),
+        }
+    }
+    Ok(summary)
+}
+
+async fn index_one_wiki(
+    client: &Client,
+    url: &str,
+    key: &str,
+    project_path: &str,
+    rel: &str,
+    embedding: &SearchEmbeddingConfig,
+    model: &str,
+    force: bool,
+) -> Result<IndexOutcome, String> {
+    let abs = safe_project_join(project_path, rel)?;
+    let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(abs).ok())
+        .await
+        .map_err(|err| format!("wiki read worker failed: {err}"))?
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        remove_wiki_document(client, key, rel).await?;
+        return Ok(IndexOutcome::simple(rel.to_string(), "empty", 0));
+    }
+    let hash = sha256_hex(&text);
+    if !force {
+        let existing = client
+            .query_opt(
+                "SELECT content_hash, embedding_model, chunk_count FROM llmwiki_source_documents \
+                 WHERE project_key = $1 AND source_path = $2 AND document_type = 'wiki'",
+                &[&key, &rel],
+            )
+            .await
+            .map_err(|err| format!("wiki index lookup failed: {err}"))?;
+        if let Some(row) = existing {
+            let (old_hash, old_model, count): (String, String, i32) = (row.get(0), row.get(1), row.get(2));
+            if old_hash == hash && old_model == model {
+                return Ok(IndexOutcome::simple(rel.to_string(), "unchanged", count as usize));
+            }
+        }
+    }
+    let chunks = chunk_source_text(&text);
+    if chunks.is_empty() {
+        remove_wiki_document(client, key, rel).await?;
+        return Ok(IndexOutcome::simple(rel.to_string(), "empty", 0));
+    }
+    let file_name = Path::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or(rel);
+    let title = crate::commands::search::extract_title(&text, file_name);
+    let provenance = frontmatter_sources(&text).join("\n");
+    let inputs: Vec<String> = chunks.iter().map(|chunk| embedding_input(&title, chunk)).collect();
+    let vectors = embed_texts(&inputs, embedding).await?;
+    if vectors.len() != chunks.len() {
+        return Err(format!("embedding returned {} vectors for {} wiki chunks", vectors.len(), chunks.len()));
+    }
+    let dims = vectors.first().map(|v| v.len() as i32).unwrap_or(0);
+    let _guard = write_lock().lock().await;
+    client.batch_execute("BEGIN").await.map_err(|err| format!("wiki index transaction failed: {err}"))?;
+    let result: Result<(), String> = async {
+        client
+            .execute(
+                "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2",
+                &[&key, &rel],
+            )
+            .await
+            .map_err(|err| format!("replace wiki chunks failed: {err}"))?;
+        for (batch_index, batch) in chunks.chunks(INSERT_BATCH_SIZE).enumerate() {
+            let mut sql = String::from(
+                "INSERT INTO llmwiki_source_chunks (project_key, source_path, chunk_index, heading_path, \
+                 page_start, page_end, content, embedding_model, dims, embedding, revision, document_type, title, provenance) VALUES ",
+            );
+            let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
+            for (row, chunk) in batch.iter().enumerate() {
+                if row > 0 {
+                    sql.push(',');
+                }
+                let base = params.len();
+                sql.push_str(&format!(
+                    "(${},${},${},${},${},${},${},${},${},${}::text::vector,1,'wiki',${},${})",
+                    base + 1, base + 2, base + 3, base + 4, base + 5,
+                    base + 6, base + 7, base + 8, base + 9, base + 10, base + 11, base + 12
+                ));
+                let vector = &vectors[batch_index * INSERT_BATCH_SIZE + row];
+                params.push(Box::new(key.to_string()));
+                params.push(Box::new(rel.to_string()));
+                params.push(Box::new(chunk.index as i32));
+                params.push(Box::new(chunk.heading_path.clone()));
+                params.push(Box::new(chunk.page_start));
+                params.push(Box::new(chunk.page_end));
+                params.push(Box::new(chunk.content.replace('\0', "")));
+                params.push(Box::new(model.to_string()));
+                params.push(Box::new(dims));
+                params.push(Box::new(vector_literal(vector)));
+                params.push(Box::new(title.clone()));
+                params.push(Box::new(provenance.clone()));
+            }
+            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                params.iter().map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+            client.execute(sql.as_str(), &refs).await.map_err(|err| format!("insert wiki chunks failed: {err}"))?;
+        }
+        client
+            .execute(
+                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at, document_type) \
+                 VALUES ($1,$2,$3,$4,$5,$6,1,now(),'wiki') \
+                 ON CONFLICT (project_key, source_path) DO UPDATE SET content_hash = EXCLUDED.content_hash, \
+                 embedding_model = EXCLUDED.embedding_model, dims = EXCLUDED.dims, chunk_count = EXCLUDED.chunk_count, \
+                 document_type = 'wiki', indexed_at = now()",
+                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32)],
+            )
+            .await
+            .map_err(|err| format!("record wiki document failed: {err}"))?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => client.batch_execute("COMMIT").await.map_err(|err| format!("wiki index commit failed: {err}"))?,
+        Err(err) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(err);
+        }
+    }
+    drop(_guard);
+    if dims > 0 {
+        ensure_vector_index(client, url, dims).await?;
+    }
+    Ok(IndexOutcome::simple(rel.to_string(), "indexed", chunks.len()))
+}
+
+fn store_path_cell() -> &'static OnceLock<std::path::PathBuf> {
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    &PATH
+}
+
+pub fn set_store_path(path: std::path::PathBuf) {
+    let _ = store_path_cell().set(path);
+}
+
+fn read_embedding_from_store(path: &Path) -> Option<SearchEmbeddingConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    serde_json::from_value(value.get("embeddingConfig")?.clone()).ok()
+}
+
+/// Re-index one wiki page after it is written. No-ops when Postgres or the
+/// embedding model is not configured.
+pub fn schedule_wiki_reindex(project_path: &str, rel: &str) {
+    let Some(store) = store_path_cell().get() else {
+        return;
+    };
+    let Some(embedding) = read_embedding_from_store(store) else {
+        return;
+    };
+    if active_config().is_none() || !embedding_usable(&embedding) || !rel.starts_with("wiki/") {
+        return;
+    }
+    let project_path = project_path.to_string();
+    let rel = rel.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = index_wiki_paths(&project_path, &[rel], &embedding).await {
+            eprintln!("[SourceIndex] wiki reindex skipped: {err}");
+        }
+    });
+}
+
+pub async fn index_wiki_paths(
+    project_path: &str,
+    rels: &[String],
+    embedding: &SearchEmbeddingConfig,
+) -> Result<(), String> {
+    if !embedding_usable(embedding) {
+        return Err("Configure an embedding model (Settings → Embeddings) to index the wiki".to_string());
+    }
+    let cfg = active_config().ok_or_else(|| "Source index is not enabled".to_string())?;
+    let url = cfg.url().unwrap_or_default().to_string();
+    let client = connect(&url).await?;
+    let key = project_key(project_path);
+    let model = embedding.model.trim().to_string();
+    for rel in rels {
+        let rel = normalize_rel_path(rel);
+        if !rel.starts_with("wiki/") || !rel.ends_with(".md") {
+            continue;
+        }
+        index_one_wiki(&client, &url, &key, project_path, &rel, embedding, &model, false).await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WikiChunkHit {
+    path: String,
+    heading: String,
+    title: String,
+    content: String,
+    score: f64,
+    provenance: String,
+}
+
+/// Page score from the best chunk and one chunk under a different heading.
+/// An exact title or filename is placed ahead of every other page.
+pub(crate) fn rank_wiki_pages(query: &str, mut chunks: Vec<WikiChunkHit>, limit: usize) -> Vec<WikiChunkHit> {
+    let needle = query.trim().to_lowercase();
+    let mut by_page: BTreeMap<String, Vec<WikiChunkHit>> = BTreeMap::new();
+    for chunk in chunks.drain(..) {
+        by_page.entry(chunk.path.clone()).or_default().push(chunk);
+    }
+    let mut pages: Vec<WikiChunkHit> = Vec::new();
+    for (_path, mut group) in by_page {
+        group.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        let best = group[0].clone();
+        let second = group.iter().find(|chunk| chunk.heading != best.heading);
+        let mut page = best.clone();
+        page.score = match second {
+            Some(other) => 0.8 * best.score + 0.2 * other.score,
+            None => best.score,
+        };
+        let stem = Path::new(&page.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .replace('-', " ")
+            .to_lowercase();
+        if !needle.is_empty() && (page.title.to_lowercase() == needle || stem == needle) {
+            page.score += 1_000.0;
+        }
+        pages.push(page);
+    }
+    pages.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    pages.truncate(limit);
+    pages
+}
+
+const WIKI_CANDIDATES: i64 = 30;
+const GRAPH_BONUS: f64 = 0.25;
+
+/// Wiki search against the shared Postgres index.
+/// `Ok(None)` means the index is off, empty of wiki pages, or unreachable,
+/// and the caller should use the filesystem scan.
+pub async fn search_indexed_wiki(
+    project_path: &str,
+    query: &str,
+    query_embedding: Option<Vec<f32>>,
+    limit: usize,
+    include_content: bool,
+) -> Result<Option<crate::commands::search::ProjectSearchResponse>, String> {
+    if active_config().is_none() {
+        return Ok(None);
+    }
+    let client = match active_client().await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("[SourceIndex] wiki index unavailable, using filesystem search: {err}");
+            return Ok(None);
+        }
+    };
+    let key = project_key(project_path);
+    let wiki_docs: i64 = match client
+        .query_one(
+            "SELECT count(*) FROM llmwiki_source_documents WHERE project_key = $1 AND document_type = 'wiki'",
+            &[&key],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(err) => {
+            eprintln!("[SourceIndex] wiki index lookup failed, using filesystem search: {err}");
+            return Ok(None);
+        }
+    };
+    if wiki_docs == 0 {
+        return Ok(None);
+    }
+
+    let mut fused: BTreeMap<(String, i32), (f64, String, String, String, String)> = BTreeMap::new();
+    let mut vector_hits = 0usize;
+    let mut token_hits = 0usize;
+    if let Some(embedding) = query_embedding.filter(|v| !v.is_empty()) {
+        let dims = embedding.len() as i32;
+        let literal = vector_literal(&embedding);
+        let (expr, cast) = vector_cast(dims);
+        let sql = format!(
+            "SELECT source_path, chunk_index, heading_path, title, left(content, 400), provenance FROM llmwiki_source_chunks \
+             WHERE project_key = $1 AND document_type = 'wiki' AND dims = $2 \
+             ORDER BY {expr} <=> $3::text::{cast} LIMIT $4"
+        );
+        match client.query(sql.as_str(), &[&key, &dims, &literal, &WIKI_CANDIDATES]).await {
+            Ok(rows) => {
+                vector_hits = rows.len();
+                for (rank, row) in rows.iter().enumerate() {
+                    let entry = fused.entry((row.get(0), row.get(1))).or_insert_with(|| {
+                        (0.0, row.get(2), row.get(3), row.get(4), row.get(5))
+                    });
+                    entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+                }
+            }
+            Err(err) => eprintln!("[SourceIndex] wiki vector search skipped: {err}"),
+        }
+    }
+    if let Some(tsquery) = build_tsquery(query) {
+        match client
+            .query(
+                "SELECT source_path, chunk_index, heading_path, title, left(content, 400), provenance \
+                 FROM llmwiki_source_chunks, to_tsquery('simple', $2) q \
+                 WHERE project_key = $1 AND document_type = 'wiki' AND tsv @@ q \
+                 ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $3",
+                &[&key, &tsquery, &WIKI_CANDIDATES],
+            )
+            .await
+        {
+            Ok(rows) => {
+                token_hits = rows.len();
+                for (rank, row) in rows.iter().enumerate() {
+                    let entry = fused.entry((row.get(0), row.get(1))).or_insert_with(|| {
+                        (0.0, row.get(2), row.get(3), row.get(4), row.get(5))
+                    });
+                    entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+                }
+            }
+            Err(err) => eprintln!("[SourceIndex] wiki lexical search skipped: {err}"),
+        }
+    }
+    let needle = query.trim().to_lowercase();
+    if !needle.is_empty() {
+        let like_file = format!("{needle}.md");
+        if let Ok(rows) = client
+            .query(
+                "SELECT source_path, chunk_index, heading_path, title, left(content, 400), provenance FROM llmwiki_source_chunks \
+                 WHERE project_key = $1 AND document_type = 'wiki' AND chunk_index = 0 \
+                 AND (lower(title) = $2 OR lower(regexp_replace(source_path, '.*/', '')) = $3)",
+                &[&key, &needle, &like_file],
+            )
+            .await
+        {
+            for row in rows {
+                let entry = fused.entry((row.get(0), row.get(1))).or_insert_with(|| {
+                    (0.0, row.get(2), row.get(3), row.get(4), row.get(5))
+                });
+                entry.0 += 3.0 / (RRF_K + 1.0);
+            }
+        }
+    }
+    if fused.is_empty() {
+        return Ok(Some(crate::commands::search::ProjectSearchResponse {
+            mode: "keyword".to_string(),
+            results: Vec::new(),
+            token_hits: 0,
+            vector_hits: 0,
+            graph_hits: 0,
+            retrieval_mode: "postgres".to_string(),
+        }));
+    }
+    let chunks: Vec<WikiChunkHit> = fused
+        .into_iter()
+        .map(|((path, _), (score, heading, title, content, provenance))| WikiChunkHit {
+            path,
+            heading,
+            title,
+            content,
+            score,
+            provenance,
+        })
+        .collect();
+    let mut pages = rank_wiki_pages(query, chunks, limit.max(1));
+    let graph_hits = boost_retrieved_neighbors(project_path, &mut pages);
+    let results = pages
+        .into_iter()
+        .map(|page| {
+            let content = include_content
+                .then(|| std::fs::read_to_string(Path::new(project_path).join(&page.path)).unwrap_or_default());
+            crate::commands::search::ProjectSearchResult {
+                path: page.path,
+                title: page.title,
+                snippet: page.content.chars().take(240).collect(),
+                title_match: page.score >= 1_000.0,
+                score: page.score,
+                vector_score: None,
+                images: Vec::new(),
+                content,
+                graph_related_to: Vec::new(),
+                source_paths: page
+                    .provenance
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            }
+        })
+        .collect();
+    let mode = if vector_hits > 0 && token_hits > 0 { "hybrid" } else if vector_hits > 0 { "vector" } else { "keyword" };
+    Ok(Some(crate::commands::search::ProjectSearchResponse {
+        mode: mode.to_string(),
+        results,
+        token_hits,
+        vector_hits,
+        graph_hits,
+        retrieval_mode: "postgres".to_string(),
+    }))
+}
+
+/// One-hop bonus among pages already in the result list. Neighbors that
+/// were not retrieved are not inserted.
+fn boost_retrieved_neighbors(project_path: &str, pages: &mut [WikiChunkHit]) -> usize {
+    if pages.len() < 2 {
+        return 0;
+    }
+    let mut links: Vec<(usize, usize)> = Vec::new();
+    for (i, page) in pages.iter().take(10).enumerate() {
+        let Ok(text) = std::fs::read_to_string(Path::new(project_path).join(&page.path)) else {
+            continue;
+        };
+        let targets = crate::commands::search::extract_graph_links(&text);
+        for target in targets {
+            let alias = target.replace('\\', "/").trim_end_matches(".md").replace(' ', "-").to_lowercase();
+            for (j, other) in pages.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let stem = Path::new(&other.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if other.path.to_lowercase().ends_with(&alias) || stem == alias || other.title.eq_ignore_ascii_case(&target) {
+                    links.push((i, j));
+                }
+            }
+        }
+    }
+    let mut boosted = 0usize;
+    for (seed, neighbor) in links {
+        if pages[neighbor].score < 1_000.0 {
+            pages[neighbor].score += GRAPH_BONUS / (RRF_K + seed as f64 + 1.0);
+            boosted += 1;
+        }
+    }
+    pages.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    boosted
+}
+
 /// Index every source in a project and remove rows for deleted files.
 pub async fn index_project(
     project_path: &str,
@@ -925,11 +1584,19 @@ pub async fn index_project(
     let mut summary = ProjectIndexSummary::default();
     let existing: BTreeSet<String> = files.iter().cloned().collect();
     for rel in indexed_documents(&client, &key).await?.into_keys() {
-        if !existing.contains(&rel) {
-            remove_source(project_path, &rel).await?;
-            summary.removed += 1;
+        if rel.starts_with("wiki/") || existing.contains(&rel) {
+            continue;
         }
+        remove_source(project_path, &rel).await?;
+        summary.removed += 1;
     }
+    let wiki = index_wiki_project(project_path, embedding, force).await?;
+    summary.indexed += wiki.indexed;
+    summary.unchanged += wiki.unchanged;
+    summary.skipped += wiki.skipped;
+    summary.removed += wiki.removed;
+    summary.chunks += wiki.chunks;
+    summary.errors.extend(wiki.errors);
     for rel in files {
         match index_source(project_path, &rel, embedding, force).await {
             Ok(outcome) => {
@@ -1149,7 +1816,7 @@ async fn restricted_hits(
         let (expr, cast) = vector_cast(*dims);
         let sql = format!(
             "SELECT chunk_index FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2 \
-             AND embedding_model = $3 AND dims = $4 ORDER BY {expr} <=> $5::text::{cast} LIMIT $6"
+             AND document_type = 'source' AND embedding_model = $3 AND dims = $4 ORDER BY {expr} <=> $5::text::{cast} LIMIT $6"
         );
         let rows = client
             .query(sql.as_str(), &[&key, &source, model, dims, literal, &limit])
@@ -1163,7 +1830,7 @@ async fn restricted_hits(
         let rows = client
             .query(
                 "SELECT chunk_index FROM llmwiki_source_chunks, to_tsquery('simple', $3) q \
-                 WHERE project_key = $1 AND source_path = $2 AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $4",
+                 WHERE project_key = $1 AND source_path = $2 AND document_type = 'source' AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $4",
                 &[&key, &source, &tsquery, &limit],
             )
             .await
@@ -1191,8 +1858,15 @@ pub async fn hybrid_search(
     }
     let client = active_client().await?;
     let key = project_key(project_path);
-    let documents = indexed_documents(&client, &key).await?;
-    if documents.is_empty() {
+    let source_docs: i64 = client
+        .query_one(
+            "SELECT count(*) FROM llmwiki_source_documents WHERE project_key = $1 AND document_type = 'source'",
+            &[&key],
+        )
+        .await
+        .map_err(|err| format!("source index lookup failed: {err}"))?
+        .get(0);
+    if source_docs == 0 {
         return Ok(None);
     }
 
@@ -1203,7 +1877,7 @@ pub async fn hybrid_search(
         let model = cfg.model.trim().to_string();
         let dims_row = client
             .query_opt(
-                "SELECT dims FROM llmwiki_source_documents WHERE project_key = $1 AND embedding_model = $2 LIMIT 1",
+                "SELECT dims FROM llmwiki_source_documents WHERE project_key = $1 AND document_type = 'source' AND embedding_model = $2 LIMIT 1",
                 &[&key, &model],
             )
             .await
@@ -1227,7 +1901,7 @@ pub async fn hybrid_search(
         let (expr, cast) = vector_cast(*dims);
         let sql = format!(
             "SELECT source_path, chunk_index FROM llmwiki_source_chunks \
-             WHERE project_key = $1 AND embedding_model = $2 AND dims = $3 \
+             WHERE project_key = $1 AND document_type = 'source' AND embedding_model = $2 AND dims = $3 \
              ORDER BY {expr} <=> $4::text::{cast} LIMIT $5"
         );
         let rows = client
@@ -1242,7 +1916,7 @@ pub async fn hybrid_search(
         let rows = client
             .query(
                 "SELECT source_path, chunk_index FROM llmwiki_source_chunks, to_tsquery('simple', $2) q \
-                 WHERE project_key = $1 AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $3",
+                 WHERE project_key = $1 AND document_type = 'source' AND tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC LIMIT $3",
                 &[&key, tsquery, &candidate_limit],
             )
             .await
@@ -1265,9 +1939,9 @@ pub async fn hybrid_search(
             *fused.entry((source_path.clone(), *chunk_index)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
-    let fact_reference = graph.as_ref().and_then(crate::commands::knowledge_graph::facts_reference);
     if fused.is_empty() {
-        return Ok(Some(fact_reference.into_iter().collect()));
+        // No passages: no evidence to show facts from.
+        return Ok(Some(Vec::new()));
     }
 
     let preferred: BTreeSet<String> = options
@@ -1376,6 +2050,23 @@ pub async fn hybrid_search(
         .map(|(path, _)| path.clone())
         .collect();
     let spans = build_spans_with_exact(&hits, radius, hits.len().max(seeds), &exact);
+    // Show only graph facts whose evidence lies in the passages retrieved for
+    // this answer, so loosely linked entities cannot pull in unrelated facts.
+    let covered: BTreeSet<(String, i32)> = spans
+        .iter()
+        .flat_map(|span| (span.start..=span.end).map(move |i| (span.source_path.clone(), i)))
+        .collect();
+    let fact_reference = graph.map(|mut graph| {
+        graph.facts.retain(|fact| {
+            fact.evidence.iter().any(|e| covered.contains(&(e.source_path.clone(), e.chunk_index)))
+        });
+        let named: BTreeSet<String> =
+            graph.facts.iter().flat_map(|f| [f.subject.clone(), f.object.clone()]).collect();
+        graph.entities.retain(|name| named.contains(name));
+        graph
+    })
+    .as_ref()
+    .and_then(crate::commands::knowledge_graph::facts_reference);
 
     // Fetch chunk text for every span, one query per source.
     let mut needed: BTreeMap<String, Vec<i32>> = BTreeMap::new();
@@ -1750,6 +2441,21 @@ pub async fn source_index_project(
     .await
 }
 
+#[tauri::command]
+pub async fn source_index_wiki_pages(
+    project_path: String,
+    paths: Vec<String>,
+    cfg: SearchEmbeddingConfig,
+) -> Result<(), String> {
+    run_guarded_async("source_index_wiki_pages", async move {
+        if active_config().is_none() {
+            return Ok(());
+        }
+        index_wiki_paths(&project_path, &paths, &cfg).await
+    })
+    .await
+}
+
 /// Remove a deleted source's chunks. A no-op when the index is disabled.
 #[tauri::command]
 pub async fn source_index_remove(project_path: String, source_path: String) -> Result<(), String> {
@@ -1802,6 +2508,61 @@ pub(crate) mod tests {
         assert!(chunks.len() >= 6);
         assert!(chunks.iter().all(|c| c.heading_path.is_empty() && c.page_start.is_none()));
         assert!(chunks.iter().all(|c| c.content.chars().count() <= CHUNK_MAX_CHARS));
+    }
+
+    #[test]
+    fn table_chunks_repeat_the_header_on_every_group() {
+        let mut text = String::from("| SKU | Brand | Store |\n| --- | --- | --- |\n");
+        for i in 0..40 {
+            text.push_str(&format!("| P{i} | One8 | Delhi |\n"));
+        }
+        let parts = table_chunks(&text, 200).expect("table");
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| part.starts_with("| SKU | Brand | Store |")));
+        assert!(parts.iter().all(|part| part.contains("| --- |")));
+    }
+
+    #[test]
+    fn frontmatter_sources_reads_a_list() {
+        let text = "---\ntitle: One8\nsources:\n  - raw/sources/inventory.md\n  - raw/sources/stores.md\n---\n# One8\n";
+        assert_eq!(
+            frontmatter_sources(text),
+            vec!["raw/sources/inventory.md".to_string(), "raw/sources/stores.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn exact_title_outranks_a_closer_vector_page() {
+        let chunks = vec![
+            WikiChunkHit {
+                path: "wiki/inventory-optimization.md".into(),
+                heading: "Overview".into(),
+                title: "Inventory Optimization".into(),
+                content: "semantic neighbor".into(),
+                score: 0.9,
+                provenance: String::new(),
+            },
+            WikiChunkHit {
+                path: "wiki/inventory-reconciliation.md".into(),
+                heading: "Procedure".into(),
+                title: "Inventory Reconciliation".into(),
+                content: "exact page".into(),
+                score: 0.05,
+                provenance: String::new(),
+            },
+            WikiChunkHit {
+                path: "wiki/inventory-reconciliation.md".into(),
+                heading: "Variance".into(),
+                title: "Inventory Reconciliation".into(),
+                content: "second section".into(),
+                score: 0.04,
+                provenance: String::new(),
+            },
+        ];
+        let ranked = rank_wiki_pages("Inventory Reconciliation", chunks, 10);
+        assert_eq!(ranked[0].path, "wiki/inventory-reconciliation.md");
+        assert!(ranked[0].score > 1_000.0);
+        assert!(ranked[0].score < 1_000.8);
     }
 
     #[test]

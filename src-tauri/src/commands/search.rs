@@ -47,6 +47,9 @@ pub struct ProjectSearchResult {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graph_related_to: Vec<String>,
+    /// Raw files listed in the wiki page's `sources:` frontmatter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +60,10 @@ pub struct ProjectSearchResponse {
     pub token_hits: usize,
     pub vector_hits: usize,
     pub graph_hits: usize,
+    /// `postgres` when the shared index answered, `degraded_filesystem` when
+    /// the markdown scan did. Empty on older callers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub retrieval_mode: String,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +342,19 @@ pub async fn search_project_inner(
         return Err("query is required".to_string());
     }
     let limit = top_k.clamp(1, MAX_RESULTS);
+    match crate::commands::source_index::search_indexed_wiki(
+        &project_path,
+        &query,
+        query_embedding.clone(),
+        limit,
+        include_content,
+    )
+    .await
+    {
+        Ok(Some(response)) => return Ok(response),
+        Ok(None) => {}
+        Err(err) => eprintln!("[Search] indexed wiki search failed; using filesystem scan: {err}"),
+    }
     let tokens = tokenize_query(&query);
     let effective_tokens = if tokens.is_empty() {
         vec![query.trim().to_lowercase()]
@@ -490,6 +510,7 @@ pub async fn search_project_inner(
         token_hits: token_rank.len(),
         vector_hits,
         graph_hits,
+        retrieval_mode: "degraded_filesystem".to_string(),
         results,
     })
 }
@@ -686,6 +707,7 @@ fn blend_graph_results(
             images: extract_image_refs(&page.content),
             content: include_content.then(|| page.content.clone()),
             graph_related_to: related_titles,
+            source_paths: Vec::new(),
         });
     }
     *ranked_results = base_results;
@@ -902,6 +924,7 @@ fn materialize_vector_only_results(
                 images: extract_image_refs(&content),
                 content: include_content.then_some(content),
                 graph_related_to: Vec::new(),
+                source_paths: Vec::new(),
             });
             known_paths.insert(normalized_rel);
         }
@@ -989,6 +1012,7 @@ fn score_file(
         images: extract_image_refs(content),
         content: include_content.then_some(content.to_string()),
         graph_related_to: Vec::new(),
+        source_paths: Vec::new(),
     })
 }
 
@@ -1823,6 +1847,7 @@ mod tests {
             images: vec![],
             content: None,
             graph_related_to: Vec::new(),
+        source_paths: Vec::new(),
         }
     }
 

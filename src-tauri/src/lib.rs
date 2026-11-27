@@ -589,6 +589,7 @@ pub fn run() {
                         _ => "disabled",
                     }
                 );
+                commands::source_index::set_store_path(store_path.clone());
                 commands::source_index::set_active_config(source_index);
                 if let Some(cfg) = proxy::read_proxy_config_from_store(&store_path) {
                     let summary = proxy::apply_proxy_env(&cfg);
@@ -670,6 +671,7 @@ pub fn run() {
             commands::source_index::source_index_status,
             commands::source_index::source_index_document,
             commands::source_index::source_index_project,
+            commands::source_index::source_index_wiki_pages,
             commands::source_index::source_index_remove,
             commands::source_index::source_history_cmd,
             commands::knowledge_graph::kg_build,

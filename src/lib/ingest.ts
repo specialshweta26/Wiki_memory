@@ -1604,6 +1604,12 @@ async function autoIngestImpl(
   // ── Step 7: Index the full source text for passage retrieval ──
   if (!signal?.aborted) {
     await indexSourcePassages(pp, sp, activityId)
+    try {
+      const { indexWikiPages } = await import("@/lib/source-index")
+      await indexWikiPages(pp, writtenPaths)
+    } catch {
+      // wiki indexing is an enhancement
+    }
   }
 
   const baseDetail = writtenPaths.length > 0

@@ -323,6 +323,9 @@ pub struct WikiSearchToolOutput {
     pub token_hits: usize,
     pub vector_hits: usize,
     pub graph_hits: usize,
+    /// `postgres` or `degraded_filesystem`. Empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub retrieval_mode: String,
     pub references: Vec<AgentReference>,
 }
 
@@ -782,6 +785,7 @@ fn write_wiki_page_with_activity(
         });
     }
     crate::commands::file_history::record_file_version(&path, "agent", "wiki.write_page");
+    crate::commands::source_index::schedule_wiki_reindex(project_path, &rel);
     Ok(WikiWriteOutput {
         reference: AgentReference {
             title: extract_markdown_title(content).unwrap_or_else(|| {
@@ -1029,6 +1033,7 @@ pub async fn run_wiki_search(
         token_hits: search.token_hits,
         vector_hits: search.vector_hits,
         graph_hits: search.graph_hits,
+        retrieval_mode: search.retrieval_mode,
         references,
     })
 }

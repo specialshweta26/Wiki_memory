@@ -101,6 +101,21 @@ function usableEmbeddingConfig() {
   return cfg.enabled && cfg.endpoint && cfg.model ? cfg : null
 }
 
+export async function indexWikiPages(projectPath: string, paths: string[]): Promise<void> {
+  const wikiPaths = paths.filter((path) => path.replace(/\\/g, "/").includes("/wiki/") || path.startsWith("wiki/"))
+  if (wikiPaths.length === 0) return
+  const cfg = usableEmbeddingConfig()
+  if (!cfg) return
+  let config: SourceIndexConfig
+  try {
+    config = await loadSourceIndexConfig()
+  } catch {
+    return
+  }
+  if (!config.enabled || !config.postgresUrl.trim()) return
+  await invoke("source_index_wiki_pages", { projectPath, paths: wikiPaths, cfg })
+}
+
 export function indexAllSources(projectPath: string, force = false): Promise<SourceIndexSummary> {
   const cfg = usableEmbeddingConfig()
   if (!cfg) return Promise.reject(new Error("Configure an embedding model in Settings → Embeddings first."))
