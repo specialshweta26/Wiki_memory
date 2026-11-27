@@ -1,8 +1,14 @@
 import { invoke } from "@tauri-apps/api/core"
 import { cloudDelete, cloudExists, cloudList, cloudRead, cloudWrite, isCloudPath } from "@/lib/cloud-files"
+import { browserDelete, browserExists, browserList, browserMkdir, browserRead, browserWrite, isBrowserPath } from "@/lib/browser-files"
+import { localCopy, localDelete, localExists, localList, localMkdir, localRead, localStat, localWrite } from "@/lib/local-files"
 import type { FileNode, WikiProject } from "@/types/wiki"
 import { ensureProjectId, upsertProjectInfo } from "@/lib/project-identity"
 import { isAbsolutePath } from "@/lib/path-utils"
+
+function useLocalDisk(path: string): boolean {
+  return import.meta.env.MODE === "web" && isAbsolutePath(path) && !isCloudPath(path) && !isBrowserPath(path)
+}
 
 /** Raw shape returned by the Rust commands — id is attached client-side. */
 interface RawProject {
@@ -15,6 +21,8 @@ export async function readFile(
   options?: { extractImages?: boolean },
 ): Promise<string> {
   if (isCloudPath(path)) return cloudRead(path)
+  if (isBrowserPath(path)) return browserRead(path)
+  if (useLocalDisk(path)) return localRead(path)
   return invoke<string>("read_file", {
     path,
     extractImages: options?.extractImages,
@@ -23,6 +31,8 @@ export async function readFile(
 
 export async function writeFile(path: string, contents: string): Promise<void> {
   if (isCloudPath(path)) return cloudWrite(path, contents)
+  if (isBrowserPath(path)) return browserWrite(path, contents)
+  if (useLocalDisk(path)) return localWrite(path, contents)
   assertAbsoluteFsPath("writeFile", path)
   return invoke<void>("write_file", { path, contents })
 }
@@ -34,6 +44,8 @@ export async function writeFileBase64(path: string, base64: string): Promise<voi
 
 export async function writeFileAtomic(path: string, contents: string): Promise<void> {
   if (isCloudPath(path)) return cloudWrite(path, contents)
+  if (isBrowserPath(path)) return browserWrite(path, contents)
+  if (useLocalDisk(path)) return localWrite(path, contents)
   assertAbsoluteFsPath("writeFileAtomic", path)
   return invoke<void>("write_file_atomic", { path, contents })
 }
@@ -84,6 +96,8 @@ export async function listDirectory(
   }
 
   if (isCloudPath(path)) return cloudList(path) as Promise<FileNode[]>
+  if (isBrowserPath(path)) return browserList(path, includeHidden, maxDepth)
+  if (useLocalDisk(path)) return localList(path, includeHidden, maxDepth)
   const request = invoke<FileNode[]>("list_directory", {
     path,
     includeHidden,
@@ -100,6 +114,7 @@ export async function copyFile(
   source: string,
   destination: string
 ): Promise<void> {
+  if (useLocalDisk(source) || useLocalDisk(destination)) return localCopy(source, destination)
   return invoke("copy_file", { source, destination })
 }
 
@@ -116,6 +131,8 @@ export async function preprocessFile(path: string): Promise<string> {
 
 export async function deleteFile(path: string): Promise<void> {
   if (isCloudPath(path)) return cloudDelete(path)
+  if (isBrowserPath(path)) return browserDelete(path)
+  if (useLocalDisk(path)) return localDelete(path)
   return invoke("delete_file", { path })
 }
 
@@ -128,12 +145,16 @@ export async function findRelatedWikiPages(
 
 export async function createDirectory(path: string): Promise<void> {
   if (isCloudPath(path)) return cloudWrite(`${path.replace(/\/$/, "")}/.keep`, "")
+  if (isBrowserPath(path)) return browserMkdir(path)
+  if (useLocalDisk(path)) return localMkdir(path)
   assertAbsoluteFsPath("createDirectory", path)
   return invoke<void>("create_directory", { path })
 }
 
 export async function fileExists(path: string): Promise<boolean> {
   if (isCloudPath(path)) return cloudExists(path)
+  if (isBrowserPath(path)) return browserExists(path)
+  if (useLocalDisk(path)) return localExists(path)
   return invoke<boolean>("file_exists", { path })
 }
 
@@ -142,6 +163,7 @@ export async function getFileModifiedTime(path: string): Promise<number> {
 }
 
 export async function getFileSize(path: string): Promise<number> {
+  if (useLocalDisk(path)) return (await localStat(path)).size
   return invoke<number>("get_file_size", { path })
 }
 
@@ -257,6 +279,24 @@ export async function createProject(
   name: string,
   path: string,
 ): Promise<WikiProject> {
+  if (isBrowserPath(path)) {
+    const projectPath = `${path.replace(/\/$/, "")}/${name}`
+    await browserMkdir(projectPath)
+    const id = await ensureProjectId(projectPath)
+    await upsertProjectInfo(id, projectPath, name)
+    return { id, name, path: projectPath }
+  }
+  if (useLocalDisk(path)) {
+    const projectPath = `${path.replace(/\/$/, "")}/${name}`
+    if (await localExists(projectPath)) throw new Error(`Directory already exists: '${projectPath}'`)
+    await localMkdir(projectPath)
+    for (const dir of ["raw/sources", "raw/assets", "wiki/entities", "wiki/concepts", "wiki/sources", "wiki/queries", "wiki/comparisons", "wiki/synthesis"]) {
+      await localMkdir(`${projectPath}/${dir}`)
+    }
+    const id = await ensureProjectId(projectPath)
+    await upsertProjectInfo(id, projectPath, name)
+    return { id, name, path: projectPath }
+  }
   if (isCloudPath(path)) {
     const id = await ensureProjectId(path)
     await upsertProjectInfo(id, path, name)
@@ -269,7 +309,7 @@ export async function createProject(
 }
 
 export async function openProject(path: string): Promise<WikiProject> {
-  if (isCloudPath(path)) {
+  if (useLocalDisk(path) || isCloudPath(path) || isBrowserPath(path)) {
     const name = path.split("/").filter(Boolean).pop() || "project"
     const id = await ensureProjectId(path)
     await upsertProjectInfo(id, path, name)

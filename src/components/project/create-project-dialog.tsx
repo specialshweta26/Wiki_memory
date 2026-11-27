@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label"
 import { FolderOpen } from "lucide-react"
 import { createProject, writeFile, createDirectory } from "@/commands/fs"
 import { cloudProjectPath } from "@/lib/cloud-files"
+import { pickLocalFolder } from "@/lib/local-files"
 import { getTemplate } from "@/lib/templates"
 import { TemplatePicker } from "@/components/project/template-picker"
 import type { WikiProject } from "@/types/wiki"
@@ -51,6 +52,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   const { t } = useTranslation()
   const [name, setName] = useState("")
   const [path, setPath] = useState("")
+  const [pathLabel, setPathLabel] = useState("")
   const [where, setWhere] = useState<"local" | "gcp">("local")
   const [selectedTemplate, setSelectedTemplate] = useState("general")
   // Empty string = "user hasn't picked yet"; we validate this on
@@ -62,6 +64,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   const [error, setError] = useState("")
   const [hasInteracted, setHasInteracted] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [browsing, setBrowsing] = useState(false)
   const setOutputLanguage = useWikiStore((s) => s.setOutputLanguage)
   const formStatus = getCreateProjectFormStatus(name, where === "gcp" ? cloudProjectPath(name || "project") : path, language, error, hasInteracted)
 
@@ -73,6 +76,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   function resetForm() {
     setName("")
     setPath("")
+    setPathLabel("")
     setSelectedTemplate("general")
     setLanguage("")
     setError("")
@@ -87,14 +91,25 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   }
 
   async function handleBrowse() {
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: t("project.browse"),
-    })
-    if (selected) {
-      markEdited()
-      setPath(selected)
+    if (browsing) return
+    setBrowsing(true)
+    try {
+      const selected = import.meta.env.MODE === "web"
+        ? await pickLocalFolder()
+        : await open({
+            directory: true,
+            multiple: false,
+            title: t("project.browse"),
+          })
+      if (typeof selected === "string" && selected) {
+        markEdited()
+        setPath(selected)
+        setPathLabel(selected)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBrowsing(false)
     }
   }
 
@@ -143,7 +158,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   }
 
   return (
-    <Dialog open={isOpen} onOpenChange={handleOpenChange}>
+    <Dialog open={isOpen} onOpenChange={handleOpenChange} modal={false}>
       <DialogContent className="grid max-h-[calc(100vh-1rem)] w-[calc(100vw-1rem)] max-w-lg grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:max-h-[calc(100vh-2rem)] sm:w-full sm:max-w-lg">
         <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12 sm:px-6 sm:py-4">
           <DialogTitle>{t("project.createTitle")}</DialogTitle>
@@ -193,7 +208,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
             <div className="flex flex-col gap-2">
               <Label>Where to keep the project</Label>
               <div className="flex gap-2">
-                <Button type="button" variant={where === "local" ? "default" : "outline"} onClick={() => { setWhere("local"); setPath("") }}>
+                <Button type="button" variant={where === "local" ? "default" : "outline"} onClick={() => { setWhere("local"); setPath(""); setPathLabel("") }}>
                   Folder on this computer
                 </Button>
                 <Button type="button" variant={where === "gcp" ? "default" : "outline"} onClick={() => setWhere("gcp")}>
@@ -208,17 +223,24 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
               <div className="flex gap-2">
                 <Input
                   id="path"
-                  value={path}
+                  value={pathLabel || path}
                   onChange={(e) => {
                     markEdited()
                     setPath(e.target.value)
+                    setPathLabel(e.target.value)
                   }}
                   placeholder={t("project.parentDirPlaceholder")}
                   className="min-w-0 flex-1"
                 />
-                <Button variant="outline" size="icon" onClick={handleBrowse} type="button">
+                <button
+                  type="button"
+                  aria-label={t("project.browse")}
+                  onClick={handleBrowse}
+                  disabled={browsing}
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background hover:bg-muted"
+                >
                   <FolderOpen className="h-4 w-4" />
-                </Button>
+                </button>
               </div>
             </div>}
             <div className="flex flex-col gap-2">
