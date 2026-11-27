@@ -70,6 +70,7 @@ export function getRelativePath(fullPath: string, basePath: string): string {
  */
 export function isAbsolutePath(p: string): boolean {
   if (!p) return false
+  if (p.startsWith("gs://")) return true
   if (p.startsWith("/")) return true
   if (/^[A-Za-z]:[\\/]/.test(p)) return true
   if (p.startsWith("\\\\") || p.startsWith("//")) return true

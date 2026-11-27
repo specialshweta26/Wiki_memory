@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { FolderOpen } from "lucide-react"
 import { createProject, writeFile, createDirectory } from "@/commands/fs"
+import { cloudProjectPath } from "@/lib/cloud-files"
 import { getTemplate } from "@/lib/templates"
 import { TemplatePicker } from "@/components/project/template-picker"
 import type { WikiProject } from "@/types/wiki"
@@ -50,6 +51,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   const { t } = useTranslation()
   const [name, setName] = useState("")
   const [path, setPath] = useState("")
+  const [where, setWhere] = useState<"local" | "gcp">("local")
   const [selectedTemplate, setSelectedTemplate] = useState("general")
   // Empty string = "user hasn't picked yet"; we validate this on
   // submit so a fresh project never starts in implicit auto-detect
@@ -61,7 +63,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   const [hasInteracted, setHasInteracted] = useState(false)
   const [creating, setCreating] = useState(false)
   const setOutputLanguage = useWikiStore((s) => s.setOutputLanguage)
-  const formStatus = getCreateProjectFormStatus(name, path, language, error, hasInteracted)
+  const formStatus = getCreateProjectFormStatus(name, where === "gcp" ? cloudProjectPath(name || "project") : path, language, error, hasInteracted)
 
   function markEdited() {
     setHasInteracted(true)
@@ -99,7 +101,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
   async function handleCreate() {
     // Keep these guards even though the button is disabled in normal UI use:
     // keyboard/event edge cases and future callers should still fail clearly.
-    if (!name.trim() || !path.trim()) {
+    if (!name.trim() || (where === "local" && !path.trim())) {
       setError(t("project.errorNameRequired"))
       setHasInteracted(true)
       return
@@ -112,7 +114,8 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
     setCreating(true)
     setError("")
     try {
-      const project = await createProject(name.trim(), path.trim())
+      const projectPath = where === "gcp" ? cloudProjectPath(name.trim()) : path.trim()
+      const project = await createProject(name.trim(), projectPath)
       const pp = normalizePath(project.path)
 
       const template = getTemplate(selectedTemplate)
@@ -188,6 +191,17 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
               </p>
             </div>
             <div className="flex flex-col gap-2">
+              <Label>Where to keep the project</Label>
+              <div className="flex gap-2">
+                <Button type="button" variant={where === "local" ? "default" : "outline"} onClick={() => { setWhere("local"); setPath("") }}>
+                  Folder on this computer
+                </Button>
+                <Button type="button" variant={where === "gcp" ? "default" : "outline"} onClick={() => setWhere("gcp")}>
+                  Google Cloud Storage
+                </Button>
+              </div>
+            </div>
+            {where === "local" && <div className="flex flex-col gap-2">
               <Label htmlFor="path">
                 {t("project.parentDir")} <span className="text-destructive">{t("project.requiredMarker")}</span>
               </Label>
@@ -206,7 +220,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
                   <FolderOpen className="h-4 w-4" />
                 </Button>
               </div>
-            </div>
+            </div>}
             <div className="flex flex-col gap-2">
               <Label>{t("project.template")}</Label>
               <TemplatePicker selected={selectedTemplate} onSelect={setSelectedTemplate} />

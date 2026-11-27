@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core"
+import { cloudDelete, cloudExists, cloudList, cloudRead, cloudWrite, isCloudPath } from "@/lib/cloud-files"
 import type { FileNode, WikiProject } from "@/types/wiki"
 import { ensureProjectId, upsertProjectInfo } from "@/lib/project-identity"
 import { isAbsolutePath } from "@/lib/path-utils"
@@ -13,6 +14,7 @@ export async function readFile(
   path: string,
   options?: { extractImages?: boolean },
 ): Promise<string> {
+  if (isCloudPath(path)) return cloudRead(path)
   return invoke<string>("read_file", {
     path,
     extractImages: options?.extractImages,
@@ -20,6 +22,7 @@ export async function readFile(
 }
 
 export async function writeFile(path: string, contents: string): Promise<void> {
+  if (isCloudPath(path)) return cloudWrite(path, contents)
   assertAbsoluteFsPath("writeFile", path)
   return invoke<void>("write_file", { path, contents })
 }
@@ -30,6 +33,7 @@ export async function writeFileBase64(path: string, base64: string): Promise<voi
 }
 
 export async function writeFileAtomic(path: string, contents: string): Promise<void> {
+  if (isCloudPath(path)) return cloudWrite(path, contents)
   assertAbsoluteFsPath("writeFileAtomic", path)
   return invoke<void>("write_file_atomic", { path, contents })
 }
@@ -79,6 +83,7 @@ export async function listDirectory(
     return pending.request.then(cloneFileNodes)
   }
 
+  if (isCloudPath(path)) return cloudList(path) as Promise<FileNode[]>
   const request = invoke<FileNode[]>("list_directory", {
     path,
     includeHidden,
@@ -110,6 +115,7 @@ export async function preprocessFile(path: string): Promise<string> {
 }
 
 export async function deleteFile(path: string): Promise<void> {
+  if (isCloudPath(path)) return cloudDelete(path)
   return invoke("delete_file", { path })
 }
 
@@ -121,11 +127,13 @@ export async function findRelatedWikiPages(
 }
 
 export async function createDirectory(path: string): Promise<void> {
+  if (isCloudPath(path)) return cloudWrite(`${path.replace(/\/$/, "")}/.keep`, "")
   assertAbsoluteFsPath("createDirectory", path)
   return invoke<void>("create_directory", { path })
 }
 
 export async function fileExists(path: string): Promise<boolean> {
+  if (isCloudPath(path)) return cloudExists(path)
   return invoke<boolean>("file_exists", { path })
 }
 
@@ -249,6 +257,11 @@ export async function createProject(
   name: string,
   path: string,
 ): Promise<WikiProject> {
+  if (isCloudPath(path)) {
+    const id = await ensureProjectId(path)
+    await upsertProjectInfo(id, path, name)
+    return { id, name, path }
+  }
   const raw = await invoke<RawProject>("create_project", { name, path })
   const id = await ensureProjectId(raw.path)
   await upsertProjectInfo(id, raw.path, raw.name)
@@ -256,6 +269,12 @@ export async function createProject(
 }
 
 export async function openProject(path: string): Promise<WikiProject> {
+  if (isCloudPath(path)) {
+    const name = path.split("/").filter(Boolean).pop() || "project"
+    const id = await ensureProjectId(path)
+    await upsertProjectInfo(id, path, name)
+    return { id, name, path }
+  }
   const raw = await invoke<RawProject>("open_project", { path })
   const id = await ensureProjectId(raw.path)
   await upsertProjectInfo(id, raw.path, raw.name)

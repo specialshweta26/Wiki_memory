@@ -59,9 +59,11 @@ function fileName(path: string): string {
 export function AnswerFactGraph({
   references,
   onOpenEvidence,
+  canvasClassName,
 }: {
   references: MessageReference[]
   onOpenEvidence?: (reference: MessageReference) => void
+  canvasClassName?: string
 }) {
   const { t } = useTranslation()
   const projectPath = useWikiStore((s) => s.project?.path ?? null)
@@ -77,7 +79,7 @@ export function AnswerFactGraph({
   }
 
   return (
-    <div className="mb-2 space-y-1.5 border-b border-border/50 pb-2">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium">{t("chat.factGraphTitle", { count: data.facts.length })}</span>
         <EntityTypeLegend types={data.nodes.map((n) => n.type)} />
@@ -88,6 +90,7 @@ export function AnswerFactGraph({
         selectedEdge={selected}
         onSelectEdge={setSelected}
         onSelectNode={selectNode}
+        className={canvasClassName}
       />
       {fact && (
         <div className="rounded-md bg-muted/40 px-2 py-1.5 text-xs">
@@ -140,9 +143,11 @@ export function AnswerFactGraph({
 export function AnswerFigures({
   references,
   onOpenFigure,
+  large = false,
 }: {
   references: MessageReference[]
   onOpenFigure?: (reference: MessageReference) => void
+  large?: boolean
 }) {
   const { t } = useTranslation()
   const projectPath = useWikiStore((s) => s.project?.path ?? null)
@@ -150,21 +155,21 @@ export function AnswerFigures({
   if (figures.length === 0 || !projectPath) return null
   const root = projectPath.replace(/\/+$/, "")
   return (
-    <div className="mb-2 border-b border-border/50 pb-2">
+    <div>
       <div className="mb-1 text-[11px] font-medium">{t("chat.figuresTitle", { count: figures.length })}</div>
-      <div className="flex gap-2 overflow-x-auto">
+      <div className={large ? "grid grid-cols-2 gap-3" : "flex gap-2 overflow-x-auto"}>
         {figures.map((figure) => (
           <button
             key={figure.path}
             type="button"
             onClick={() => onOpenFigure?.(figure)}
-            className="w-32 shrink-0 text-left"
+            className={large ? "text-left" : "w-32 shrink-0 text-left"}
             title={figure.snippet ?? figure.title}
           >
             <img
               src={convertFileSrc(`${root}/${figure.path}`)}
               alt={figure.title}
-              className="h-24 w-32 rounded border object-cover"
+              className={large ? "h-40 w-full rounded border object-contain bg-muted/30" : "h-24 w-32 rounded border object-cover"}
             />
             <div className="mt-0.5 line-clamp-2 text-[10px] text-muted-foreground">{figure.title}</div>
           </button>

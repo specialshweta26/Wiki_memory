@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event"
 import { BookOpen, Plus, Trash2, MessageSquare, X, Maximize2, FolderOpen, FileText, ListTree, ChevronDown, ChevronRight } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ChatMessage, StreamingMessage, useSourceFiles, type ChatReferencePreview } from "./chat-message"
+import { AnswerDetailsPanel } from "./answer-details-panel"
+import { useAnswerDetailsStore } from "@/stores/answer-details-store"
 import { ChatInput, type ChatSendOptions } from "./chat-input"
 import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference, type ReferenceFact } from "@/stores/chat-store"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -527,6 +529,7 @@ export function ChatPanel() {
   const [referencePreviewWidth, setReferencePreviewWidth] = useState(420)
   const handleOpenContextDetails = useCallback((references: MessageReference[]) => {
     setReferencePreview(null)
+    useAnswerDetailsStore.getState().close()
     setGeneratedOutputPreviews([])
     setContextDetailReferences(references)
   }, [])
@@ -675,8 +678,20 @@ export function ChatPanel() {
     })
   }, [generatedOutputPreviews, project])
 
+  const answerDetailsOpen = useAnswerDetailsStore((s) => s.details !== null)
+  const closeAnswerDetails = useAnswerDetailsStore((s) => s.close)
+  // One side pane at a time: answer details closes the others.
+  useEffect(() => {
+    if (answerDetailsOpen) {
+      setReferencePreview(null)
+      setContextDetailReferences(null)
+    }
+  }, [answerDetailsOpen])
+  useEffect(() => () => closeAnswerDetails(), [closeAnswerDetails])
+
   const handleOpenReferencePreview = useCallback((preview: ChatReferencePreview, relatedPreviews?: ChatReferencePreview[]) => {
     setContextDetailReferences(null)
+    closeAnswerDetails()
     const isGeneratedOutput = preview.source === "Workspace"
       || normalizePath(preview.path).split("/").includes("agent-workspace")
     if (!isGeneratedOutput) {
@@ -1519,6 +1534,7 @@ export function ChatPanel() {
         />
       </div>
 
+      {answerDetailsOpen && <AnswerDetailsPanel width={referencePreviewWidth} onResize={setReferencePreviewWidth} />}
       {referencePreview && (
         <ChatReferencePreviewPanel
           preview={referencePreview}

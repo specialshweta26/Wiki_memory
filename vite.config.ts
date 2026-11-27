@@ -11,11 +11,25 @@ const host = process.env.TAURI_DEV_HOST
 const pkgJson = JSON.parse(readFileSync(path.resolve(__dirname, "package.json"), "utf-8"))
 
 // https://vitejs.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig(async ({ mode }) => ({
   plugins: [react(), tailwindcss()],
 
   resolve: {
-    alias: { "@": path.resolve(__dirname, "./src") },
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+      ...(mode === "web"
+        ? {
+            "@tauri-apps/api/core": path.resolve(__dirname, "./src/web/shims/core.ts"),
+            "@tauri-apps/api/event": path.resolve(__dirname, "./src/web/shims/event.ts"),
+            "@tauri-apps/api/window": path.resolve(__dirname, "./src/web/shims/window.ts"),
+            "@tauri-apps/plugin-dialog": path.resolve(__dirname, "./src/web/shims/dialog.ts"),
+            "@tauri-apps/plugin-store": path.resolve(__dirname, "./src/web/shims/store.ts"),
+            "@tauri-apps/plugin-opener": path.resolve(__dirname, "./src/web/shims/opener.ts"),
+            "@tauri-apps/plugin-autostart": path.resolve(__dirname, "./src/web/shims/autostart.ts"),
+            "@tauri-apps/plugin-http": path.resolve(__dirname, "./src/web/shims/http.ts"),
+          }
+        : {}),
+    },
   },
 
   define: {
@@ -28,8 +42,8 @@ export default defineConfig(async () => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
-    port: 1420,
-    strictPort: true,
+    port: mode === "web" ? 5173 : 1420,
+    strictPort: mode !== "web",
     host: host || false,
     hmr: host
       ? {
@@ -46,6 +60,7 @@ export default defineConfig(async () => ({
 
   test: {
     environment: "node",
+    exclude: ["**/node_modules/**", "**/dist/**", "hub/**"],
     // Loads .env.test.local into process.env for real-LLM tests.
     // The loader itself is a no-op if the file is absent, so this is
     // safe to keep on for every test run.

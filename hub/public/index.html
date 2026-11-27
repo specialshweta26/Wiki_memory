@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agilitas Intelligence — Knowledge Hub</title>
+  <style>
+    :root { color-scheme: light; --ink: #1c1915; --muted: #5c564c; --line: #e4ddd2; --paper: #f7f3ec; --accent: #0f3d32; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.5 Georgia, serif; color: var(--ink); background: var(--paper); }
+    header, main { width: min(880px, calc(100% - 32px)); margin: 0 auto; }
+    header { padding: 28px 0 12px; }
+    h1 { font-size: 28px; margin: 0; }
+    .org { color: var(--accent); letter-spacing: 0.04em; font: 12px/1.2 ui-sans-serif, system-ui, sans-serif; text-transform: uppercase; }
+    .card { background: white; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 12px 0; }
+    label { display: block; font: 13px ui-sans-serif, system-ui, sans-serif; margin-bottom: 10px; }
+    input, textarea, select, button { font: 15px/1.4 ui-sans-serif, system-ui, sans-serif; }
+    input, textarea, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+    textarea { min-height: 90px; }
+    button { background: var(--accent); color: white; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+    button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .error { color: #8a1f1f; }
+    .hit { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
+    .tag { font: 11px ui-sans-serif, system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); }
+    pre { white-space: pre-wrap; font: 14px/1.45 ui-sans-serif, system-ui, sans-serif; }
+    .accounts { font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="org">Agilitas Intelligence</div>
+    <h1>Knowledge Hub</h1>
+    <p>Organization memory is shared. Personal memory stays with the signed-in person. MCP clients use the same account.</p>
+  </header>
+  <main>
+    <section id="login" class="card">
+      <form id="login-form">
+        <label>Email <input name="email" type="email" autocomplete="username" required value="admin@agilitas.local" /></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required value="admin-hub-2026" /></label>
+        <button type="submit">Sign in</button>
+        <p class="error" id="login-error"></p>
+      </form>
+      <p class="accounts">Admin: admin@agilitas.local / admin-hub-2026<br />Test users: rina@agilitas.local / rina-hub-2026 · arun@agilitas.local / arun-hub-2026</p>
+    </section>
+    <section id="app" hidden>
+      <div class="row">
+        <p id="who"></p>
+        <button class="ghost" id="logout" type="button">Sign out</button>
+      </div>
+      <form id="ask-form" class="card">
+        <label>Ask organization and personal memory
+          <input name="question" required placeholder="What does Agilitas Intelligence do?" />
+        </label>
+        <label>Scope
+          <select name="scope">
+            <option value="both">Organization and personal</option>
+            <option value="org">Organization only</option>
+            <option value="personal">Personal only</option>
+          </select>
+        </label>
+        <button type="submit">Ask</button>
+        <pre id="answer"></pre>
+      </form>
+      <form id="add-form" class="card">
+        <label>Add a memory
+          <input name="title" required placeholder="Title" />
+        </label>
+        <label>Body <textarea name="body" required></textarea></label>
+        <label>Space
+          <select name="scope" id="scope">
+            <option value="personal">Personal</option>
+            <option value="org">Organization feed</option>
+          </select>
+        </label>
+        <button type="submit">Save</button>
+        <p class="error" id="add-error"></p>
+      </form>
+      <div id="list"></div>
+      <section class="card">
+        <h2>Connect an MCP client</h2>
+        <pre id="mcp"></pre>
+      </section>
+    </section>
+  </main>
+  <script>
+    const login = document.querySelector("#login")
+    const app = document.querySelector("#app")
+    let me = null
+    async function api(path, options = {}) {
+      const response = await fetch(path, { credentials: "same-origin", headers: { "content-type": "application/json" }, ...options })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error || "Request failed")
+      return body
+    }
+    function renderMemories(memories) {
+      document.querySelector("#list").innerHTML = memories.map((item) =>
+        `<article class="card"><div class="tag">${item.scope === "org" ? "Organization" : "Personal"}</div><strong>${item.title}</strong><p>${item.body}</p></article>`
+      ).join("")
+    }
+    async function showApp() {
+      login.hidden = true
+      app.hidden = false
+      document.querySelector("#who").textContent = `${me.name} · ${me.role === "admin" ? "Admin" : "Member"}`
+      document.querySelector("#scope").querySelector('[value="org"]').disabled = me.role !== "admin"
+      const data = await api("/api/memories")
+      renderMemories(data.memories)
+      document.querySelector("#mcp").textContent = JSON.stringify({
+        mcpServers: {
+          "agilitas-knowledge-hub": {
+            command: "npm",
+            args: ["--prefix", "hub", "run", "mcp"],
+            env: { HUB_URL: location.origin, HUB_EMAIL: me.email, HUB_PASSWORD: "the account password" }
+          }
+        }
+      }, null, 2)
+    }
+    document.querySelector("#login-form").addEventListener("submit", async (event) => {
+      event.preventDefault()
+      const data = new FormData(event.target)
+      try {
+        const body = await api("/api/login", { method: "POST", body: JSON.stringify({ email: data.get("email"), password: data.get("password") }) })
+        me = body.user
+        await showApp()
+      } catch (error) {
+        document.querySelector("#login-error").textContent = error.message
+      }
+    })
+    document.querySelector("#logout").addEventListener("click", async () => {
+      await api("/api/logout", { method: "POST", body: "{}" })
+      location.reload()
+    })
+    document.querySelector("#ask-form").addEventListener("submit", async (event) => {
+      event.preventDefault()
+      const data = new FormData(event.target)
+      const body = await api("/api/ask", { method: "POST", body: JSON.stringify({ question: data.get("question"), scope: data.get("scope") }) })
+      document.querySelector("#answer").textContent = body.answer
+    })
+    document.querySelector("#add-form").addEventListener("submit", async (event) => {
+      event.preventDefault()
+      const data = new FormData(event.target)
+      try {
+        await api("/api/memories", { method: "POST", body: JSON.stringify({ title: data.get("title"), body: data.get("body"), scope: data.get("scope") }) })
+        event.target.reset()
+        renderMemories((await api("/api/memories")).memories)
+      } catch (error) {
+        document.querySelector("#add-error").textContent = error.message
+      }
+    })
+    api("/api/me").then((body) => { me = body.user; return showApp() }).catch(() => {})
+  </script>
+</body>
+</html>
