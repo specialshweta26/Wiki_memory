@@ -794,6 +794,10 @@ export function ChatPanel() {
           llmConfig.provider !== "codex-cli"
 
         if (useBackendAgent) {
+          if (import.meta.env.MODE === "web") {
+            // The browser has no Tauri event stream. The request below uses
+            // the same backend agent and returns the finished answer.
+          } else {
           setAgentEvents([
             {
               stage: "routing",
@@ -1067,7 +1071,7 @@ export function ChatPanel() {
           activeRunSessionIdRef.current = null
           activeRunIdRef.current = null
           return
-        }
+          }
 
         const activeConvMessages = conversationMessages(convId)
           .filter((m) => m.role === "user" || m.role === "assistant")
@@ -1085,6 +1089,7 @@ export function ChatPanel() {
           }))
         const backendResponse = await invoke<BackendAgentResponse>("agent_start_turn", {
           projectId: project?.id ?? "current",
+          projectPath: project?.path,
           llmConfig,
           request: {
             message: text,
@@ -1254,6 +1259,7 @@ export function ChatPanel() {
         activeRunSessionIdRef.current = null
         activeRunIdRef.current = null
         // save-worthy detection removed — user has direct "Save to Wiki" button on each message
+        }
       } catch (err) {
         if (!finalized) {
           if (isAbortLikeError(err) || runIdRef.current !== runId) {

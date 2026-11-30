@@ -122,6 +122,24 @@ const server = createServer(async (req, res) => {
       await fs.copyFile(from, to)
       return send(res, 200, { ok: true })
     }
+    if (url.startsWith("/base64")) {
+      const target = requirePath(url)
+      const bytes = await fs.readFile(target)
+      const ext = path.extname(target).slice(1).toLowerCase()
+      const mimeType = {
+        png: "image/png",
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        gif: "image/gif",
+        webp: "image/webp",
+        bmp: "image/bmp",
+        tif: "image/tiff",
+        tiff: "image/tiff",
+        svg: "image/svg+xml",
+        pdf: "application/pdf",
+      }[ext] || "application/octet-stream"
+      return send(res, 200, { base64: bytes.toString("base64"), mimeType })
+    }
     if (url.startsWith("/read")) {
       return send(res, 200, { content: await fs.readFile(requirePath(url), "utf8") })
     }

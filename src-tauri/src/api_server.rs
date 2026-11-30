@@ -281,16 +281,16 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
     respond_json(request, response.status, response.body, origin.as_deref());
 }
 
-struct ApiResponse {
+pub(crate) struct ApiResponse {
     status: u16,
     body: Value,
 }
 
-fn ok(body: Value) -> ApiResponse {
+pub(crate) fn ok(body: Value) -> ApiResponse {
     ApiResponse { status: 200, body }
 }
 
-fn err(status: u16, message: impl Into<String>) -> ApiResponse {
+pub(crate) fn err(status: u16, message: impl Into<String>) -> ApiResponse {
     ApiResponse {
         status,
         body: json!({ "ok": false, "error": message.into() }),
@@ -305,6 +305,9 @@ fn handle_request(
     headers: &[(String, String)],
 ) -> ApiResponse {
     let (path, query) = split_url(url);
+    if method == &Method::Post && path == format!("{API_PREFIX}/bridge") {
+        return crate::web_bridge::handle(app, body);
+    }
     if path == "/health" || path == format!("{API_PREFIX}/health") {
         // /health stays reachable even when the user has disabled the
         // API in Settings — the desktop UI uses it to render the

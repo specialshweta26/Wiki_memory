@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core"
 import { cloudDelete, cloudExists, cloudList, cloudRead, cloudWrite, isCloudPath } from "@/lib/cloud-files"
 import { browserDelete, browserExists, browserList, browserMkdir, browserRead, browserWrite, isBrowserPath } from "@/lib/browser-files"
-import { localCopy, localDelete, localExists, localList, localMkdir, localRead, localStat, localWrite } from "@/lib/local-files"
+import { localCopy, localDelete, localExists, localList, localMkdir, localRead, localReadBase64, localStat, localWrite } from "@/lib/local-files"
 import type { FileNode, WikiProject } from "@/types/wiki"
 import { ensureProjectId, upsertProjectInfo } from "@/lib/project-identity"
 import { isAbsolutePath } from "@/lib/path-utils"
@@ -272,6 +272,7 @@ export interface FileBase64 {
  * valid UTF-8 — `readFile` would corrupt them).
  */
 export async function readFileAsBase64(path: string): Promise<FileBase64> {
+  if (useLocalDisk(path)) return localReadBase64(path)
   return invoke<FileBase64>("read_file_as_base64", { path })
 }
 

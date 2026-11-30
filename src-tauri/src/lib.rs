@@ -1,4 +1,5 @@
 mod agent;
+mod web_bridge;
 mod api_server;
 mod clip_server;
 mod commands;
@@ -65,10 +66,36 @@ fn api_server_reload_config() -> String {
 async fn agent_start_turn(
     app: tauri::AppHandle,
     project_id: String,
+    project_path: Option<String>,
     mut request: agent::AgentChatRequest,
     llm_config: Option<agent::provider::LlmConfig>,
 ) -> Result<agent::types::AgentChatResponse, String> {
-    let project = resolve_agent_project(&app, &project_id)?;
+    run_agent_turn(app, project_id, project_path, request, llm_config).await
+}
+
+pub(crate) async fn run_agent_turn(
+    app: tauri::AppHandle,
+    project_id: String,
+    project_path: Option<String>,
+    mut request: agent::AgentChatRequest,
+    llm_config: Option<agent::provider::LlmConfig>,
+) -> Result<agent::types::AgentChatResponse, String> {
+    let project = resolve_agent_project(&app, &project_id).or_else(|err| {
+        let path = project_path.unwrap_or_default();
+        if path.trim().is_empty() {
+            return Err(err);
+        }
+        let name = path
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or("project");
+        Ok(AgentProjectEntry {
+            id: project_id.clone(),
+            name: name.to_string(),
+            path,
+            current: false,
+        })
+    })?;
     if request
         .session_id
         .as_deref()
@@ -614,6 +641,11 @@ pub fn run() {
             // backend is reachable if tray setup or another integration fails.
             clip_server::start_clip_server(app.handle().clone());
             api_server::start_api_server(app.handle().clone());
+            if std::env::var("LLM_WIKI_HEADLESS").ok().as_deref() == Some("1") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             let tray_available = match tray::create_tray(app.handle()) {
                 Ok(()) => true,
                 Err(err) => {

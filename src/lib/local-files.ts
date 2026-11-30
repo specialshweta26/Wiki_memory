@@ -36,6 +36,10 @@ export async function localCopy(from: string, to: string): Promise<void> {
   })
 }
 
+export async function localReadBase64(path: string): Promise<{ base64: string; mimeType: string }> {
+  return call(`${BASE}/base64?path=${encodeURIComponent(path)}`)
+}
+
 export async function localRead(path: string): Promise<string> {
   const body = await call<{ content: string }>(`${BASE}/read?path=${encodeURIComponent(path)}`)
   return body.content
