@@ -50,3 +50,9 @@ pnpm-debug.log*
 # Brainstorm assets (not tracked in source control)
 .superpowers/
 .claude/
+
+# Standalone server local test files
+server.local.env
+.server-data/
+dist-web/
+server.env

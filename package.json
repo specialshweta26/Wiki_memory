@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "dev:web": "vite --mode web --host 127.0.0.1",
+    "dev:server": "vite --mode server --host 127.0.0.1",
+    "build:server-web": "tsc --build && vite build --mode server --outDir dist-web",
     "typecheck": "tsc --build --pretty",
     "build": "npm run typecheck && vite build",
     "build:desktop": "npm --prefix mcp-server ci && npm run mcp:build && npm run build",

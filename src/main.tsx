@@ -5,6 +5,8 @@ import "./index.css";
 import "@/i18n";
 import { loadAndApplyTheme, watchSystemTheme } from "@/lib/theme";
 import { AppDialogHost } from "@/components/app-dialog-host";
+import { SERVER_MODE } from "@/web/shims/server";
+import { ServerGate } from "@/web/server-gate";
 
 function applyPlatformClass() {
   const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
@@ -22,8 +24,17 @@ async function initApp() {
 
     ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <React.StrictMode>
-        <App />
-        <AppDialogHost />
+        {SERVER_MODE ? (
+          <ServerGate>
+            <App />
+            <AppDialogHost />
+          </ServerGate>
+        ) : (
+          <>
+            <App />
+            <AppDialogHost />
+          </>
+        )}
       </React.StrictMode>
     );
   } catch (err) {

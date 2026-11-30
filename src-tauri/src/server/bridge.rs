@@ -1,0 +1,502 @@
+//! `POST /api/v1/bridge` for the standalone server: runs the backend command
+//! the web app asks for, as the signed-in user.
+//!
+//! - Every path must lie inside a workspace the user belongs to. Commands that
+//!   change files or indexes need `owner` or `editor`.
+//! - Model, embedding and search settings always come from the server, so
+//!   keys never travel to or from the browser.
+//! - Memory commands are scoped to the user.
+//! - Desktop-only commands are refused with a clear message.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::{block_on, events, ServerConfig};
+use crate::commands::tenancy::{Identity, WorkspaceAccess};
+
+pub(crate) struct Ctx<'a> {
+    pub identity: &'a Identity,
+    pub config: &'a ServerConfig,
+}
+
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|err| format!("invalid arguments: {err}"))
+}
+
+pub(crate) fn to_json<T: Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|err| err.to_string())
+}
+
+/// Lexically normalised absolute path; `None` if it climbs out with `..`.
+pub(crate) fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+/// Values a path parameter can hold.
+pub(crate) trait PathArg {
+    fn each(&self) -> Vec<&str>;
+}
+impl PathArg for String {
+    fn each(&self) -> Vec<&str> {
+        vec![self.as_str()]
+    }
+}
+impl PathArg for Option<String> {
+    fn each(&self) -> Vec<&str> {
+        self.as_deref().into_iter().collect()
+    }
+}
+impl PathArg for Vec<String> {
+    fn each(&self) -> Vec<&str> {
+        self.iter().map(String::as_str).collect()
+    }
+}
+
+impl<'a> Ctx<'a> {
+    /// The workspace containing `path`, if the user belongs to it.
+    pub fn workspace_for(&self, path: &Path) -> Option<&'a WorkspaceAccess> {
+        let path = normalize(path)?;
+        self.identity
+            .workspaces
+            .iter()
+            .filter(|w| normalize(Path::new(&w.workspace.project_path)).is_some_and(|root| path.starts_with(&root)))
+            .max_by_key(|w| w.workspace.project_path.len())
+    }
+
+    pub fn check_path(&self, path: &str, write: bool) -> Result<(), String> {
+        let p = Path::new(path);
+        if !p.is_absolute() {
+            return Err(format!("Path must be absolute: {path}"));
+        }
+        let Some(access) = self.workspace_for(p) else {
+            return Err(format!("No access to {path}"));
+        };
+        if write && access.role == "viewer" {
+            return Err(format!("{} is read-only for you", access.workspace.name));
+        }
+        Ok(())
+    }
+
+    /// Check a command's path argument. Relative paths are allowed only for
+    /// commands that join them to a checked `project_path`, and may not
+    /// climb out with `..`.
+    pub fn check_path_arg<T: PathArg>(&self, value: &T, write: bool, joined: bool, project: &str) -> Result<(), String> {
+        for path in value.each() {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let p = Path::new(path);
+            if p.is_absolute() {
+                self.check_path(path, write)?;
+            } else if joined && !project.is_empty() {
+                if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err(format!("Path may not contain '..': {path}"));
+                }
+                self.check_path(project, write)?;
+            } else {
+                return Err(format!("Path must be absolute: {path}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn embedding(&self) -> Result<crate::commands::search::SearchEmbeddingConfig, String> {
+        self.config.embedding.clone().ok_or_else(|| "The server has no embedding model configured".to_string())
+    }
+
+    pub fn web_search(&self) -> Result<crate::agent::tools::WebSearchConfig, String> {
+        self.config.web_search.clone().ok_or_else(|| "The server has no web search configured".to_string())
+    }
+
+    fn llm(&self) -> Result<crate::agent::provider::LlmConfig, String> {
+        self.config.llm.clone().ok_or_else(|| "The server has no chat model configured".to_string())
+    }
+
+    fn memory_scope(&self) -> crate::commands::memory::MemoryScope {
+        crate::commands::memory::MemoryScope { user_id: self.identity.user.id.clone(), ..Default::default() }
+    }
+
+    fn emitter(&self) -> impl Fn(&str, Value) + '_ {
+        let user = self.identity.user.id.clone();
+        move |event, payload| events::emit(&user, event, payload)
+    }
+
+    /// A project the user can open: a workspace root or a folder inside one,
+    /// found by the id in `.llm-wiki/project.json`.
+    fn project_by_id(&self, project_id: &str) -> Result<String, String> {
+        for access in &self.identity.workspaces {
+            let root = PathBuf::from(&access.workspace.project_path);
+            let mut candidates = vec![root.clone()];
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                candidates.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+            }
+            for dir in candidates {
+                if access.workspace.id == project_id || read_project_id(&dir).as_deref() == Some(project_id) {
+                    return Ok(dir.to_string_lossy().to_string());
+                }
+            }
+        }
+        Err(format!("Unknown project: {project_id}"))
+    }
+}
+
+fn read_project_id(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(".llm-wiki").join("project.json")).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()?.get("id")?.as_str().map(str::to_string)
+}
+
+const DESKTOP_ONLY: &[&str] = &[
+    "claude_cli_spawn", "claude_cli_kill", "codex_cli_spawn", "codex_cli_kill", "open_project_folder",
+    "open_path_in_project", "mcp_server_entry_path", "set_close_behavior", "anytxt_search",
+];
+
+pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Result<Value, String> {
+    if let Some(result) = special(ctx, command, args) {
+        return result;
+    }
+    if let Some(result) = super::bridge_generated::dispatch(ctx, command, args) {
+        return result;
+    }
+    if DESKTOP_ONLY.contains(&command) {
+        return Err(format!("{command} is only available in the desktop app"));
+    }
+    Err(format!("Unknown command: {command}"))
+}
+
+fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, String>> {
+    use crate::commands::memory;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Project {
+        project_path: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProjectId {
+        #[serde(default)]
+        project_id: String,
+        #[serde(default)]
+        project_path: Option<String>,
+    }
+    let project_path = |write: bool| -> Result<String, String> {
+        let p: Project = parse(args)?;
+        ctx.check_path(&p.project_path, write)?;
+        Ok(p.project_path)
+    };
+    let resolve_project = |write: bool| -> Result<(String, String), String> {
+        let p: ProjectId = parse(args)?;
+        let path = match p.project_path.filter(|s| !s.trim().is_empty()) {
+            Some(path) => path,
+            None => ctx.project_by_id(&p.project_id)?,
+        };
+        ctx.check_path(&path, write)?;
+        Ok((p.project_id, path))
+    };
+    Some((|| -> Result<Value, String> {
+        match command {
+            // Server-managed settings: the browser cannot change them.
+            "source_index_set_config" | "set_proxy_env" | "api_server_reload_config" => Ok(Value::String("ok".into())),
+            "source_index_test" => Ok(Value::String("Connected (managed by the server)".into())),
+            "api_server_status" | "clip_server_status" => Ok(Value::String("stopped".into())),
+            "claude_cli_detect" | "codex_cli_detect" => Ok(json!({ "available": false, "path": null, "version": null })),
+
+            "memory_list" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    include_replaced: Option<bool>,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                to_json(block_on(memory::list_memories(&path, &ctx.memory_scope(), 500, a.include_replaced.unwrap_or(false)))?)
+            }
+            "memory_add" => {
+                #[derive(Deserialize)]
+                struct A {
+                    content: String,
+                    #[serde(default)]
+                    kind: Option<String>,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                let input = memory::NewMemory {
+                    content: a.content,
+                    kind: a.kind,
+                    origin: Some("user_stated".into()),
+                    scope: ctx.memory_scope(),
+                    ..Default::default()
+                };
+                to_json(block_on(memory::add_memory(&path, input, ctx.config.embedding.as_ref()))?)
+            }
+            "memory_update" | "memory_delete" | "memory_history_cmd" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: i64,
+                    #[serde(default)]
+                    content: String,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                // Only the user's own memories.
+                match block_on(memory::get_memory(&path, a.id))? {
+                    Some(m) if m.user_id == ctx.identity.user.id => {}
+                    _ => return Err(format!("Unknown memory: {}", a.id)),
+                }
+                match command {
+                    "memory_update" => to_json(block_on(memory::update_memory(&path, a.id, &a.content, ctx.config.embedding.as_ref()))?),
+                    "memory_delete" => to_json(block_on(memory::delete_memory(&path, a.id))?),
+                    _ => to_json(block_on(memory::memory_history(&path, a.id))?),
+                }
+            }
+            "memory_delete_all" => {
+                let path = project_path(false)?;
+                to_json(block_on(memory::delete_all(&path, &ctx.memory_scope()))?)
+            }
+
+            "agent_start_turn" | "agent_start_turn_stream" => {
+                #[derive(Deserialize)]
+                struct A {
+                    request: crate::agent::AgentChatRequest,
+                }
+                let (project_id, path) = resolve_project(false)?;
+                let a: A = parse(args)?;
+                let stream = command == "agent_start_turn_stream";
+                agent_turn(ctx, &project_id, &path, a.request, stream)
+            }
+            "agent_cancel_turn" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    session_id: String,
+                    #[serde(default)]
+                    run_id: Option<String>,
+                }
+                let (project_id, _) = resolve_project(false)?;
+                let a: A = parse(args)?;
+                Ok(Value::Bool(super::agents().cancels.cancel(&project_id, &a.session_id, a.run_id.as_deref())))
+            }
+
+            "kg_build" => {
+                #[derive(Deserialize)]
+                struct A {
+                    #[serde(default)]
+                    force: Option<bool>,
+                }
+                let (_, path) = resolve_project(true)?;
+                let a: A = parse(args)?;
+                crate::commands::knowledge_graph::start_project_build(path, ctx.llm()?, figure_step(ctx), a.force.unwrap_or(false))?;
+                Ok(Value::Null)
+            }
+            "kg_build_source" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    source_path: String,
+                }
+                let (_, path) = resolve_project(true)?;
+                let a: A = parse(args)?;
+                ctx.check_path_arg(&a.source_path, true, true, &path)?;
+                let figures = figure_step(ctx);
+                to_json(block_on(crate::commands::knowledge_graph::enrich_source(&path, &a.source_path, &ctx.llm()?, figures.as_ref(), false))?)
+            }
+            "source_index_images" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    source_path: String,
+                    #[serde(default)]
+                    force: Option<bool>,
+                }
+                let (_, path) = resolve_project(true)?;
+                let a: A = parse(args)?;
+                ctx.check_path_arg(&a.source_path, true, true, &path)?;
+                let vision = ctx.config.vision.clone().or_else(|| ctx.config.llm.clone()).ok_or("The server has no vision model configured")?;
+                to_json(block_on(crate::commands::source_images::index_source_images(
+                    &path, &a.source_path, &vision, &ctx.embedding()?, a.force.unwrap_or(false),
+                ))?)
+            }
+
+            "rescan_project_files" | "start_project_file_watcher" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    source_watch_config: Option<crate::commands::file_sync::SourceWatchConfig>,
+                    #[serde(default)]
+                    watch_roots_only: Option<bool>,
+                }
+                let (project_id, path) = resolve_project(true)?;
+                let a: A = parse(args)?;
+                let emit = ctx.emitter();
+                to_json(crate::commands::file_sync::rescan_project_files_with(&emit, project_id, path, a.source_watch_config, a.watch_roots_only)?)
+            }
+            "stop_project_file_watcher" => Ok(Value::Null),
+            "retry_file_change_task" | "ignore_file_change_task" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    task_id: String,
+                }
+                let (project_id, path) = resolve_project(true)?;
+                let a: A = parse(args)?;
+                let emit = ctx.emitter();
+                if command == "retry_file_change_task" {
+                    to_json(crate::commands::file_sync::retry_file_change_task_with(&emit, project_id, path, a.task_id)?)
+                } else {
+                    to_json(crate::commands::file_sync::ignore_file_change_task_with(&emit, project_id, path, a.task_id)?)
+                }
+            }
+            _ => Err(String::new()),
+        }
+    })())
+    .filter(|r| !matches!(r, Err(e) if e.is_empty()))
+}
+
+fn figure_step(ctx: &Ctx) -> Option<crate::commands::knowledge_graph::FigureStep> {
+    if !ctx.config.figures {
+        return None;
+    }
+    Some(crate::commands::knowledge_graph::FigureStep {
+        vision: ctx.config.vision.clone().or_else(|| ctx.config.llm.clone())?,
+        embedding: ctx.config.embedding.clone()?,
+    })
+}
+
+/// Run one chat turn. Streaming turns return the session id at once and send
+/// `agent-event` events to the user's queue, like the desktop app.
+fn agent_turn(
+    ctx: &Ctx,
+    project_id: &str,
+    project_path: &str,
+    mut request: crate::agent::AgentChatRequest,
+    stream: bool,
+) -> Result<Value, String> {
+    let agents = super::agents();
+    if request.session_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        request.session_id = Some(format!("web_{}", uuid::Uuid::new_v4()));
+    }
+    if request.run_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        request.run_id = Some(format!("run_{}", uuid::Uuid::new_v4()));
+    }
+    // Memories belong to the signed-in user, never to whoever the request names.
+    request.user_id = Some(ctx.identity.user.id.clone());
+    let session_id = request.session_id.clone().unwrap_or_default();
+    let run_id = request.run_id.clone().unwrap_or_default();
+    if request.history.is_empty() && !request.history_explicit {
+        request.history = agents
+            .sessions
+            .recent_messages(project_path, &session_id, 12)
+            .into_iter()
+            .map(|m| crate::agent::types::AgentConversationMessage { role: m.role, content: m.content })
+            .collect();
+    }
+    let runtime = crate::agent::AgentRuntime::new(
+        project_id.to_string(),
+        project_path.to_string(),
+        ctx.config.embedding.clone(),
+        ctx.config.llm.clone(),
+        ctx.config.web_search.clone(),
+        None,
+    );
+    let cancellation = agents.cancels.start(project_id, &session_id, &run_id);
+    let user = ctx.identity.user.id.clone();
+    let (pid, path, sid, rid) = (project_id.to_string(), project_path.to_string(), session_id.clone(), run_id.clone());
+    let message = request.message.clone();
+    let persist = request.persist_session;
+    let task = async move {
+        let sink_user = user.clone();
+        let (sink_sid, sink_rid) = (sid.clone(), rid.clone());
+        let sink: crate::agent::runtime::AgentEventSink = Arc::new(move |event| {
+            events::emit(&sink_user, "agent-event", json!({ "sessionId": sink_sid, "runId": sink_rid, "event": event }));
+        });
+        let result = runtime.run_once_with_cancel_and_events(request, Some(cancellation), Some(sink)).await;
+        let agents = super::agents();
+        agents.cancels.finish(&pid, &sid, &rid);
+        match &result {
+            Ok(response) if persist => agents.sessions.append_turn(&path, &pid, &response.session_id, &message, &response.message),
+            Ok(_) => {}
+            Err(err) => events::emit(&user, "agent-event", json!({ "sessionId": sid, "runId": rid, "event": { "type": "error", "message": err } })),
+        }
+        result
+    };
+    if stream {
+        super::runtime().spawn(task);
+        Ok(Value::String(session_id))
+    } else {
+        to_json(block_on(task)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::tenancy::{Org, User, Workspace};
+
+    fn identity() -> Identity {
+        let ws = |id: &str, kind: &str, path: &str, role: &str| WorkspaceAccess {
+            workspace: Workspace {
+                id: id.into(),
+                org_id: "org".into(),
+                name: id.into(),
+                kind: kind.into(),
+                owner_user_id: (kind == "personal").then(|| "u1".into()),
+                project_path: path.into(),
+            },
+            role: role.into(),
+        };
+        Identity {
+            user: User { id: "u1".into(), org_id: "org".into(), email: "a@b.c".into(), name: "A".into(), role: "member".into() },
+            org: Org { id: "org".into(), name: "Org".into() },
+            workspaces: vec![ws("home", "personal", "/data/users/u1", "owner"), ws("company", "shared", "/data/shared/company", "viewer")],
+        }
+    }
+
+    #[test]
+    fn paths_must_stay_inside_member_workspaces() {
+        let id = identity();
+        let config = ServerConfig::default();
+        let ctx = Ctx { identity: &id, config: &config };
+        assert!(ctx.check_path("/data/users/u1/wiki/a.md", true).is_ok());
+        assert!(ctx.check_path("/data/shared/company/wiki/a.md", false).is_ok());
+        assert!(ctx.check_path("/data/shared/company/wiki/a.md", true).unwrap_err().contains("read-only"));
+        assert!(ctx.check_path("/data/users/u2/wiki/a.md", false).is_err(), "another user's folder");
+        assert!(ctx.check_path("/data/users/u1/../u2/secret", false).is_err(), "no climbing out");
+        assert!(ctx.check_path("/data/users/u10/x", false).is_err(), "prefix of a sibling folder");
+        assert!(ctx.check_path("relative/path", false).is_err());
+        assert!(ctx.check_path_arg(&"wiki/a.md".to_string(), true, true, "/data/users/u1").is_ok());
+        assert!(ctx.check_path_arg(&"../u2/a.md".to_string(), true, true, "/data/users/u1").is_err());
+        assert!(ctx.check_path_arg(&"wiki/a.md".to_string(), false, false, "").is_err(), "relative without a project");
+        assert!(ctx.check_path_arg(&vec!["wiki/a.md".to_string(), "/etc/passwd".to_string()], false, true, "/data/users/u1").is_err());
+        assert!(ctx.check_path_arg(&None::<String>, true, false, "").is_ok());
+    }
+
+    #[test]
+    fn desktop_only_and_managed_commands() {
+        let id = identity();
+        let config = ServerConfig::default();
+        let ctx = Ctx { identity: &id, config: &config };
+        assert!(dispatch(&ctx, "claude_cli_spawn", &json!({})).unwrap_err().contains("desktop app"));
+        assert_eq!(dispatch(&ctx, "source_index_set_config", &json!({"config": {"postgresUrl": "postgres://evil"}})).unwrap(), json!("ok"));
+        assert!(dispatch(&ctx, "nope", &json!({})).unwrap_err().contains("Unknown command"));
+        assert!(dispatch(&ctx, "read_file", &json!({"path": "/etc/passwd"})).unwrap_err().contains("No access"));
+        assert!(dispatch(&ctx, "write_file", &json!({"path": "/data/shared/company/wiki/x.md", "contents": "x"})).unwrap_err().contains("read-only"));
+        assert!(dispatch(&ctx, "embedding_fetch", &json!({"text": "x", "cfg": {"endpoint": "http://evil"}})).unwrap_err().contains("no embedding model"));
+    }
+}

@@ -1,0 +1,38 @@
+# LLM Wiki for a team: web app + server + Postgres (pgvector).
+#   cp server.example.env server.env   # fill in models and the admin account
+#   docker compose -f docker-compose.server.yml up -d --build
+# Then open http://localhost:8080 and sign in as the admin.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: llmwiki
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: llmwiki
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmwiki -d llmwiki"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    env_file: server.env
+    environment:
+      LLM_WIKI_DATABASE_URL: postgres://llmwiki:${POSTGRES_PASSWORD:-change-me}@db/llmwiki
+    ports:
+      - "8080:8080"
+    volumes:
+      - data:/var/lib/llm-wiki/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db:
+  data:

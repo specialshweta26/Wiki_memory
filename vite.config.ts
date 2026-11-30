@@ -17,7 +17,7 @@ export default defineConfig(async ({ mode }) => ({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
-      ...(mode === "web"
+      ...(mode === "web" || mode === "server"
         ? {
             "@tauri-apps/api/core": path.resolve(__dirname, "./src/web/shims/core.ts"),
             "@tauri-apps/api/event": path.resolve(__dirname, "./src/web/shims/event.ts"),
@@ -34,6 +34,8 @@ export default defineConfig(async ({ mode }) => ({
 
   define: {
     __APP_VERSION__: JSON.stringify(pkgJson.version),
+    // Web app served by llm-wiki-server (no desktop app); see plans/standalone-server.md.
+    __LLM_WIKI_SERVER__: JSON.stringify(mode === "server"),
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
@@ -42,8 +44,10 @@ export default defineConfig(async ({ mode }) => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
-    port: mode === "web" ? 5173 : 1420,
+    port: mode === "web" || mode === "server" ? 5173 : 1420,
     strictPort: mode !== "web",
+    // `npm run dev:server`: API calls go to a running llm-wiki-server.
+    proxy: mode === "server" ? { "/api": process.env.LLM_WIKI_SERVER_URL || "http://127.0.0.1:8080" } : undefined,
     host: host || false,
     hmr: host
       ? {

@@ -1,0 +1,846 @@
+//! `llm-wiki-server`: the web app's backend without the desktop app.
+//! See plans/standalone-server.md.
+//!
+//! Routes (all JSON unless noted):
+//! - `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`,
+//!   `POST /api/v1/auth/password`
+//! - `POST /api/v1/bridge`: backend commands (see `bridge.rs`)
+//! - `GET /api/v1/events?after=N`: long-poll for events (chat streaming, progress)
+//! - `GET|PUT /api/v1/store/{name}`: per-user settings, with server-managed models
+//! - `POST /api/v1/upload?dir=…&name=…`: raw file body into a workspace folder
+//! - `GET /api/v1/file?path=…`: file bytes from a workspace (images, PDFs)
+//! - `POST /api/v1/llm/chat/completions`, `POST /api/v1/llm/embeddings`: proxy
+//!   to the server's models, so API keys never reach the browser
+//! - `POST /api/v1/admin/users`, `POST /api/v1/admin/workspaces`: org admins
+//! - anything else: the web app's files (SPA fallback to `index.html`)
+
+pub(crate) mod auth;
+pub(crate) mod bridge;
+#[rustfmt::skip]
+pub(crate) mod bridge_generated;
+pub(crate) mod events;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+use crate::agent::provider::LlmConfig;
+use crate::agent::tools::WebSearchConfig;
+use crate::commands::search::SearchEmbeddingConfig;
+use crate::commands::tenancy::{self, Identity};
+
+const MAX_JSON_BODY: usize = 50 * 1024 * 1024;
+const MAX_UPLOAD: usize = 500 * 1024 * 1024;
+const EVENT_WAIT: Duration = Duration::from_secs(25);
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub data_dir: PathBuf,
+    pub web_dir: PathBuf,
+    pub database_url: String,
+    pub public_url: Option<String>,
+    pub secure_cookies: bool,
+    pub llm: Option<LlmConfig>,
+    pub vision: Option<LlmConfig>,
+    pub embedding: Option<SearchEmbeddingConfig>,
+    pub web_search: Option<WebSearchConfig>,
+    pub reranker: Option<crate::commands::rerank::RerankerConfig>,
+    pub knowledge_graph: bool,
+    pub figures: bool,
+    pub admin_email: Option<String>,
+    pub admin_password: Option<String>,
+    pub org_name: String,
+    pub workers: usize,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// JSON from an environment variable, or from the file it names (`@/path`).
+fn env_json<T: DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
+    let Some(raw) = env(name) else { return Ok(None) };
+    let text = match raw.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("{name}: cannot read {path}: {e}"))?,
+        None => raw,
+    };
+    serde_json::from_str(&text).map(Some).map_err(|e| format!("{name} is not valid JSON for this setting: {e}"))
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    env(name).map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(default)
+}
+
+impl ServerConfig {
+    pub fn from_env() -> Result<Self, String> {
+        let public_url = env("LLM_WIKI_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string());
+        let secure_default = public_url.as_deref().is_some_and(|u| u.starts_with("https://"));
+        Ok(Self {
+            bind: env("LLM_WIKI_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
+            data_dir: PathBuf::from(env("LLM_WIKI_DATA_DIR").unwrap_or_else(|| "./data".into())),
+            web_dir: PathBuf::from(env("LLM_WIKI_WEB_DIR").unwrap_or_else(|| "./dist-web".into())),
+            database_url: env("LLM_WIKI_DATABASE_URL").ok_or("LLM_WIKI_DATABASE_URL is required (Postgres with pgvector)")?,
+            secure_cookies: env_flag("LLM_WIKI_SECURE_COOKIES", secure_default),
+            public_url,
+            llm: env_json("LLM_WIKI_LLM")?,
+            vision: env_json("LLM_WIKI_VISION")?,
+            embedding: env_json("LLM_WIKI_EMBEDDING")?,
+            web_search: env_json("LLM_WIKI_WEB_SEARCH")?,
+            reranker: env_json("LLM_WIKI_RERANKER")?,
+            knowledge_graph: env_flag("LLM_WIKI_KNOWLEDGE_GRAPH", true),
+            figures: env_flag("LLM_WIKI_FIGURES", false),
+            admin_email: env("LLM_WIKI_ADMIN_EMAIL"),
+            admin_password: env("LLM_WIKI_ADMIN_PASSWORD"),
+            org_name: env("LLM_WIKI_ORG_NAME").unwrap_or_else(|| "My organization".into()),
+            workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(16),
+        })
+    }
+}
+
+// ── Shared state ────────────────────────────────────────────────────────
+
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"))
+}
+
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    runtime().block_on(future)
+}
+
+pub(crate) struct Agents {
+    pub sessions: crate::agent::session::AgentSessionStore,
+    pub cancels: crate::agent::cancel::AgentCancellationRegistry,
+}
+
+pub(crate) fn agents() -> &'static Agents {
+    static AGENTS: OnceLock<Agents> = OnceLock::new();
+    AGENTS.get_or_init(|| Agents { sessions: Default::default(), cancels: Default::default() })
+}
+
+// ── Entry point ─────────────────────────────────────────────────────────
+
+pub fn run() -> Result<(), String> {
+    let config = Arc::new(ServerConfig::from_env()?);
+    std::fs::create_dir_all(&config.data_dir).map_err(|e| format!("data folder {}: {e}", config.data_dir.display()))?;
+    crate::commands::source_index::set_active_config(Some(crate::commands::source_index::SourceIndexConfig {
+        enabled: true,
+        postgres_url: config.database_url.clone(),
+        knowledge_graph: config.knowledge_graph,
+        images: config.figures,
+        reranker: config.reranker.clone(),
+    }));
+    if let (Some(email), Some(password)) = (&config.admin_email, &config.admin_password) {
+        let workspaces = config.data_dir.join("workspaces");
+        if block_on(auth::bootstrap(email, password, &config.org_name, &workspaces))? {
+            eprintln!("[server] created organization '{}' and admin {email}", config.org_name);
+        }
+    }
+    if config.llm.is_none() {
+        eprintln!("[server] warning: LLM_WIKI_LLM is not set; chat and wiki building will not work");
+    }
+    if config.embedding.is_none() {
+        eprintln!("[server] warning: LLM_WIKI_EMBEDDING is not set; search falls back to keywords");
+    }
+    let server = Arc::new(tiny_http::Server::http(&config.bind).map_err(|e| format!("cannot listen on {}: {e}", config.bind))?);
+    eprintln!("[server] LLM Wiki listening on http://{} (web files: {})", config.bind, config.web_dir.display());
+    let mut threads = Vec::new();
+    for _ in 0..config.workers.max(2) {
+        let server = server.clone();
+        let config = config.clone();
+        threads.push(std::thread::spawn(move || {
+            while let Ok(request) = server.recv() {
+                handle(&config, request);
+            }
+        }));
+    }
+    for thread in threads {
+        let _ = thread.join();
+    }
+    Ok(())
+}
+
+// ── Request handling ────────────────────────────────────────────────────
+
+struct Ctx<'a> {
+    method: Method,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    config: &'a ServerConfig,
+}
+
+impl Ctx<'_> {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+    fn param(&self, name: &str) -> Option<String> {
+        self.query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == name).then(|| percent_decode(v))
+        })
+    }
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.header("cookie")?.split(';').find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k == name).then(|| v.to_string())
+        })
+    }
+    /// The browser origin for URLs handed to the web app.
+    fn origin(&self) -> String {
+        if let Some(url) = &self.config.public_url {
+            return url.clone();
+        }
+        let proto = self.header("x-forwarded-proto").unwrap_or("http");
+        let host = self.header("x-forwarded-host").or(self.header("host")).unwrap_or("localhost");
+        format!("{proto}://{host}")
+    }
+    /// State-changing requests from another site are refused (cookies are
+    /// SameSite=Lax too).
+    fn same_origin(&self) -> bool {
+        match self.header("origin") {
+            None => true,
+            Some(origin) => {
+                let host = self.header("x-forwarded-host").or(self.header("host")).unwrap_or("");
+                origin.split("://").nth(1).is_some_and(|o| o == host)
+                    || self.config.public_url.as_deref() == Some(origin.trim_end_matches('/'))
+            }
+        }
+    }
+}
+
+pub(crate) fn percent_decode(value: &str) -> String {
+    let bytes = value.replace('+', " ").into_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+type Reply = Response<Box<dyn Read + Send>>;
+
+fn reply(status: u16, body: Vec<u8>, content_type: &str, extra: Vec<Header>) -> Reply {
+    let mut headers = vec![
+        Header::from_bytes("Content-Type", content_type).unwrap(),
+        Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+        Header::from_bytes("Referrer-Policy", "same-origin").unwrap(),
+    ];
+    headers.extend(extra);
+    let len = body.len();
+    Response::new(StatusCode(status), headers, Box::new(std::io::Cursor::new(body)) as Box<dyn Read + Send>, Some(len), None)
+}
+
+fn json_reply(status: u16, value: Value) -> Reply {
+    reply(status, value.to_string().into_bytes(), "application/json", vec![Header::from_bytes("Cache-Control", "no-store").unwrap()])
+}
+
+fn error(status: u16, message: impl Into<String>) -> Reply {
+    json_reply(status, json!({ "ok": false, "error": message.into() }))
+}
+
+fn handle(config: &ServerConfig, mut request: Request) {
+    let url = request.url().to_string();
+    let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+        .collect();
+    let ctx = Ctx { method: request.method().clone(), path, query, headers, config };
+    let limit = if ctx.path == "/api/v1/upload" { MAX_UPLOAD } else { MAX_JSON_BODY };
+    let mut body = Vec::new();
+    if request.as_reader().take(limit as u64 + 1).read_to_end(&mut body).is_err() {
+        let _ = request.respond(error(400, "Could not read the request body"));
+        return;
+    }
+    if body.len() > limit {
+        let _ = request.respond(error(413, "Request body is too large"));
+        return;
+    }
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&ctx, body)))
+        .unwrap_or_else(|_| error(500, "Internal error"));
+    let _ = request.respond(response);
+}
+
+fn identity(ctx: &Ctx) -> Result<Option<Identity>, String> {
+    if let Some(key) = ctx.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim) {
+        if key.starts_with(tenancy::KEY_PREFIX) {
+            return block_on(tenancy::authenticate(key));
+        }
+    }
+    match ctx.cookie(auth::SESSION_COOKIE) {
+        Some(token) => block_on(auth::session_identity(&token)),
+        None => Ok(None),
+    }
+}
+
+fn body_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, Reply> {
+    serde_json::from_slice(body).map_err(|e| error(400, format!("Invalid JSON: {e}")))
+}
+
+fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
+    let path = ctx.path.as_str();
+    if path == "/health" || path == "/api/v1/health" {
+        return json_reply(200, json!({ "ok": true, "server": "llm-wiki-server", "version": env!("CARGO_PKG_VERSION") }));
+    }
+    if !path.starts_with("/api/") {
+        return static_file(ctx);
+    }
+    if ctx.method != Method::Get && !ctx.same_origin() {
+        return error(403, "Cross-site request refused");
+    }
+    if path == "/api/v1/auth/login" && ctx.method == Method::Post {
+        return login(ctx, &body);
+    }
+    let identity = match identity(ctx) {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return error(401, "Sign in required"),
+        Err(e) => return error(503, format!("Accounts are unavailable: {e}")),
+    };
+    match (&ctx.method, path) {
+        (Method::Post, "/api/v1/auth/logout") => logout(ctx),
+        (Method::Get, "/api/v1/auth/me") => json_reply(200, me(&identity)),
+        (Method::Post, "/api/v1/auth/password") => change_password(&identity, &body),
+        (Method::Post, "/api/v1/bridge") => {
+            #[derive(Deserialize)]
+            struct Call {
+                command: String,
+                #[serde(default)]
+                args: Value,
+            }
+            let call: Call = match body_json(&body) {
+                Ok(call) => call,
+                Err(reply) => return reply,
+            };
+            let bctx = bridge::Ctx { identity: &identity, config: ctx.config };
+            match bridge::dispatch(&bctx, &call.command, &call.args) {
+                Ok(result) => json_reply(200, json!({ "ok": true, "result": result })),
+                Err(e) => json_reply(200, json!({ "ok": false, "error": e })),
+            }
+        }
+        (Method::Get, "/api/v1/events") => {
+            let after = ctx.param("after").and_then(|v| v.parse().ok());
+            match after {
+                None => json_reply(200, json!({ "ok": true, "events": [], "cursor": events::cursor(&identity.user.id) })),
+                Some(after) => {
+                    let (list, cursor) = events::poll(&identity.user.id, after, EVENT_WAIT);
+                    json_reply(200, json!({ "ok": true, "events": list, "cursor": cursor }))
+                }
+            }
+        }
+        (Method::Post, "/api/v1/upload") => upload(ctx, &identity, &body),
+        (Method::Get, "/api/v1/file") => file(ctx, &identity),
+        (Method::Post, "/api/v1/llm/chat/completions") => proxy_llm(ctx, &body, false),
+        (Method::Post, "/api/v1/llm/embeddings") => proxy_llm(ctx, &body, true),
+        (Method::Post, "/api/v1/admin/users") => admin_create_user(ctx, &identity, &body),
+        (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
+        _ => {
+            if let Some(name) = path.strip_prefix("/api/v1/store/") {
+                return store(ctx, &identity, name, &body);
+            }
+            error(404, "Not found")
+        }
+    }
+}
+
+// ── Auth routes ─────────────────────────────────────────────────────────
+
+fn session_cookie(ctx: &Ctx, token: &str, max_age: i64) -> Header {
+    let secure = if ctx.config.secure_cookies { "; Secure" } else { "" };
+    Header::from_bytes(
+        "Set-Cookie",
+        format!("{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}", auth::SESSION_COOKIE),
+    )
+    .unwrap()
+}
+
+fn me(identity: &Identity) -> Value {
+    json!({
+        "ok": true,
+        "user": { "id": identity.user.id, "email": identity.user.email, "name": identity.user.name, "role": identity.user.role },
+        "org": identity.org,
+        "workspaces": identity.workspaces.iter().map(|w| json!({
+            "id": w.workspace.id,
+            "name": w.workspace.name,
+            "kind": w.workspace.kind,
+            "role": w.role,
+            "path": w.workspace.project_path,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn login(ctx: &Ctx, body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    struct Login {
+        email: String,
+        password: String,
+    }
+    let req: Login = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    match block_on(auth::login(&req.email, &req.password)) {
+        Ok(Some(token)) => {
+            let identity = block_on(auth::session_identity(&token)).ok().flatten();
+            let mut response = json_reply(200, identity.as_ref().map(me).unwrap_or_else(|| json!({ "ok": true })));
+            response.add_header(session_cookie(ctx, &token, 14 * 24 * 3600));
+            response
+        }
+        Ok(None) => error(401, "Wrong email or password"),
+        Err(e) => error(503, e),
+    }
+}
+
+fn logout(ctx: &Ctx) -> Reply {
+    if let Some(token) = ctx.cookie(auth::SESSION_COOKIE) {
+        let _ = block_on(auth::logout(&token));
+    }
+    let mut response = json_reply(200, json!({ "ok": true }));
+    response.add_header(session_cookie(ctx, "", 0));
+    response
+}
+
+fn change_password(identity: &Identity, body: &[u8]) -> Reply {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Change {
+        current_password: String,
+        new_password: String,
+    }
+    let req: Change = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    match block_on(auth::login(&identity.user.email, &req.current_password)) {
+        Ok(Some(token)) => {
+            let _ = block_on(auth::logout(&token));
+        }
+        Ok(None) => return error(403, "Current password is wrong"),
+        Err(e) => return error(503, e),
+    }
+    match block_on(auth::set_password(&identity.user.id, &req.new_password)) {
+        Ok(()) => json_reply(200, json!({ "ok": true, "signedOut": true })),
+        Err(e) => error(400, e),
+    }
+}
+
+fn admin_create_user(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
+    if identity.user.role != "admin" {
+        return error(403, "Only admins can add people");
+    }
+    #[derive(Deserialize)]
+    struct NewUser {
+        email: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        role: String,
+        password: String,
+    }
+    let req: NewUser = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    if let Err(e) = auth::hash_password(&req.password) {
+        return error(400, e);
+    }
+    let root = ctx.config.data_dir.join("workspaces").join("users");
+    match block_on(tenancy::create_user(&identity.org.id, &req.email, &req.name, &req.role, &root)) {
+        Ok((user, personal)) => match block_on(auth::set_password(&user.id, &req.password)) {
+            Ok(()) => json_reply(200, json!({ "ok": true, "user": user, "personalWorkspace": personal.id })),
+            Err(e) => error(400, e),
+        },
+        Err(e) => error(400, e),
+    }
+}
+
+fn admin_create_workspace(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
+    if identity.user.role != "admin" {
+        return error(403, "Only admins can add shared workspaces");
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NewWorkspace {
+        name: String,
+        #[serde(default)]
+        member_role: String,
+    }
+    let req: NewWorkspace = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    let folder = ctx.config.data_dir.join("workspaces").join("shared").join(uuid::Uuid::new_v4().simple().to_string());
+    match block_on(tenancy::create_shared_workspace(&identity.org.id, &req.name, &folder, &req.member_role)) {
+        Ok(workspace) => json_reply(200, json!({ "ok": true, "workspace": workspace })),
+        Err(e) => error(400, e),
+    }
+}
+
+// ── Settings store ──────────────────────────────────────────────────────
+
+/// Settings that belong to the server; the browser sees placeholders that
+/// route through the proxy, and cannot overwrite them.
+const MANAGED_KEYS: &[&str] = &["llmConfig", "embeddingConfig", "searchApiConfig", "sourceIndexConfig", "apiServerConfig", "proxyConfig"];
+
+fn managed_settings(ctx: &Ctx) -> serde_json::Map<String, Value> {
+    let origin = ctx.origin();
+    let mut out = serde_json::Map::new();
+    if let Some(llm) = &ctx.config.llm {
+        out.insert(
+            "llmConfig".into(),
+            json!({
+                "provider": "custom",
+                "apiKey": "managed-by-server",
+                "model": llm.model,
+                "ollamaUrl": "",
+                "customEndpoint": format!("{origin}/api/v1/llm"),
+                "apiMode": "chat_completions",
+                "maxContextSize": llm.max_context_size.unwrap_or(128_000),
+            }),
+        );
+    }
+    if let Some(embedding) = &ctx.config.embedding {
+        out.insert(
+            "embeddingConfig".into(),
+            json!({
+                "enabled": true,
+                "endpoint": format!("{origin}/api/v1/llm/embeddings"),
+                "apiKey": "managed-by-server",
+                "model": embedding.model,
+            }),
+        );
+    }
+    out.insert(
+        "sourceIndexConfig".into(),
+        json!({ "enabled": true, "postgresUrl": "managed by the server", "knowledgeGraph": ctx.config.knowledge_graph, "images": ctx.config.figures }),
+    );
+    out.insert(
+        "searchApiConfig".into(),
+        match &ctx.config.web_search {
+            Some(search) => json!({ "provider": search.provider, "apiKey": "managed-by-server" }),
+            None => json!({ "provider": "none", "apiKey": "" }),
+        },
+    );
+    out
+}
+
+fn store_file(config: &ServerConfig, user_id: &str, name: &str) -> Option<PathBuf> {
+    let safe = !name.is_empty()
+        && name.len() <= 80
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.contains("..");
+    safe.then(|| config.data_dir.join("settings").join(user_id).join(name))
+}
+
+fn store(ctx: &Ctx, identity: &Identity, name: &str, body: &[u8]) -> Reply {
+    let Some(file) = store_file(ctx.config, &identity.user.id, name) else {
+        return error(400, "Invalid settings name");
+    };
+    match ctx.method {
+        Method::Get => {
+            let mut data: serde_json::Map<String, Value> = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            if name == "app-state.json" {
+                data.extend(managed_settings(ctx));
+            }
+            json_reply(200, json!({ "ok": true, "data": data }))
+        }
+        Method::Put => {
+            let mut data: serde_json::Map<String, Value> = match body_json(body) {
+                Ok(data) => data,
+                Err(reply) => return reply,
+            };
+            if name == "app-state.json" {
+                for key in MANAGED_KEYS {
+                    data.remove(*key);
+                }
+            }
+            let write = std::fs::create_dir_all(file.parent().unwrap())
+                .and_then(|_| std::fs::write(&file, Value::Object(data).to_string()));
+            match write {
+                Ok(()) => json_reply(200, json!({ "ok": true })),
+                Err(e) => error(500, format!("Could not save settings: {e}")),
+            }
+        }
+        _ => error(405, "Method not allowed"),
+    }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────
+
+fn upload(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
+    let (Some(dir), Some(name)) = (ctx.param("dir"), ctx.param("name")) else {
+        return error(400, "dir and name are required");
+    };
+    let name = Path::new(&name).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    if name.is_empty() || name.starts_with('.') {
+        return error(400, "Invalid file name");
+    }
+    let bctx = bridge::Ctx { identity, config: ctx.config };
+    let target = Path::new(&dir).join(&name);
+    if let Err(e) = bctx.check_path(&target.to_string_lossy(), true) {
+        return error(403, e);
+    }
+    // Keep existing files: "report.pdf" becomes "report (2).pdf".
+    let mut final_path = target.clone();
+    let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+    let ext = Path::new(&name).extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let mut n = 2;
+    while final_path.exists() && ctx.param("overwrite").as_deref() != Some("true") {
+        final_path = Path::new(&dir).join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    let result = std::fs::create_dir_all(Path::new(&dir)).and_then(|_| std::fs::write(&final_path, body));
+    match result {
+        Ok(()) => json_reply(200, json!({ "ok": true, "path": final_path.to_string_lossy(), "bytes": body.len() })),
+        Err(e) => error(500, format!("Upload failed: {e}")),
+    }
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
+        Some("md" | "txt" | "csv") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn file(ctx: &Ctx, identity: &Identity) -> Reply {
+    let Some(path) = ctx.param("path") else {
+        return error(400, "path is required");
+    };
+    let bctx = bridge::Ctx { identity, config: ctx.config };
+    if let Err(e) = bctx.check_path(&path, false) {
+        return error(403, e);
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let kind = content_type(Path::new(&path));
+            // Workspace files never run as pages on this origin.
+            let mut extra = vec![Header::from_bytes("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'").unwrap()];
+            if kind.starts_with("text/html") || kind == "image/svg+xml" {
+                extra.push(Header::from_bytes("Content-Disposition", "attachment").unwrap());
+            }
+            reply(200, bytes, kind, extra)
+        }
+        Err(_) => error(404, "File not found"),
+    }
+}
+
+fn static_file(ctx: &Ctx) -> Reply {
+    if ctx.method != Method::Get && ctx.method != Method::Head {
+        return error(405, "Method not allowed");
+    }
+    let relative = percent_decode(ctx.path.trim_start_matches('/'));
+    let root = &ctx.config.web_dir;
+    let candidate = bridge::normalize(&root.join(&relative)).filter(|p| p.starts_with(root) && p.is_file());
+    let (path, cache) = match candidate {
+        Some(path) => {
+            let immutable = relative.starts_with("assets/");
+            (path, if immutable { "public, max-age=31536000, immutable" } else { "no-cache" })
+        }
+        None => (root.join("index.html"), "no-cache"),
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => reply(200, bytes, content_type(&path), vec![Header::from_bytes("Cache-Control", cache).unwrap()]),
+        Err(_) => error(404, format!("The web app is not built: {} is missing", path.display())),
+    }
+}
+
+// ── Model proxy ─────────────────────────────────────────────────────────
+
+/// OpenAI-compatible base URL for the server's chat model.
+fn llm_base(llm: &LlmConfig) -> Option<String> {
+    let base = match llm.provider.as_str() {
+        "openai" => "https://api.openai.com/v1".to_string(),
+        "anthropic" => "https://api.anthropic.com/v1".to_string(),
+        "google" => "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+        "ollama" => format!("{}/v1", llm.ollama_url.trim_end_matches('/')),
+        "custom" | "minimax" => llm.custom_endpoint.trim_end_matches('/').trim_end_matches("/chat/completions").to_string(),
+        _ => return None,
+    };
+    (!base.is_empty()).then_some(base)
+}
+
+/// Read side of a channel, so a streamed upstream body can be sent on.
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn proxy_llm(ctx: &Ctx, body: &[u8], embeddings: bool) -> Reply {
+    let mut payload: Value = match body_json(body) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let (url, key, model) = if embeddings {
+        let Some(cfg) = &ctx.config.embedding else { return error(503, "The server has no embedding model configured") };
+        (cfg.endpoint.clone(), cfg.api_key.clone(), cfg.model.clone())
+    } else {
+        let Some(llm) = &ctx.config.llm else { return error(503, "The server has no chat model configured") };
+        let Some(base) = llm_base(llm) else {
+            return error(503, format!("Provider '{}' cannot be proxied; use an OpenAI-compatible provider", llm.provider));
+        };
+        (format!("{base}/chat/completions"), llm.api_key.clone(), llm.model.clone())
+    };
+    // The server decides which model is used and paid for.
+    payload["model"] = Value::String(model);
+    let streaming = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let (meta_tx, meta_rx) = std::sync::mpsc::channel::<Result<(u16, String), String>>();
+    runtime().spawn(async move {
+        let client = match crate::proxy::configure_http_client(reqwest::Client::builder()).build() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = meta_tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let mut request = client.post(&url).json(&payload);
+        if !key.trim().is_empty() {
+            request = request.bearer_auth(key.trim());
+        }
+        match request.send().await {
+            Ok(mut response) => {
+                let kind = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+                let _ = meta_tx.send(Ok((response.status().as_u16(), kind)));
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    if tx.send(chunk.to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = meta_tx.send(Err(e.to_string()));
+            }
+        }
+    });
+    match meta_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Ok((status, kind))) => {
+            let headers = vec![
+                Header::from_bytes("Content-Type", kind.as_str()).unwrap(),
+                Header::from_bytes("Cache-Control", "no-store").unwrap(),
+            ];
+            let reader: Box<dyn Read + Send> = Box::new(ChannelReader { rx, buf: Vec::new(), pos: 0 });
+            let _ = streaming;
+            Response::new(StatusCode(status), headers, reader, None, None)
+        }
+        Ok(Err(e)) => error(502, format!("Model request failed: {e}")),
+        Err(_) => error(504, "Model did not respond"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_and_store_names() {
+        assert_eq!(percent_decode("%2FUsers%2Fa%20b+c"), "/Users/a b c");
+        let config = ServerConfig { data_dir: PathBuf::from("/data"), ..Default::default() };
+        assert!(store_file(&config, "u1", "app-state.json").is_some());
+        assert!(store_file(&config, "u1", "../u2/app-state.json").is_none());
+        assert!(store_file(&config, "u1", "a/b.json").is_none());
+    }
+
+    #[test]
+    fn proxy_bases_by_provider() {
+        let llm = |provider: &str, custom: &str| LlmConfig {
+            provider: provider.into(),
+            custom_endpoint: custom.into(),
+            ollama_url: "http://localhost:11434/".into(),
+            ..serde_json::from_value(json!({"provider": "openai"})).unwrap()
+        };
+        assert_eq!(llm_base(&llm("openai", "")).unwrap(), "https://api.openai.com/v1");
+        assert_eq!(llm_base(&llm("custom", "https://router.example/v1/chat/completions")).unwrap(), "https://router.example/v1");
+        assert_eq!(llm_base(&llm("ollama", "")).unwrap(), "http://localhost:11434/v1");
+        assert!(llm_base(&llm("claude-code", "")).is_none());
+    }
+
+    #[test]
+    fn managed_settings_hide_keys() {
+        let config = ServerConfig {
+            llm: Some(serde_json::from_value(json!({"provider": "openai", "apiKey": "sk-secret", "model": "gpt-x"})).unwrap()),
+            embedding: Some(serde_json::from_value(json!({"enabled": true, "endpoint": "https://api.openai.com/v1/embeddings", "apiKey": "sk-secret", "model": "e"})).unwrap()),
+            ..Default::default()
+        };
+        let ctx = Ctx { method: Method::Get, path: "/".into(), query: String::new(), headers: vec![("host".into(), "wiki.example".into())], config: &config };
+        let managed = Value::Object(managed_settings(&ctx)).to_string();
+        assert!(!managed.contains("sk-secret"));
+        assert!(managed.contains("http://wiki.example/api/v1/llm"));
+    }
+
+    #[test]
+    fn cross_site_writes_are_refused() {
+        let config = ServerConfig::default();
+        let ctx = |origin: Option<&str>| Ctx {
+            method: Method::Post,
+            path: "/api/v1/bridge".into(),
+            query: String::new(),
+            headers: [("host".to_string(), "wiki.example".to_string())]
+                .into_iter()
+                .chain(origin.map(|o| ("origin".to_string(), o.to_string())))
+                .collect(),
+            config: &config,
+        };
+        assert!(ctx(None).same_origin());
+        assert!(ctx(Some("https://wiki.example")).same_origin());
+        assert!(!ctx(Some("https://evil.example")).same_origin());
+    }
+}

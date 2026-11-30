@@ -1,4 +1,5 @@
 mod agent;
+mod server;
 mod web_bridge;
 mod api_server;
 mod clip_server;
@@ -852,3 +853,8 @@ fn apply_linux_webkit_compat_env() {
 
 #[cfg(not(target_os = "linux"))]
 fn apply_linux_webkit_compat_env() {}
+
+/// Entry point of the headless `llm-wiki-server` binary.
+pub fn server_main() -> Result<(), String> {
+    server::run()
+}

@@ -1,0 +1,9 @@
+node_modules
+mcp-server/node_modules
+src-tauri/target
+dist
+dist-web
+.server-data
+server.env
+server.local.env
+.git

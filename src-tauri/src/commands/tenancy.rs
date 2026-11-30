@@ -179,11 +179,28 @@ pub async fn create_org(name: &str) -> Result<Org, String> {
     Ok(org)
 }
 
+/// Folder name shown as the project name in the app.
+fn display_folder(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('-').to_string();
+    if cleaned.is_empty() { "Workspace".to_string() } else { cleaned.chars().take(60).collect() }
+}
+
+/// A workspace is a full wiki project (schema.md, wiki/, raw/sources …),
+/// created with the app's own project scaffold. `path`'s last component is
+/// the project name the app shows.
 fn init_project_folder(path: &Path) -> Result<(), String> {
-    for dir in ["raw/sources", "wiki"] {
-        std::fs::create_dir_all(path.join(dir)).map_err(|err| format!("create {}: {err}", path.join(dir).display()))?;
+    if path.join("schema.md").exists() {
+        return Ok(());
     }
-    Ok(())
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(format!("invalid workspace folder: {}", path.display()));
+    };
+    std::fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    crate::commands::project::create_project_impl(name.to_string(), parent.to_string_lossy().to_string()).map(|_| ())
 }
 
 /// A shared workspace: every current and future member of the org gets
@@ -192,6 +209,7 @@ pub async fn create_shared_workspace(org_id: &str, name: &str, project_path: &Pa
     let member_role = if member_role == "editor" { "editor" } else { "viewer" };
     let client = active_client().await?;
     ensure_schema(&client).await?;
+    let project_path = &project_path.join(display_folder(name));
     init_project_folder(project_path)?;
     let workspace = Workspace {
         id: new_id("ws"),
@@ -232,7 +250,7 @@ pub async fn create_user(org_id: &str, email: &str, name: &str, role: &str, work
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let user = User { id: new_id("usr"), org_id: org_id.to_string(), email, name: name.trim().to_string(), role: role.to_string() };
-    let personal_path: PathBuf = workspaces_root.join(&user.id);
+    let personal_path: PathBuf = workspaces_root.join(&user.id).join("Personal");
     init_project_folder(&personal_path)?;
     let personal = Workspace {
         id: new_id("ws"),
@@ -344,6 +362,32 @@ pub async fn authenticate(key: &str) -> Result<Option<Identity>, String> {
     Ok(Some(Identity { user, org, workspaces }))
 }
 
+/// The identity of a user by id (sessions), or `None` if the user is gone.
+pub async fn identity_for_user(user_id: &str) -> Result<Option<Identity>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let Some(row) = client
+        .query_opt(
+            "SELECT u.id, u.org_id, u.email, u.name, u.role, o.name FROM llmwiki_users u JOIN llmwiki_orgs o ON o.id = u.org_id WHERE u.id = $1",
+            &[&user_id],
+        )
+        .await
+        .map_err(|err| db("identity", err))?
+    else {
+        return Ok(None);
+    };
+    let user = User { id: row.get(0), org_id: row.get(1), email: row.get(2), name: row.get(3), role: row.get(4) };
+    let org = Org { id: user.org_id.clone(), name: row.get(5) };
+    let workspaces = workspaces_for(&client, &user.id).await?;
+    Ok(Some(Identity { user, org, workspaces }))
+}
+
+pub(crate) async fn schema_ready() -> Result<std::sync::Arc<Client>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    Ok(client)
+}
+
 async fn workspaces_for(client: &Client, user_id: &str) -> Result<Vec<WorkspaceAccess>, String> {
     let rows = client
         .query(
@@ -388,6 +432,9 @@ pub async fn delete_user(user_id: &str) -> Result<(), String> {
         let _ = crate::commands::memory::delete_all(&path, &scope).await;
         purge_project_index(&client, &path).await?;
         let _ = std::fs::remove_dir_all(&path);
+        if let Some(parent) = Path::new(&path).parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
     // Memories this user created in shared workspaces.
     let shared: Vec<String> = client

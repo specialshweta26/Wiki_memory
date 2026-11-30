@@ -207,7 +207,7 @@ pub fn start_project_file_watcher(
         ensure_sync_dir(&root)?;
         with_queue_lock(&root, || reset_processing_tasks(&root, &project_id))?;
         enqueue_startup_rescan_changes(&root, &project_id, &source_watch_config)?;
-        let changed_tasks = process_queue(&app, &root, &project_id)?;
+        let changed_tasks = process_queue(&app_emitter(&app), &root, &project_id)?;
 
         let (tx, rx) = mpsc::sync_channel::<PathBuf>(8_192);
         let app_for_thread = app.clone();
@@ -315,7 +315,7 @@ pub fn start_project_file_watcher(
         }
 
         let queue = with_queue_lock(&root, || read_queue(&root))?;
-        emit_queue(&app, &project_id, &queue);
+        emit_queue(&app_emitter(&app), &project_id, &queue);
         Ok(FileChangeRescanResult {
             queue,
             changed_tasks,
@@ -343,6 +343,17 @@ pub fn rescan_project_files(
     source_watch_config: Option<SourceWatchConfig>,
     watch_roots_only: Option<bool>,
 ) -> Result<FileChangeRescanResult, String> {
+    let emit = app_emitter(&app);
+    rescan_project_files_with(&emit, project_id, project_path, source_watch_config, watch_roots_only)
+}
+
+pub(crate) fn rescan_project_files_with(
+    emit: Emit<'_>,
+    project_id: String,
+    project_path: String,
+    source_watch_config: Option<SourceWatchConfig>,
+    watch_roots_only: Option<bool>,
+) -> Result<FileChangeRescanResult, String> {
     run_guarded("rescan_project_files", || {
         let root = PathBuf::from(project_path);
         let source_watch_config = normalize_source_watch_config(source_watch_config);
@@ -352,9 +363,9 @@ pub fn rescan_project_files(
         } else {
             enqueue_rescan_changes(&root, &project_id, &source_watch_config)?;
         }
-        let changed_tasks = process_queue(&app, &root, &project_id)?;
+        let changed_tasks = process_queue(emit, &root, &project_id)?;
         let queue = with_queue_lock(&root, || read_queue(&root))?;
-        emit_queue(&app, &project_id, &queue);
+        emit_queue(emit, &project_id, &queue);
         Ok(FileChangeRescanResult {
             queue,
             changed_tasks,
@@ -402,6 +413,16 @@ pub fn retry_file_change_task(
     project_path: String,
     task_id: String,
 ) -> Result<FileChangeQueue, String> {
+    let emit = app_emitter(&app);
+    retry_file_change_task_with(&emit, project_id, project_path, task_id)
+}
+
+pub(crate) fn retry_file_change_task_with(
+    emit: Emit<'_>,
+    project_id: String,
+    project_path: String,
+    task_id: String,
+) -> Result<FileChangeQueue, String> {
     run_guarded("retry_file_change_task", || {
         let root = PathBuf::from(project_path);
         with_queue_lock(&root, || {
@@ -418,9 +439,9 @@ pub fn retry_file_change_task(
             }
             write_queue(&root, &queue)
         })?;
-        process_queue(&app, &root, &project_id)?;
+        process_queue(emit, &root, &project_id)?;
         let queue = with_queue_lock(&root, || read_queue(&root))?;
-        emit_queue(&app, &project_id, &queue);
+        emit_queue(emit, &project_id, &queue);
         Ok(queue)
     })
 }
@@ -428,6 +449,16 @@ pub fn retry_file_change_task(
 #[tauri::command]
 pub fn ignore_file_change_task(
     app: AppHandle,
+    project_id: String,
+    project_path: String,
+    task_id: String,
+) -> Result<FileChangeQueue, String> {
+    let emit = app_emitter(&app);
+    ignore_file_change_task_with(&emit, project_id, project_path, task_id)
+}
+
+pub(crate) fn ignore_file_change_task_with(
+    emit: Emit<'_>,
     project_id: String,
     project_path: String,
     task_id: String,
@@ -442,7 +473,7 @@ pub fn ignore_file_change_task(
             write_queue(&root, &queue)?;
             read_queue(&root)
         })?;
-        emit_queue(&app, &project_id, &queue);
+        emit_queue(emit, &project_id, &queue);
         Ok(queue)
     })
 }
@@ -510,12 +541,12 @@ fn handle_changed_paths(
     if !is_active_watcher_generation(watcher_generation) {
         return Ok(());
     }
-    process_queue(app, root, project_id)?;
+    process_queue(&app_emitter(app), root, project_id)?;
     let queue = with_queue_lock(root, || read_queue(root))?;
     if !is_active_watcher_generation(watcher_generation) {
         return Ok(());
     }
-    emit_queue(app, project_id, &queue);
+    emit_queue(&app_emitter(app), project_id, &queue);
     Ok(())
 }
 
@@ -574,12 +605,12 @@ fn rescan_watch_roots(
     if !is_active_watcher_generation(watcher_generation) {
         return Ok(());
     }
-    process_queue(app, root, project_id)?;
+    process_queue(&app_emitter(app), root, project_id)?;
     let queue = with_queue_lock(root, || read_queue(root))?;
     if !is_active_watcher_generation(watcher_generation) {
         return Ok(());
     }
-    emit_queue(app, project_id, &queue);
+    emit_queue(&app_emitter(app), project_id, &queue);
     Ok(())
 }
 
@@ -865,16 +896,21 @@ fn upsert_task(
     });
 }
 
-fn process_queue(
-    app: &AppHandle,
-    root: &Path,
-    project_id: &str,
-) -> Result<Vec<FileChangeTask>, String> {
+/// Where file-sync events go: the desktop window, or a server user's queue.
+pub(crate) type Emit<'a> = &'a dyn Fn(&str, serde_json::Value);
+
+fn app_emitter(app: &AppHandle) -> impl Fn(&str, serde_json::Value) + '_ {
+    move |event, payload| {
+        let _ = app.emit(event, payload);
+    }
+}
+
+fn process_queue(emit: Emit<'_>, root: &Path, project_id: &str) -> Result<Vec<FileChangeTask>, String> {
     process_queue_inner(
         root,
         project_id,
-        |queue| emit_queue(app, project_id, queue),
-        |tasks| emit_changed_batch(app, project_id, tasks),
+        |queue| emit_queue(emit, project_id, queue),
+        |tasks| emit_changed_batch(emit, project_id, tasks),
     )
 }
 
@@ -1282,15 +1318,15 @@ fn merge_kind(existing: &FileChangeKind, incoming: &FileChangeKind) -> FileChang
     }
 }
 
-fn emit_queue(app: &AppHandle, project_id: &str, queue: &FileChangeQueue) {
+fn emit_queue(emit: Emit<'_>, project_id: &str, queue: &FileChangeQueue) {
     let payload = FileSyncPayload {
         project_id: project_id.to_string(),
         tasks: queue.tasks.clone(),
     };
-    let _ = app.emit(EVENT_QUEUE_UPDATED, payload);
+    emit(EVENT_QUEUE_UPDATED, serde_json::to_value(payload).unwrap_or_default());
 }
 
-fn emit_changed_batch(app: &AppHandle, project_id: &str, tasks: Vec<FileChangeTask>) {
+fn emit_changed_batch(emit: Emit<'_>, project_id: &str, tasks: Vec<FileChangeTask>) {
     if tasks.is_empty() {
         return;
     }
@@ -1298,7 +1334,7 @@ fn emit_changed_batch(app: &AppHandle, project_id: &str, tasks: Vec<FileChangeTa
         project_id: project_id.to_string(),
         tasks,
     };
-    let _ = app.emit(EVENT_CHANGED, payload);
+    emit(EVENT_CHANGED, serde_json::to_value(payload).unwrap_or_default());
 }
 
 fn ensure_sync_dir(root: &Path) -> Result<(), String> {
