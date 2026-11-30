@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Archive, Building2, FolderClosed, Lock, Plus, Settings2, Share2, Trash2, Users } from "lucide-react"
+import { Activity as ActivityIcon, Archive, Building2, FolderClosed, Lock, Plus, Settings2, Share2, Trash2, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { serverJson } from "@/web/shims/server"
+import { ActivityLine, type ActivityItem } from "@/web/admin-console"
 import type { WikiProject } from "@/types/wiki"
 
 /**
@@ -59,6 +60,7 @@ export function ProjectsHome({ onOpen }: { onOpen: (project: WikiProject) => voi
   const [creating, setCreating] = useState(false)
   const [sharing, setSharing] = useState<ServerProject | null>(null)
   const [editing, setEditing] = useState<ServerProject | null>(null)
+  const [watching, setWatching] = useState<ServerProject | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -143,6 +145,10 @@ export function ProjectsHome({ onOpen }: { onOpen: (project: WikiProject) => voi
                           <Share2 className="mr-1 h-3.5 w-3.5" />
                           {p.role === "owner" ? "Share" : "People"}
                         </Button>
+                        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setWatching(p)}>
+                          <ActivityIcon className="mr-1 h-3.5 w-3.5" />
+                          Activity
+                        </Button>
                         {p.role === "owner" && (
                           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditing(p)}>
                             <Settings2 className="mr-1 h-3.5 w-3.5" />
@@ -169,6 +175,7 @@ export function ProjectsHome({ onOpen }: { onOpen: (project: WikiProject) => voi
       />
       {sharing && <ShareDialog project={sharing} onClose={() => { setSharing(null); void refresh() }} />}
       {editing && <SettingsDialog project={editing} onClose={() => { setEditing(null); void refresh() }} />}
+      {watching && <ActivityDialog project={watching} onClose={() => setWatching(null)} />}
     </div>
   )
 }
@@ -441,6 +448,34 @@ function SettingsDialog({ project, onClose }: { project: ServerProject; onClose:
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button onClick={save} disabled={!name.trim()}>Save</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ActivityDialog({ project, onClose }: { project: ServerProject; onClose: () => void }) {
+  const [items, setItems] = useState<ActivityItem[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    serverJson<{ activity: ActivityItem[] }>(`/api/v1/projects/${encodeURIComponent(project.id)}/activity`)
+      .then((b) => setItems(b.activity))
+      .catch((err) => setError(errorText(err)))
+  }, [project.id])
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Activity in “{project.name}”</DialogTitle>
+          <DialogDescription>Who added, imported, edited and shared what.</DialogDescription>
+        </DialogHeader>
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        <ul className="max-h-96 divide-y overflow-auto rounded-md border">
+          {(items ?? []).map((item) => <ActivityLine key={item.id} item={item} />)}
+          {items && items.length === 0 && <li className="px-3 py-6 text-center text-sm text-muted-foreground">Nothing yet.</li>}
+        </ul>
+        <DialogFooter>
+          <Button onClick={onClose}>Close</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_memberships (
     role         text NOT NULL,
     PRIMARY KEY (workspace_id, user_id)
 );
+-- Deactivated people cannot sign in or use API keys (see server/admin.rs).
+ALTER TABLE llmwiki_users ADD COLUMN IF NOT EXISTS disabled_at timestamptz;
+ALTER TABLE llmwiki_users ADD COLUMN IF NOT EXISTS last_seen_at timestamptz;
 CREATE TABLE IF NOT EXISTS llmwiki_api_keys (
     id           text        PRIMARY KEY,
     user_id      text        NOT NULL REFERENCES llmwiki_users(id) ON DELETE CASCADE,
@@ -348,6 +351,7 @@ pub async fn authenticate(key: &str) -> Result<Option<Identity>, String> {
         .query_opt(
             "UPDATE llmwiki_api_keys k SET last_used_at = now() FROM llmwiki_users u, llmwiki_orgs o \
              WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.id = k.user_id AND o.id = u.org_id \
+             AND u.disabled_at IS NULL \
              RETURNING u.id, u.org_id, u.email, u.name, u.role, o.name",
             &[&hash_key(key)],
         )

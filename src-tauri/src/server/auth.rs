@@ -25,7 +25,8 @@ CREATE INDEX IF NOT EXISTS llmwiki_sessions_user ON llmwiki_sessions (user_id);
 "#;
 
 async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
-    let client = tenancy::schema_ready().await?;
+    // Admin schema adds the columns sign-in checks (disabled_at).
+    let client = super::admin::client().await?;
     client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("auth schema failed: {e}"))?;
     Ok(client)
 }
@@ -68,7 +69,7 @@ pub async fn login(email: &str, password: &str) -> Result<Option<String>, String
     let client = client().await?;
     let row = client
         .query_opt(
-            "SELECT id, password_hash FROM llmwiki_users WHERE email = $1",
+            "SELECT id, password_hash FROM llmwiki_users WHERE email = $1 AND disabled_at IS NULL",
             &[&email.trim().to_lowercase()],
         )
         .await
@@ -113,7 +114,8 @@ pub async fn session_identity(token: &str) -> Result<Option<Identity>, String> {
     let client = client().await?;
     let row = client
         .query_opt(
-            "SELECT user_id FROM llmwiki_sessions WHERE token_hash = $1 AND expires_at > now()",
+            "SELECT s.user_id FROM llmwiki_sessions s JOIN llmwiki_users u ON u.id = s.user_id \
+             WHERE s.token_hash = $1 AND s.expires_at > now() AND u.disabled_at IS NULL",
             &[&hash_key(token)],
         )
         .await

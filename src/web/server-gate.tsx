@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { SIGNED_OUT_EVENT, getMe, serverJson, type ServerMe } from "@/web/shims/server"
+import { AdminConsole } from "@/web/admin-console"
 
 /**
  * Sign-in for the web app served by llm-wiki-server. Shows a login form until
@@ -26,6 +27,10 @@ export function ServerGate({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(SIGNED_OUT_EVENT, signedOut)
   }, [refresh])
 
+  const inviteToken = window.location.pathname.match(/^\/invite\/([A-Za-z0-9_-]+)$/)?.[1]
+  if (inviteToken) {
+    return <AcceptInvite token={inviteToken} />
+  }
   if (checking) return null
   if (!me) return <LoginForm onSignedIn={() => window.location.reload()} />
   return (
@@ -98,8 +103,79 @@ function LoginForm({ onSignedIn }: { onSignedIn: () => void }) {
   )
 }
 
+/** `/invite/<token>`: set a name and password to join the organization. */
+function AcceptInvite({ token }: { token: string }) {
+  const [invite, setInvite] = useState<{ email: string; orgName: string; role: string } | null>(null)
+  const [name, setName] = useState("")
+  const [password, setPassword] = useState("")
+  const [confirm, setConfirm] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    serverJson<{ invite: { email: string; orgName: string; role: string } }>(`/api/v1/invites/${encodeURIComponent(token)}`)
+      .then((b) => setInvite(b.invite))
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+  }, [token])
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-background px-4 text-foreground">
+      <form
+        className="w-full max-w-sm space-y-4 rounded-lg border bg-card p-6 shadow-sm"
+        onSubmit={async (e) => {
+          e.preventDefault()
+          if (password !== confirm) {
+            setError("The passwords do not match")
+            return
+          }
+          setBusy(true)
+          setError(null)
+          try {
+            await serverJson(`/api/v1/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: JSON.stringify({ name, password }) })
+            window.location.replace("/")
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err))
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        <div>
+          <h1 className="text-xl font-semibold">Join {invite?.orgName ?? "LLM Wiki"}</h1>
+          <p className="text-sm text-muted-foreground">
+            {invite ? `You were invited as ${invite.email}. Choose your name and a password.` : error ? "" : "Checking your invitation…"}
+          </p>
+        </div>
+        {invite && (
+          <>
+            <label className="block space-y-1 text-sm">
+              <span>Your name</span>
+              <input className="w-full rounded-md border bg-background px-3 py-2" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" required />
+            </label>
+            <label className="block space-y-1 text-sm">
+              <span>Password (at least 10 characters)</span>
+              <input className="w-full rounded-md border bg-background px-3 py-2" type="password" minLength={10} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            </label>
+            <label className="block space-y-1 text-sm">
+              <span>Confirm password</span>
+              <input className="w-full rounded-md border bg-background px-3 py-2" type="password" minLength={10} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required />
+            </label>
+          </>
+        )}
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        {invite ? (
+          <button type="submit" disabled={busy} className="w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-60">
+            {busy ? "Creating your account…" : "Join"}
+          </button>
+        ) : (
+          error && <a className="block text-center text-sm underline" href="/">Go to sign in</a>
+        )}
+      </form>
+    </div>
+  )
+}
+
 function AccountBar({ me }: { me: ServerMe }) {
   const [open, setOpen] = useState(false)
+  const [admin, setAdmin] = useState(false)
   return (
     <div className="fixed bottom-3 right-3 z-50 flex flex-col items-end text-xs">
       {open && (
@@ -116,9 +192,21 @@ function AccountBar({ me }: { me: ServerMe }) {
               </div>
             ))}
           </div>
+          {me.user.role === "admin" && (
+            <button
+              type="button"
+              className="mt-3 w-full rounded border px-2 py-1 hover:bg-accent"
+              onClick={() => {
+                setOpen(false)
+                setAdmin(true)
+              }}
+            >
+              Admin console
+            </button>
+          )}
           <button
             type="button"
-            className="mt-3 w-full rounded border px-2 py-1 hover:bg-accent"
+            className="mt-2 w-full rounded border px-2 py-1 hover:bg-accent"
             onClick={async () => {
               await serverJson("/api/v1/auth/logout", { method: "POST" }).catch(() => undefined)
               window.location.reload()
@@ -136,6 +224,7 @@ function AccountBar({ me }: { me: ServerMe }) {
       >
         {me.user.email}
       </button>
+      {admin && <AdminConsole selfId={me.user.id} onClose={() => setAdmin(false)} />}
     </div>
   )
 }

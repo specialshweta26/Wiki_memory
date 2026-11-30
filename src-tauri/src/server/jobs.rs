@@ -375,6 +375,16 @@ pub async fn job_audience(id: &str) -> Result<Option<(String, String, Vec<String
     Ok(Some((row.get(0), row.get(1), users)))
 }
 
+/// (user id, project path, source path) of a job.
+pub async fn job_owner(id: &str) -> Result<Option<(String, String, String)>, String> {
+    let row = client()
+        .await?
+        .query_opt("SELECT user_id, project_path, source_path FROM llmwiki_ingest_jobs WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| db("job lookup", e))?;
+    Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+}
+
 pub async fn org_user_ids(org_id: &str) -> Result<Vec<String>, String> {
     let client = client().await?;
     org_users(&client, org_id).await

@@ -101,3 +101,36 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 - The LanceDB wiki-embedding store (`.llm-wiki/…`) is per instance and is rebuilt by re-embedding. The source passage index in Postgres is shared.
 - Agent chat sessions are kept per instance. The browser sends the conversation history with each turn, so this only affects resuming after a switch.
 - There is no history browser in the UI yet.
+
+## Phase 4 status (2026-11-30): first part built and tested
+
+**Built** (`src-tauri/src/server/admin.rs`, `src/web/admin-console.tsx`):
+- **Invitations:**
+  - An admin creates a one-time link (14 days, member or admin) and sends it themselves.
+  - `/invite/<token>` lets the person choose a name and password, and signs them in.
+  - Invitations can be listed and revoked.
+- **Admin console** (account menu → Admin console):
+  - **People:** role, last active and projects owned. Admins can change roles, deactivate (signs the person out and blocks sign-in and API keys) and reactivate, and reset passwords.
+  - **Invitations.**
+  - **Activity:** the audit log.
+  - **Usage:** people, recently active people, projects, and imports with failures.
+  - Safeguards: the organization always keeps an admin, and admins cannot deactivate themselves.
+- **Activity log** (`llmwiki_activity`) records:
+  - sign-ins;
+  - project create, change and archive;
+  - sharing, role changes and leaving;
+  - uploads;
+  - imports queued, done (with page counts), failed and cancelled;
+  - page edits;
+  - invitations and people changes.
+
+  Project members see their project's feed (projects home → Activity). Admins see the organization audit. Entries from private projects the admin cannot open are shown without names or files.
+
+**Verified in the browser:** the admin created an invite in the console; the invitee opened the link, set a password and landed signed in on the projects home, seeing only organization-wide projects. Through the API, the new user's actions appeared in their project feed and in the admin audit, and a member was refused the audit log.
+
+**Not built yet in phase 4:**
+- Google sign-in (needs an OAuth client in your Google Cloud project).
+- Email delivery of invitations (needs SMTP or an email service).
+- Comments and notifications.
+- A page-history screen (the API exists: `/api/v1/file/versions`).
+- Groups.

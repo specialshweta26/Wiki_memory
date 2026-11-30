@@ -14,6 +14,7 @@
 //! - `POST /api/v1/admin/users`, `POST /api/v1/admin/workspaces`: org admins
 //! - anything else: the web app's files (SPA fallback to `index.html`)
 
+pub(crate) mod admin;
 pub(crate) mod auth;
 pub(crate) mod bridge;
 #[rustfmt::skip]
@@ -419,13 +420,19 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
     if path == "/api/v1/auth/login" && ctx.method == Method::Post {
         return login(ctx, &body);
     }
+    if let Some(rest) = path.strip_prefix("/api/v1/invites/") {
+        return invite_route(ctx, rest, &body);
+    }
     if is_worker(ctx) {
         if let Some(reply) = worker_route(ctx, &body) {
             return reply;
         }
     }
     let identity = match identity(ctx) {
-        Ok(Some(identity)) => identity,
+        Ok(Some(identity)) => {
+            block_on(admin::touch(&identity.user.id));
+            identity
+        }
         Ok(None) => return error(401, "Sign in required"),
         Err(e) => return error(503, format!("Accounts are unavailable: {e}")),
     };
@@ -454,6 +461,17 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
                 for root in &roots {
                     after_write(root, &identity.user.id);
                 }
+                // A person editing a wiki page (imports are logged by their result).
+                if !is_worker(ctx) && matches!(call.command.as_str(), "write_file" | "write_file_atomic" | "apply_text_selection_edit") {
+                    if let Some(page) = call.args.get("path").or_else(|| call.args.get("filePath")).and_then(Value::as_str) {
+                        if page.contains("/wiki/") && page.ends_with(".md") {
+                            let target = page.rsplit("/wiki/").next().unwrap_or(page);
+                            let project = project_of(&identity, ctx.config, Path::new(page))
+                                .or_else(|| call.args.get("projectPath").and_then(Value::as_str).and_then(|p| project_of(&identity, ctx.config, Path::new(p))));
+                            activity(&identity, project.as_deref(), "page.edited", target, json!({}));
+                        }
+                    }
+                }
             }
             match result {
                 Ok(result) => json_reply(200, json!({ "ok": true, "result": result })),
@@ -475,6 +493,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/llm/chat/completions") => proxy_llm(ctx, &body, false),
         (Method::Post, "/api/v1/llm/embeddings") => proxy_llm(ctx, &body, true),
         (Method::Post, "/api/v1/admin/users") => admin_create_user(ctx, &identity, &body),
+        (_, p) if p.starts_with("/api/v1/admin/") && p != "/api/v1/admin/workspaces" => admin_route(ctx, &identity, &p["/api/v1/admin/".len()..], &body),
         (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
         (Method::Get, "/api/v1/ingest") | (Method::Post, "/api/v1/ingest") => ingest_route(ctx, &identity, &body),
         (Method::Get, "/api/v1/file/versions") => file_versions(ctx, &identity),
@@ -492,6 +511,19 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
             error(404, "Not found")
         }
     }
+}
+
+// ── Activity ────────────────────────────────────────────────────────────
+
+/// Record an action by the signed-in user (project may be None for
+/// organization-level actions).
+pub(crate) fn activity(identity: &Identity, project_id: Option<&str>, action: &str, target: &str, detail: Value) {
+    block_on(admin::log(&identity.org.id, project_id, Some(&identity.user.id), action, target, detail));
+}
+
+/// Project id (projects or older workspaces) for a path the user can reach.
+fn project_of(identity: &Identity, config: &ServerConfig, path: &Path) -> Option<String> {
+    bridge::Ctx { identity, config }.workspace_for(path).map(|w| w.workspace.id.clone())
 }
 
 // ── Auth routes ─────────────────────────────────────────────────────────
@@ -533,6 +565,9 @@ fn login(ctx: &Ctx, body: &[u8]) -> Reply {
     match block_on(auth::login(&req.email, &req.password)) {
         Ok(Some(token)) => {
             let identity = block_on(auth::session_identity(&token)).ok().flatten();
+            if let Some(identity) = &identity {
+                activity(identity, None, "signed_in", &identity.user.email, json!({}));
+            }
             let mut response = json_reply(200, identity.as_ref().map(me).unwrap_or_else(|| json!({ "ok": true })));
             response.add_header(session_cookie(ctx, &token, 14 * 24 * 3600));
             response
@@ -571,6 +606,134 @@ fn change_password(identity: &Identity, body: &[u8]) -> Reply {
     }
     match block_on(auth::set_password(&identity.user.id, &req.new_password)) {
         Ok(()) => json_reply(200, json!({ "ok": true, "signedOut": true })),
+        Err(e) => error(400, e),
+    }
+}
+
+/// `/api/v1/invites/{token}` (GET: what it is for) and
+/// `/api/v1/invites/{token}/accept` (POST {name, password}: create the
+/// account and sign in). No session needed.
+fn invite_route(ctx: &Ctx, rest: &str, body: &[u8]) -> Reply {
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    match (&ctx.method, parts.as_slice()) {
+        (Method::Get, [token]) => match block_on(admin::invite_info(token)) {
+            Ok(Some(info)) => json_reply(200, json!({ "ok": true, "invite": info })),
+            Ok(None) => error(404, "This invitation is no longer valid. Ask your admin for a new link."),
+            Err(e) => error(503, e),
+        },
+        (Method::Post, [token, "accept"]) => {
+            #[derive(Deserialize)]
+            struct Accept {
+                #[serde(default)]
+                name: String,
+                password: String,
+            }
+            let req: Accept = match body_json(body) {
+                Ok(req) => req,
+                Err(reply) => return reply,
+            };
+            let email = match block_on(admin::invite_info(token)) {
+                Ok(Some(info)) => info["email"].as_str().unwrap_or_default().to_string(),
+                Ok(None) => return error(404, "This invitation is no longer valid. Ask your admin for a new link."),
+                Err(e) => return error(503, e),
+            };
+            let root = ctx.config.data_dir.join("workspaces").join("users");
+            match block_on(admin::accept_invite(token, &req.name, &req.password, &root)) {
+                Ok(_) => match block_on(auth::login(&email, &req.password)) {
+                    Ok(Some(session)) => {
+                        let identity = block_on(auth::session_identity(&session)).ok().flatten();
+                        let mut response = json_reply(200, identity.as_ref().map(me).unwrap_or_else(|| json!({ "ok": true })));
+                        response.add_header(session_cookie(ctx, &session, 14 * 24 * 3600));
+                        response
+                    }
+                    _ => json_reply(200, json!({ "ok": true })),
+                },
+                Err(e) => error(400, e),
+            }
+        }
+        _ => error(404, "Not found"),
+    }
+}
+
+/// Organization administration (admins only; checked in `admin.rs`).
+fn admin_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if identity.user.role != "admin" {
+        return error(403, "Only admins can do this");
+    }
+    let before = ctx.param("before").and_then(|v| v.parse::<i64>().ok());
+    let result: Result<Value, String> = match (&ctx.method, parts.as_slice()) {
+        (Method::Get, ["people"]) => block_on(admin::people(identity)).map(|p| json!({ "people": p })),
+        (Method::Patch, ["people", user_id]) => {
+            #[derive(Deserialize)]
+            struct Change {
+                #[serde(default)]
+                role: Option<String>,
+                #[serde(default)]
+                disabled: Option<bool>,
+            }
+            match body_json::<Change>(body) {
+                Ok(change) => block_on(async {
+                    if let Some(role) = change.role {
+                        admin::set_role(identity, user_id, &role).await?;
+                    }
+                    if let Some(disabled) = change.disabled {
+                        admin::set_disabled(identity, user_id, disabled).await?;
+                    }
+                    Ok::<_, String>(json!({}))
+                }),
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Post, ["people", user_id, "password"]) => {
+            #[derive(Deserialize)]
+            struct Reset {
+                password: String,
+            }
+            match body_json::<Reset>(body) {
+                Ok(req) => block_on(admin::reset_password(identity, user_id, &req.password)).map(|_| json!({})),
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Get, ["invites"]) => block_on(admin::pending_invites(identity)).map(|i| json!({ "invites": i })),
+        (Method::Post, ["invites"]) => {
+            #[derive(Deserialize)]
+            struct New {
+                email: String,
+                #[serde(default)]
+                role: String,
+            }
+            match body_json::<New>(body) {
+                Ok(req) => block_on(admin::create_invite(identity, &req.email, &req.role)).map(|invite| {
+                    let link = format!("{}/invite/{}", ctx.origin(), invite.token.clone().unwrap_or_default());
+                    json!({ "invite": invite, "link": link })
+                }),
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Delete, ["invites", id]) => block_on(admin::revoke_invite(identity, id)).map(|_| json!({})),
+        (Method::Get, ["audit"]) => block_on(admin::org_audit(&identity.org.id, 100, before)).map(|mut list| {
+            // Private projects stay private from admins: the action is shown,
+            // names and files inside projects they cannot open are not.
+            for item in list.iter_mut() {
+                let hidden = item.project_id.as_deref().is_some_and(|id| !identity.workspaces.iter().any(|w| w.workspace.id == id));
+                if hidden {
+                    item.project_name = Some("a private project".to_string());
+                    item.target = String::new();
+                    item.detail = Value::Null;
+                }
+            }
+            json!({ "activity": list })
+        }),
+        (Method::Get, ["usage"]) => block_on(admin::usage(identity)).map(|u| json!({ "usage": u })),
+        _ => return error(404, "Not found"),
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            json_reply(200, value)
+        }
+        Err(e) if e.starts_with("Only admins") => error(403, e),
         Err(e) => error(400, e),
     }
 }
@@ -648,6 +811,26 @@ fn notify_project(identity: &Identity, project_id: &str) {
     }
 }
 
+/// Record an import's result in the project's activity, as the user who
+/// queued it.
+fn log_job_result(config: &ServerConfig, job_id: &str, status: &str, error_text: Option<&str>, written: &Value) {
+    let Ok(Some(job)) = block_on(jobs::job_owner(job_id)) else { return };
+    let Ok(Some(identity)) = block_on(tenancy::identity_for_user(&job.0)) else { return };
+    let mut identity = identity;
+    if let Ok(extra) = block_on(crate::commands::projects::access_entries(&identity)) {
+        identity.workspaces.extend(extra);
+    }
+    let project = project_of(&identity, config, Path::new(&job.1));
+    let name = job.2.rsplit('/').next().unwrap_or(&job.2).to_string();
+    let pages = written.as_array().map(|a| a.len()).unwrap_or(0);
+    let action = match status {
+        "done" => "import.done",
+        "cancelled" => "import.cancelled",
+        _ => "import.failed",
+    };
+    activity(&identity, project.as_deref(), action, &name, json!({ "pages": pages, "error": error_text }));
+}
+
 /// `GET /api/v1/ingest?projectPath=…` lists the queue; `POST` enqueues or
 /// acts on it. Reading needs access to the project, changing it needs edit
 /// rights.
@@ -690,7 +873,12 @@ fn ingest_route(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
         if ctx.config.llm.is_none() {
             return error(503, "The server has no chat model configured, so it cannot build the wiki");
         }
-        block_on(jobs::enqueue(&identity.user.id, &req.project_id, &req.project_path, &req.files)).map(|ids| json!({ "ids": ids }))
+        block_on(jobs::enqueue(&identity.user.id, &req.project_id, &req.project_path, &req.files)).map(|ids| {
+            let project = project_of(identity, ctx.config, Path::new(&req.project_path));
+            let names: Vec<&str> = req.files.iter().map(|f| f.source_path.rsplit('/').next().unwrap_or(&f.source_path)).collect();
+            activity(identity, project.as_deref(), "import.queued", &names.join(", "), json!({ "files": names.len() }));
+            json!({ "ids": ids })
+        })
     } else {
         block_on(jobs::act(&req.project_path, &req.action, &req.ids, &req.sources, req.direction.as_deref()))
     };
@@ -756,6 +944,7 @@ fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
             match block_on(jobs::finish(id, &req.status, req.error.as_deref(), &req.written_files)) {
                 Ok(()) => {
                     notify_job(id);
+                    log_job_result(ctx.config, id, &req.status, req.error.as_deref(), &req.written_files);
                     json_reply(200, json!({ "ok": true }))
                 }
                 Err(e) => error(500, e),
@@ -801,6 +990,7 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
                     block_on(projects::create(identity, &req.name, &req.description, req.visibility.as_deref().unwrap_or("private"), &root))
                         .map(|p| {
                             after_write(Path::new(&p.path), &identity.user.id);
+                            activity(identity, Some(&p.id), "project.created", &p.name, json!({ "visibility": p.visibility }));
                             json!({ "project": p })
                         })
                 }
@@ -813,11 +1003,28 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
             Err(e) => Err(e),
         },
         (Method::Patch, [id]) => match body_json::<projects::ProjectUpdate>(body) {
-            Ok(change) => block_on(projects::update(identity, id, change)).map(|p| json!({ "project": p })),
+            Ok(change) => {
+                let summary = json!({ "name": change.name, "visibility": change.visibility, "description": change.description.is_some() });
+                block_on(projects::update(identity, id, change)).map(|p| {
+                    activity(identity, Some(id), "project.updated", &p.name, summary);
+                    json!({ "project": p })
+                })
+            }
             Err(reply) => return reply,
         },
-        (Method::Delete, [id]) => block_on(projects::archive(identity, id)).map(|_| json!({ "archived": id })),
+        (Method::Delete, [id]) => block_on(projects::archive(identity, id)).map(|_| {
+            activity(identity, Some(id), "project.archived", id, json!({}));
+            json!({ "archived": id })
+        }),
         (Method::Get, [id, "members"]) => block_on(projects::members(identity, id)).map(|m| json!({ "members": m })),
+        (Method::Get, [id, "activity"]) => match block_on(projects::get_for(identity, id)) {
+            Ok(Some(_)) => {
+                let before = ctx.param("before").and_then(|v| v.parse::<i64>().ok());
+                block_on(admin::project_activity(id, 50, before)).map(|a| json!({ "activity": a }))
+            }
+            Ok(None) => Err(format!("Unknown project: {id}")),
+            Err(e) => Err(e),
+        },
         (Method::Post, [id, "members"]) => {
             #[derive(Deserialize)]
             struct Add {
@@ -826,8 +1033,10 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
                 role: Option<String>,
             }
             match body_json::<Add>(body) {
-                Ok(req) => block_on(projects::add_member(identity, id, &req.email, req.role.as_deref().unwrap_or("viewer")))
-                    .map(|m| json!({ "member": m })),
+                Ok(req) => block_on(projects::add_member(identity, id, &req.email, req.role.as_deref().unwrap_or("viewer"))).map(|m| {
+                    activity(identity, Some(id), "member.added", &m.person.email, json!({ "role": m.role }));
+                    json!({ "member": m })
+                }),
                 Err(reply) => return reply,
             }
         }
@@ -837,11 +1046,18 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
                 role: String,
             }
             match body_json::<Role>(body) {
-                Ok(req) => block_on(projects::set_member_role(identity, id, user_id, &req.role)).map(|_| json!({})),
+                Ok(req) => block_on(projects::set_member_role(identity, id, user_id, &req.role)).map(|_| {
+                    activity(identity, Some(id), "member.role", user_id, json!({ "role": req.role }));
+                    json!({})
+                }),
                 Err(reply) => return reply,
             }
         }
-        (Method::Delete, [id, "members", user_id]) => block_on(projects::remove_member(identity, id, user_id)).map(|_| json!({})),
+        (Method::Delete, [id, "members", user_id]) => block_on(projects::remove_member(identity, id, user_id)).map(|_| {
+            let action = if *user_id == identity.user.id { "member.left" } else { "member.removed" };
+            activity(identity, Some(id), action, user_id, json!({}));
+            json!({})
+        }),
         _ => return error(404, "Not found"),
     };
     match result {
@@ -1016,6 +1232,11 @@ fn upload(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
     if result.is_ok() {
         if let Some(access) = bctx.workspace_for(&final_path) {
             after_write(Path::new(&access.workspace.project_path), &identity.user.id);
+            // Staging uploads (.uploads) are not interesting; files placed in a project are.
+            if !final_path.to_string_lossy().contains("/.uploads/") {
+                let name = final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                activity(identity, Some(&access.workspace.id), "file.uploaded", &name, json!({ "bytes": body.len() }));
+            }
         }
     }
     match result {
