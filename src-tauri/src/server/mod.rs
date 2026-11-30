@@ -20,6 +20,7 @@ pub(crate) mod bridge;
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
 pub(crate) mod jobs;
+pub(crate) mod storage;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,9 @@ pub struct ServerConfig {
     pub worker_token: Option<String>,
     /// URL the worker uses to reach this server (model proxy base for it).
     pub internal_url: Option<String>,
+    /// Durable file store: `gs://bucket/prefix` or `local:/path`. Unset keeps
+    /// files only on this instance's disk (single server).
+    pub storage: Option<String>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -108,6 +112,7 @@ impl ServerConfig {
             workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(16),
             worker_token: env("LLM_WIKI_WORKER_TOKEN").filter(|t| t.len() >= 24),
             internal_url: env("LLM_WIKI_INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
+            storage: env("LLM_WIKI_STORAGE"),
         })
     }
 }
@@ -121,6 +126,56 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 
 pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
     runtime().block_on(future)
+}
+
+static STORAGE: OnceLock<Option<storage::Storage>> = OnceLock::new();
+
+/// The durable store, when `LLM_WIKI_STORAGE` is set.
+pub(crate) fn durable() -> Option<&'static storage::Storage> {
+    STORAGE.get().and_then(|s| s.as_ref())
+}
+
+fn open_storage(config: &ServerConfig) -> Result<Option<storage::Storage>, String> {
+    let Some(spec) = config.storage.as_deref() else { return Ok(None) };
+    let store: Box<dyn storage::ObjectStore> = if let Some(rest) = spec.strip_prefix("gs://") {
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        if bucket.is_empty() {
+            return Err("LLM_WIKI_STORAGE=gs:// needs a bucket name".into());
+        }
+        Box::new(storage::GcsStore::new(bucket, prefix))
+    } else if let Some(dir) = spec.strip_prefix("local:") {
+        Box::new(storage::LocalStore { root: PathBuf::from(dir) })
+    } else {
+        return Err(format!("LLM_WIKI_STORAGE must be gs://bucket[/prefix] or local:/path, got {spec}"));
+    };
+    let data_dir = config.data_dir.canonicalize().unwrap_or_else(|_| config.data_dir.clone());
+    Ok(Some(storage::Storage::new(store, data_dir)))
+}
+
+/// Make this instance's copy of a project current (adopting it into the
+/// store the first time). Storage problems are logged, never fatal.
+pub(crate) fn before_project(root: &Path, user: &str) {
+    let Some(st) = durable() else { return };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if let Err(e) = block_on(st.adopt(&root, user)) {
+        eprintln!("[storage] adopt {} failed: {e}", root.display());
+    }
+    if let Err(e) = block_on(st.pull(&root)) {
+        eprintln!("[storage] pull {} failed: {e}", root.display());
+    }
+}
+
+/// Upload whatever changed in a project after a write. Rescans the project
+/// (cheap: unchanged files are recognised by size and time), so a failed
+/// upload is retried by the next write.
+pub(crate) fn after_write(root: &Path, user: &str) {
+    let Some(st) = durable() else { return };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    match block_on(st.sync_up(&root, &[root.clone()], user)) {
+        Ok(n) if n > 0 => eprintln!("[storage] {} file(s) saved from {}", n, root.display()),
+        Ok(_) => {}
+        Err(e) => eprintln!("[storage] saving {} failed (will retry on the next change): {e}", root.display()),
+    }
 }
 
 pub(crate) struct Agents {
@@ -138,6 +193,18 @@ pub(crate) fn agents() -> &'static Agents {
 pub fn run() -> Result<(), String> {
     let config = Arc::new(ServerConfig::from_env()?);
     std::fs::create_dir_all(&config.data_dir).map_err(|e| format!("data folder {}: {e}", config.data_dir.display()))?;
+    let opened = open_storage(&config)?;
+    if let Some(st) = &opened {
+        eprintln!("[server] durable files in {}", st.store.describe());
+    }
+    let shared = opened.is_some();
+    let _ = STORAGE.set(opened);
+    // Several instances share files through the store; their live events
+    // travel through Postgres too.
+    if shared {
+        events::start_bus(&config.database_url);
+        eprintln!("[server] multi-instance events on (Postgres LISTEN/NOTIFY)");
+    }
     crate::commands::source_index::set_active_config(Some(crate::commands::source_index::SourceIndexConfig {
         enabled: true,
         postgres_url: config.database_url.clone(),
@@ -378,7 +445,17 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
                 Err(reply) => return reply,
             };
             let bctx = bridge::Ctx { identity: &identity, config: ctx.config };
-            match bridge::dispatch(&bctx, &call.command, &call.args) {
+            let roots = bctx.project_roots_in(&call.args);
+            for root in &roots {
+                before_project(root, &identity.user.id);
+            }
+            let result = bridge::dispatch(&bctx, &call.command, &call.args);
+            if result.is_ok() && bridge::changes_files(&call.command) {
+                for root in &roots {
+                    after_write(root, &identity.user.id);
+                }
+            }
+            match result {
                 Ok(result) => json_reply(200, json!({ "ok": true, "result": result })),
                 Err(e) => json_reply(200, json!({ "ok": false, "error": e })),
             }
@@ -400,6 +477,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/admin/users") => admin_create_user(ctx, &identity, &body),
         (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
         (Method::Get, "/api/v1/ingest") | (Method::Post, "/api/v1/ingest") => ingest_route(ctx, &identity, &body),
+        (Method::Get, "/api/v1/file/versions") => file_versions(ctx, &identity),
         (Method::Get, "/api/v1/org/people") => match block_on(crate::commands::projects::org_people(&identity)) {
             Ok(people) => json_reply(200, json!({ "ok": true, "people": people })),
             Err(e) => error(500, e),
@@ -721,7 +799,10 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
                 Ok(req) => {
                     let root = ctx.config.data_dir.join("workspaces").join("projects");
                     block_on(projects::create(identity, &req.name, &req.description, req.visibility.as_deref().unwrap_or("private"), &root))
-                        .map(|p| json!({ "project": p }))
+                        .map(|p| {
+                            after_write(Path::new(&p.path), &identity.user.id);
+                            json!({ "project": p })
+                        })
                 }
                 Err(reply) => return reply,
             }
@@ -833,21 +914,61 @@ fn store_file(config: &ServerConfig, user_id: &str, name: &str) -> Option<PathBu
     safe.then(|| config.data_dir.join("settings").join(user_id).join(name))
 }
 
+/// Per-user settings live in Postgres so every server instance sees them.
+/// A settings file from before is imported on first read.
+async fn settings_get(user_id: &str, name: &str, legacy: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    let client = tenancy::schema_ready().await?;
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS llmwiki_user_settings (user_id text NOT NULL REFERENCES llmwiki_users(id) ON DELETE CASCADE, \
+             name text NOT NULL, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (user_id, name))",
+        )
+        .await
+        .map_err(|e| format!("settings table: {e}"))?;
+    let row = client
+        .query_opt("SELECT data FROM llmwiki_user_settings WHERE user_id = $1 AND name = $2", &[&user_id, &name])
+        .await
+        .map_err(|e| format!("settings read: {e}"))?;
+    let raw = match row {
+        Some(row) => row.get::<_, String>(0),
+        None => match std::fs::read_to_string(legacy) {
+            Ok(raw) => {
+                settings_put(user_id, name, &raw).await?;
+                raw
+            }
+            Err(_) => return Ok(Default::default()),
+        },
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+async fn settings_put(user_id: &str, name: &str, data: &str) -> Result<(), String> {
+    let client = tenancy::schema_ready().await?;
+    client
+        .execute(
+            "INSERT INTO llmwiki_user_settings (user_id, name, data) VALUES ($1, $2, $3) \
+             ON CONFLICT (user_id, name) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+            &[&user_id, &name, &data],
+        )
+        .await
+        .map_err(|e| format!("settings write: {e}"))?;
+    Ok(())
+}
+
 fn store(ctx: &Ctx, identity: &Identity, name: &str, body: &[u8]) -> Reply {
-    let Some(file) = store_file(ctx.config, &identity.user.id, name) else {
+    let Some(legacy) = store_file(ctx.config, &identity.user.id, name) else {
         return error(400, "Invalid settings name");
     };
     match ctx.method {
-        Method::Get => {
-            let mut data: serde_json::Map<String, Value> = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
-            if name == "app-state.json" {
-                data.extend(managed_settings(ctx));
+        Method::Get => match block_on(settings_get(&identity.user.id, name, &legacy)) {
+            Ok(mut data) => {
+                if name == "app-state.json" {
+                    data.extend(managed_settings(ctx));
+                }
+                json_reply(200, json!({ "ok": true, "data": data }))
             }
-            json_reply(200, json!({ "ok": true, "data": data }))
-        }
+            Err(e) => error(500, e),
+        },
         Method::Put => {
             let mut data: serde_json::Map<String, Value> = match body_json(body) {
                 Ok(data) => data,
@@ -858,9 +979,7 @@ fn store(ctx: &Ctx, identity: &Identity, name: &str, body: &[u8]) -> Reply {
                     data.remove(*key);
                 }
             }
-            let write = std::fs::create_dir_all(file.parent().unwrap())
-                .and_then(|_| std::fs::write(&file, Value::Object(data).to_string()));
-            match write {
+            match block_on(settings_put(&identity.user.id, name, &Value::Object(data).to_string())) {
                 Ok(()) => json_reply(200, json!({ "ok": true })),
                 Err(e) => error(500, format!("Could not save settings: {e}")),
             }
@@ -894,6 +1013,11 @@ fn upload(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
         n += 1;
     }
     let result = std::fs::create_dir_all(Path::new(&dir)).and_then(|_| std::fs::write(&final_path, body));
+    if result.is_ok() {
+        if let Some(access) = bctx.workspace_for(&final_path) {
+            after_write(Path::new(&access.workspace.project_path), &identity.user.id);
+        }
+    }
     match result {
         Ok(()) => json_reply(200, json!({ "ok": true, "path": final_path.to_string_lossy(), "bytes": body.len() })),
         Err(e) => error(500, format!("Upload failed: {e}")),
@@ -929,6 +1053,9 @@ fn file(ctx: &Ctx, identity: &Identity) -> Reply {
     if let Err(e) = bctx.check_path(&path, false) {
         return error(403, e);
     }
+    if let Some(access) = bctx.workspace_for(Path::new(&path)) {
+        before_project(Path::new(&access.workspace.project_path), &identity.user.id);
+    }
     match std::fs::read(&path) {
         Ok(bytes) => {
             let kind = content_type(Path::new(&path));
@@ -940,6 +1067,38 @@ fn file(ctx: &Ctx, identity: &Identity) -> Reply {
             reply(200, bytes, kind, extra)
         }
         Err(_) => error(404, "File not found"),
+    }
+}
+
+/// Version history of a project file (durable storage only):
+/// `?path=…` lists versions; `?path=…&version=N` returns that version's bytes.
+fn file_versions(ctx: &Ctx, identity: &Identity) -> Reply {
+    let Some(st) = durable() else { return error(404, "File history needs durable storage (LLM_WIKI_STORAGE)") };
+    let Some(path) = ctx.param("path") else { return error(400, "path is required") };
+    let bctx = bridge::Ctx { identity, config: ctx.config };
+    if let Err(e) = bctx.check_path(&path, false) {
+        return error(403, e);
+    }
+    let Some(access) = bctx.workspace_for(Path::new(&path)) else { return error(403, "No access") };
+    let root = PathBuf::from(&access.workspace.project_path);
+    let root = root.canonicalize().unwrap_or(root);
+    let abs = Path::new(&path);
+    let Ok(rel) = abs.strip_prefix(&access.workspace.project_path) else { return error(400, "Path outside its project") };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    match ctx.param("version").and_then(|v| v.parse::<i32>().ok()) {
+        Some(version) => match block_on(st.version_bytes(&root, &rel, version)) {
+            Ok(bytes) => reply(
+                200,
+                bytes,
+                content_type(abs),
+                vec![Header::from_bytes("Content-Security-Policy", "sandbox; default-src 'none'").unwrap(), Header::from_bytes("Content-Disposition", "attachment").unwrap()],
+            ),
+            Err(e) => error(404, e),
+        },
+        None => match block_on(st.versions(&root, &rel)) {
+            Ok(versions) => json_reply(200, json!({ "ok": true, "path": path, "versions": versions })),
+            Err(e) => error(500, e),
+        },
     }
 }
 

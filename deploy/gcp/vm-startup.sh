@@ -34,6 +34,7 @@ secret llm-wiki-db-password > /srv/llm-wiki/secrets/db_password
   echo "LLM_WIKI_EMBEDDING=$(secret llm-wiki-embedding)"
   echo "LLM_WIKI_WORKER_TOKEN=$(secret llm-wiki-worker-token)"
   echo "LLM_WIKI_INTERNAL_URL=http://server:8080"
+  echo "LLM_WIKI_STORAGE=gs://$(meta backup-bucket)/store"
 } > /srv/llm-wiki/secrets/server.env
 echo "LLM_WIKI_WORKER_TOKEN=$(secret llm-wiki-worker-token)" > /srv/llm-wiki/secrets/worker.env
 chmod 600 /srv/llm-wiki/secrets/*

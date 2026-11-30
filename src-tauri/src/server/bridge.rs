@@ -161,6 +161,54 @@ fn read_project_id(dir: &Path) -> Option<String> {
     serde_json::from_str::<Value>(&raw).ok()?.get("id")?.as_str().map(str::to_string)
 }
 
+impl<'a> Ctx<'a> {
+    /// Project folders a command's arguments point into (absolute path
+    /// values, and project ids), so the server can sync them.
+    pub fn project_roots_in(&self, args: &Value) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut add = |root: &str| {
+            let root = PathBuf::from(root);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        };
+        let mut visit = vec![args];
+        while let Some(value) = visit.pop() {
+            match value {
+                Value::String(s) if s.starts_with('/') => {
+                    if let Some(access) = self.workspace_for(Path::new(s)) {
+                        add(&access.workspace.project_path);
+                    }
+                }
+                Value::Array(items) => visit.extend(items.iter()),
+                Value::Object(map) => {
+                    if let Some(Value::String(id)) = map.get("projectId") {
+                        if let Ok(path) = self.project_by_id(id) {
+                            if let Some(access) = self.workspace_for(Path::new(&path)) {
+                                add(&access.workspace.project_path);
+                            }
+                        }
+                    }
+                    visit.extend(map.values());
+                }
+                _ => {}
+            }
+        }
+        roots
+    }
+}
+
+/// Commands after which project files may have changed.
+pub(crate) fn changes_files(command: &str) -> bool {
+    super::bridge_generated::WRITE_COMMANDS.contains(&command)
+        || matches!(
+            command,
+            "write_file" | "write_file_atomic" | "write_file_base64" | "delete_file" | "create_directory" | "copy_file" | "copy_directory"
+                | "create_project" | "agent_start_turn" | "agent_start_turn_stream" | "kg_build_source" | "source_index_images"
+                | "rescan_project_files" | "retry_file_change_task" | "preprocess_file"
+        )
+}
+
 const DESKTOP_ONLY: &[&str] = &[
     "claude_cli_spawn", "claude_cli_kill", "codex_cli_spawn", "codex_cli_kill", "open_project_folder",
     "open_path_in_project", "mcp_server_entry_path", "set_close_behavior", "anytxt_search",

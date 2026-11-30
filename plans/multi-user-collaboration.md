@@ -68,3 +68,36 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 **Known gaps:**
 - Viewers still see Pause and Cancel buttons; the server refuses those actions for them.
 - Each job uses the queuing user's settings (output language and so on); there are no per-project model settings yet.
+
+## Phase 3 status (2026-11-30): built and tested locally
+
+**Storage** (`src-tauri/src/server/storage.rs`):
+- Durable files live in an object store, content-addressed by SHA-256: Cloud Storage via `gs://bucket/prefix` or a folder via `local:/path`.
+- A Postgres manifest (`llmwiki_files`, `llmwiki_file_versions`, `llmwiki_file_roots`) records each file's current version and its full history, with authors.
+- Durable means raw sources, wiki pages, figures, `schema.md`, `purpose.md` and the project id. Derived data (`.llm-wiki/…`, `.cache`, uploads in progress) is rebuilt locally.
+
+**Sync:**
+- Before a command touches a project, the instance pulls changes since its last sequence number.
+- After a command that writes, it uploads whatever changed. Unchanged files are recognised by size and time, so a missed upload is retried on the next write.
+- A project the store has never seen is adopted once.
+
+**Also moved off the instance:**
+- Per-user settings, into `llmwiki_user_settings` in Postgres.
+- Live events, through Postgres `LISTEN/NOTIFY` (`llmwiki_events`), when storage is on.
+
+**History API:** `GET /api/v1/file/versions?path=…` lists versions, and adding `&version=N` returns that version's bytes.
+
+**Verified:**
+- An empty disk restored all 52 wiki pages across 8 projects byte-for-byte identical, and settings were intact.
+- With two instances sharing a database and store, an event raised on instance A reached a user long-polling instance B within about a second.
+- Page edits become versions, and old versions can be read back.
+
+**Configuration:**
+- `LLM_WIKI_STORAGE`.
+- On Google Cloud, `deploy/gcp` sets `gs://<project>-llm-wiki/store`; the VM's service account already has access to the bucket.
+
+**Known gaps:**
+- Concurrent edits of the same page are last-write-wins; both versions are kept in history. There is no conflict prompt yet.
+- The LanceDB wiki-embedding store (`.llm-wiki/…`) is per instance and is rebuilt by re-embedding. The source passage index in Postgres is shared.
+- Agent chat sessions are kept per instance. The browser sends the conversation history with each turn, so this only affects resuming after a switch.
+- There is no history browser in the UI yet.

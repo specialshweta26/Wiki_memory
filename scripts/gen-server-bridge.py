@@ -127,6 +127,8 @@ for name, mod, is_async, params, is_result in cmds:
         if SUSPECT.search(pname) and pname not in PATH_PARAMS and "String" in ptype:
             print(f"WARNING unguarded path-like parameter: {name}({pname}: {ptype})")
 out += ["        _ => return None,", "    })", "}", "",
+        "/// Commands in this table that change project files.",
+        "pub(crate) const WRITE_COMMANDS: &[&str] = &[" + ", ".join(f'"{c[0]}"' for c in cmds if c[0] in WRITE) + "];", "",
         f"/// Commands handled by this table ({len(cmds)}).",
         "pub(crate) const COMMANDS: &[&str] = &[" + ", ".join(f'"{c[0]}"' for c in cmds) + "];", ""]
 open(OUT, "w").write("\n".join(out))
