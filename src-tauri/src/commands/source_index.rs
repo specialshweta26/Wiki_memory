@@ -1925,6 +1925,37 @@ async fn rerank_hits(
     }
 }
 
+/// Weight of the knowledge-graph leg in fusion, and whether it applies
+/// only when the question names an entity the graph knows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GraphLeg {
+    pub weight: f64,
+    pub require_entities: bool,
+}
+
+/// Measured on evals/tutor-retrieval.json (20 questions, live Tutor index):
+/// weight 1.0 → recall@1 0.65, MRR 0.767; 0.1 → 0.70, 0.812; 0 → 0.75,
+/// 0.838. Vector and keyword search already find the passages graph facts
+/// cite, so a full-weight graph leg mostly displaces better matches. A small
+/// weight keeps it as a source of extra candidates for multi-hop questions.
+pub(crate) const GRAPH_LEG: GraphLeg = GraphLeg { weight: 0.1, require_entities: false };
+
+fn graph_leg_cell() -> &'static std::sync::Mutex<GraphLeg> {
+    static CELL: OnceLock<std::sync::Mutex<GraphLeg>> = OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(GRAPH_LEG))
+}
+
+fn graph_leg() -> GraphLeg {
+    graph_leg_cell().lock().map(|g| *g).unwrap_or(GRAPH_LEG)
+}
+
+#[cfg(test)]
+pub(crate) fn set_graph_leg(leg: GraphLeg) {
+    if let Ok(mut g) = graph_leg_cell().lock() {
+        *g = leg;
+    }
+}
+
 /// Spans per document before other documents get a turn.
 const MAX_SPANS_PER_SOURCE_FIRST: usize = 4;
 
@@ -2101,8 +2132,11 @@ pub async fn hybrid_search(
         }
     };
     if let Some(graph) = graph.as_ref() {
-        for (rank, (source_path, chunk_index, _)) in graph.chunks.iter().take(candidate_limit as usize).enumerate() {
-            *fused.entry((source_path.clone(), *chunk_index)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        let leg = graph_leg();
+        if !leg.require_entities || !graph.entities.is_empty() {
+            for (rank, (source_path, chunk_index, _)) in graph.chunks.iter().take(candidate_limit as usize).enumerate() {
+                *fused.entry((source_path.clone(), *chunk_index)).or_default() += leg.weight / (RRF_K + rank as f64 + 1.0);
+            }
         }
     }
     if fused.is_empty() {
@@ -3224,6 +3258,58 @@ pub(crate) mod tests {
         client.execute("DELETE FROM llmwiki_source_chunks WHERE project_key = $1", &[&key]).await.unwrap();
         client.execute("DELETE FROM llmwiki_source_documents WHERE project_key = $1", &[&key]).await.unwrap();
         let _ = std::fs::remove_dir_all(root);
+        set_active_config(None);
+    }
+
+    /// Compare graph-leg modes on an existing index (read-only):
+    /// LLM_WIKI_TEST_PG_URL=… LLM_WIKI_EVAL_LIVE_PROJECT=/path LLM_WIKI_EVAL_CASES=… LLM_WIKI_EVAL_STORE=… \
+    /// cargo test --lib graph_leg_modes_on_live_index -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn graph_leg_modes_on_live_index() {
+        let (Ok(url), Ok(project), Ok(cases), Ok(store)) = (
+            std::env::var("LLM_WIKI_TEST_PG_URL"),
+            std::env::var("LLM_WIKI_EVAL_LIVE_PROJECT"),
+            std::env::var("LLM_WIKI_EVAL_CASES"),
+            std::env::var("LLM_WIKI_EVAL_STORE"),
+        ) else {
+            return;
+        };
+        let embedding = read_embedding_from_store(Path::new(&store)).expect("embedding config in store");
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let suite: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cases).unwrap()).unwrap();
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new() };
+        let legs = [
+            GraphLeg { weight: 1.0, require_entities: false },
+            GraphLeg { weight: 0.0, require_entities: false },
+            GraphLeg { weight: 0.1, require_entities: false },
+            GraphLeg { weight: 0.2, require_entities: false },
+            GraphLeg { weight: 0.3, require_entities: false },
+            GraphLeg { weight: 1.0, require_entities: true },
+            GraphLeg { weight: 0.3, require_entities: true },
+        ];
+        for mode in legs {
+            set_graph_leg(mode);
+            let mut ranks: Vec<Option<usize>> = Vec::new();
+            let mut line = String::new();
+            for case in suite["cases"].as_array().unwrap() {
+                let q = case["q"].as_str().unwrap();
+                let results = hybrid_search(&project, q, Some(&embedding), &options).await.unwrap().unwrap_or_default();
+                let passages: Vec<_> = results.iter().filter(|r| !r.title.starts_with("Knowledge graph")).collect();
+                let rank = passages.iter().position(|r| {
+                    norm(&format!("{} {}", r.path, r.title)).contains(&norm(case["source"].as_str().unwrap()))
+                        && norm(r.snippet.as_deref().unwrap_or("")).contains(&norm(case["text"].as_str().unwrap()))
+                });
+                line.push_str(&match rank { Some(0) => "✓ ".to_string(), Some(i) => format!("{} ", i + 1), None => "✗ ".to_string() });
+                ranks.push(rank.map(|i| i + 1));
+            }
+            let n = ranks.len() as f64;
+            let recall = |k: usize| ranks.iter().filter(|r| r.is_some_and(|r| r <= k)).count() as f64 / n;
+            let mrr = ranks.iter().map(|r| r.map(|r| 1.0 / r as f64).unwrap_or(0.0)).sum::<f64>() / n;
+            println!("w={} ent={}: @1 {:.2} @3 {:.2} @5 {:.2} @10 {:.2} MRR {:.3}   {line}", mode.weight, mode.require_entities, recall(1), recall(3), recall(5), recall(10), mrr);
+        }
+        set_graph_leg(GRAPH_LEG);
         set_active_config(None);
     }
 
