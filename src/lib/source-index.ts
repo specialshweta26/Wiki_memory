@@ -19,6 +19,19 @@ export interface SourceIndexConfig {
   knowledgeGraph?: boolean
   /** Describe figures with a vision model and index them as passages. */
   images?: boolean
+  /** Optional hosted reranker over the fused search candidates. */
+  reranker?: RerankerConfig | null
+}
+
+export type RerankerProvider = "cohere" | "jina" | "voyage" | "custom"
+
+export interface RerankerConfig {
+  enabled: boolean
+  provider: RerankerProvider
+  model?: string
+  apiKey: string
+  /** Required for "custom"; otherwise overrides the provider default. */
+  endpoint?: string
 }
 
 export interface KnowledgeGraphStatus {

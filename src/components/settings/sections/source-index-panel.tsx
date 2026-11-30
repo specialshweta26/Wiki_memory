@@ -15,6 +15,7 @@ import {
   saveSourceIndexConfig,
   testSourceIndexConnection,
   type KnowledgeGraphStatus,
+  type RerankerProvider,
   type SourceIndexConfig,
   type SourceRevision,
   type SourceIndexStatus,
@@ -92,7 +93,8 @@ export function SourceIndexPanel() {
     saved.enabled !== config.enabled ||
     saved.postgresUrl !== config.postgresUrl ||
     Boolean(saved.knowledgeGraph) !== Boolean(config.knowledgeGraph) ||
-    Boolean(saved.images) !== Boolean(config.images)
+    Boolean(saved.images) !== Boolean(config.images) ||
+    JSON.stringify(saved.reranker ?? null) !== JSON.stringify(config.reranker ?? null)
 
   async function run<T>(kind: "save" | "test" | "index", action: () => Promise<T>, done: (value: T) => Message) {
     setBusy(kind)
@@ -223,6 +225,57 @@ export function SourceIndexPanel() {
             />
             {t("settings.sections.embedding.kgImages")}
           </label>
+          <div className="space-y-1.5 border-t pt-2">
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                checked={Boolean(config.reranker?.enabled)}
+                onChange={(e) =>
+                  setConfig((c) => ({
+                    ...c,
+                    reranker: { provider: "cohere", apiKey: "", ...c.reranker, enabled: e.target.checked },
+                  }))
+                }
+              />
+              {t("settings.sections.embedding.rerankTitle")}
+            </label>
+            <p className="text-xs text-muted-foreground">{t("settings.sections.embedding.rerankHint")}</p>
+            {config.reranker?.enabled && (
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  className="h-8 rounded-md border bg-background px-2 text-xs"
+                  value={config.reranker.provider}
+                  onChange={(e) =>
+                    setConfig((c) => ({ ...c, reranker: { ...c.reranker!, provider: e.target.value as RerankerProvider } }))
+                  }
+                >
+                  <option value="cohere">Cohere</option>
+                  <option value="jina">Jina</option>
+                  <option value="voyage">Voyage</option>
+                  <option value="custom">{t("settings.sections.embedding.rerankCustom")}</option>
+                </select>
+                <Input
+                  className="h-8 text-xs"
+                  placeholder={t("settings.sections.embedding.rerankModel")}
+                  value={config.reranker.model ?? ""}
+                  onChange={(e) => setConfig((c) => ({ ...c, reranker: { ...c.reranker!, model: e.target.value } }))}
+                />
+                <Input
+                  className="h-8 text-xs"
+                  type="password"
+                  placeholder={t("settings.sections.embedding.rerankKey")}
+                  value={config.reranker.apiKey}
+                  onChange={(e) => setConfig((c) => ({ ...c, reranker: { ...c.reranker!, apiKey: e.target.value } }))}
+                />
+                <Input
+                  className="h-8 text-xs"
+                  placeholder={t("settings.sections.embedding.rerankEndpoint")}
+                  value={config.reranker.endpoint ?? ""}
+                  onChange={(e) => setConfig((c) => ({ ...c, reranker: { ...c.reranker!, endpoint: e.target.value } }))}
+                />
+              </div>
+            )}
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"

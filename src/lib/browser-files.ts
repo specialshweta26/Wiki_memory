@@ -79,6 +79,12 @@ export async function browserList(
   return listChildren(dir, path.replace(/\/+$/, ""), includeHidden, maxDepth)
 }
 
+/** File System Access API members that TypeScript's DOM types do not declare yet. */
+type BrowsableDirectory = FileSystemDirectoryHandle & {
+  entries(): AsyncIterableIterator<[string, FileSystemDirectoryHandle | FileSystemFileHandle]>
+  requestPermission(descriptor: { mode: "read" | "readwrite" }): Promise<PermissionState>
+}
+
 async function listChildren(
   dir: FileSystemDirectoryHandle,
   dirPath: string,
@@ -86,7 +92,7 @@ async function listChildren(
   depth: number,
 ): Promise<FileNode[]> {
   const nodes: FileNode[] = []
-  for await (const [name, handle] of dir.entries()) {
+  for await (const [name, handle] of (dir as BrowsableDirectory).entries()) {
     if (!includeHidden && name.startsWith(".")) continue
     const childPath = `${dirPath}/${name}`
     if (handle.kind === "directory") {
@@ -112,7 +118,7 @@ async function fileHandle(path: string, create: boolean): Promise<FileSystemFile
   return resolved
 }
 
-async function resolve(path: string, create: boolean): Promise<FileSystemHandle> {
+async function resolve(path: string, create: boolean): Promise<FileSystemDirectoryHandle | FileSystemFileHandle> {
   const { root, parts } = await rootHandle(path)
   if (parts.length === 0) return root
   let current: FileSystemDirectoryHandle = root
@@ -146,7 +152,7 @@ async function rootHandle(path: string): Promise<{ root: FileSystemDirectoryHand
     root = await loadHandle(id)
     memory.set(id, root)
   }
-  const permission = await root.requestPermission({ mode: "readwrite" })
+  const permission = await (root as BrowsableDirectory).requestPermission({ mode: "readwrite" })
   if (permission !== "granted") throw new Error("Folder permission was not granted")
   return { root, parts: parts.slice(1) }
 }

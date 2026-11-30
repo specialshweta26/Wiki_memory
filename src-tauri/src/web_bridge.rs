@@ -53,6 +53,30 @@ fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Value, String
             let args: PathArgs = parse(&args)?;
             to_json(crate::commands::file_sync::get_file_change_queue(args.project_path)?)
         }
+        "memory_list" => {
+            let args: MemoryListArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_list(args.project_path, args.include_replaced))?)
+        }
+        "memory_add" => {
+            let args: MemoryAddArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_add(args.project_path, args.content, args.kind))?)
+        }
+        "memory_update" => {
+            let args: MemoryUpdateArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_update(args.project_path, args.id, args.content))?)
+        }
+        "memory_delete" => {
+            let args: MemoryIdArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_delete(args.project_path, args.id))?)
+        }
+        "memory_delete_all" => {
+            let args: PathArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_delete_all(args.project_path))?)
+        }
+        "memory_history_cmd" => {
+            let args: MemoryIdArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory::memory_history_cmd(args.project_path, args.id))?)
+        }
         "source_index_status" => {
             let args: IndexStatusArgs = parse(&args)?;
             let result = block_on(crate::commands::source_index::source_index_status(
@@ -251,4 +275,34 @@ struct AgentArgs {
     project_path: Option<String>,
     request: crate::agent::AgentChatRequest,
     llm_config: Option<crate::agent::provider::LlmConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryListArgs {
+    project_path: String,
+    include_replaced: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryAddArgs {
+    project_path: String,
+    content: String,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryUpdateArgs {
+    project_path: String,
+    id: i64,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryIdArgs {
+    project_path: String,
+    id: i64,
 }

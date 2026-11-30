@@ -272,6 +272,38 @@ export class LlmWikiApiClient {
     return this.request(`/projects/${encodeURIComponent(projectId)}/sources/history${query}`)
   }
 
+  async addMemory(
+    projectId = "current",
+    input: { content?: string; messages?: Array<{ role: string; content: string }>; infer?: boolean; kind?: string; userId?: string; agentId?: string; runId?: string; expiresAt?: string },
+  ): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories`, { method: "POST", body: input })
+  }
+
+  async searchMemories(projectId = "current", query: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/search`, { method: "POST", body: { query, ...scope } })
+  }
+
+  async listMemories(projectId = "current", scope: { userId?: string; agentId?: string; runId?: string; limit?: number; includeReplaced?: boolean } = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(scope)) {
+      if (value !== undefined && value !== "") params.set(key, String(value))
+    }
+    const query = params.toString()
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories${query ? `?${query}` : ""}`)
+  }
+
+  async memoryHistory(projectId = "current", memoryId: number): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}/history`)
+  }
+
+  async updateMemory(projectId = "current", memoryId: number, content: string): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}`, { method: "PATCH", body: { content } })
+  }
+
+  async deleteMemory(projectId = "current", memoryId: number): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}`, { method: "DELETE" })
+  }
+
   async knowledgeGraph(projectId = "current", action: "status" | "build" | "search", options: { query?: string; force?: boolean; maxFacts?: number } = {}): Promise<Record<string, unknown>> {
     const base = `/projects/${encodeURIComponent(projectId)}/kg`
     if (action === "status") return this.request(base)
@@ -437,7 +469,7 @@ export class LlmWikiApiClient {
     }
   }
 
-  private async request(path: string, options: { method?: "GET" | "POST"; body?: unknown; auth?: boolean } = {}): Promise<Record<string, unknown>> {
+  private async request(path: string, options: { method?: "GET" | "POST" | "PATCH" | "DELETE"; body?: unknown; auth?: boolean } = {}): Promise<Record<string, unknown>> {
     const url = `${this.baseUrl}${apiPath(path)}`
     const headers: Record<string, string> = { Accept: "application/json" }
     if (options.auth !== false && this.token?.trim()) {

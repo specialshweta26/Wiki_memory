@@ -91,6 +91,10 @@ pub struct AgentChatRequest {
     pub message: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Whose memories apply (API and hosted callers). Empty: the project's
+    /// shared memories on this computer.
+    #[serde(default)]
+    pub user_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
@@ -149,6 +153,7 @@ impl Default for AgentChatRequest {
         Self {
             message: String::new(),
             session_id: None,
+            user_id: None,
             run_id: None,
             mode: AgentMode::default(),
             retrieval_mode: AgentRetrievalMode::default(),

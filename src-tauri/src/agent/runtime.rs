@@ -1159,10 +1159,13 @@ impl AgentRuntime {
             }
         }
         let retrieval_summary = retrieval_parts.join("\n\n");
-        let project_context = project_context_for_retrieval_mode(
-            load_project_context(&self.project_path),
-            request.retrieval_mode,
-        );
+        let project_context = self
+            .with_memory(
+                project_context_for_retrieval_mode(load_project_context(&self.project_path), request.retrieval_mode),
+                &request,
+                message,
+            )
+            .await;
         let explicit_files =
             load_explicit_context_files(&self.project_path, &request.context_files).await;
         let built_context = fit_context_to_model(
@@ -1297,6 +1300,44 @@ impl AgentRuntime {
 }
 
 impl AgentRuntime {
+    /// Add the user's memories to the prompt context, and store an explicit
+    /// "remember …" request first. Memory needs the source index (Postgres);
+    /// any memory error leaves the turn unchanged.
+    async fn with_memory(
+        &self,
+        mut project: super::context::ProjectContext,
+        request: &AgentChatRequest,
+        message: &str,
+    ) -> super::context::ProjectContext {
+        use crate::commands::memory;
+        if crate::commands::source_index::active_config().is_none() {
+            return project;
+        }
+        let scope = memory::MemoryScope {
+            user_id: request.user_id.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(statement) = memory::explicit_memory_request(message) {
+            let input = memory::NewMemory {
+                kind: Some(memory::explicit_kind(&statement).to_string()),
+                content: statement,
+                origin: Some("user_stated".to_string()),
+                scope: scope.clone(),
+                quote: message.chars().take(300).collect(),
+                session_id: request.session_id.clone().unwrap_or_default(),
+                ..Default::default()
+            };
+            if let Err(err) = memory::add_memory(&self.project_path, input, self.embedding_config.as_ref()).await {
+                eprintln!("[Memory] remember failed: {err}");
+            }
+        }
+        match memory::context_memories(&self.project_path, message, &scope, self.embedding_config.as_ref()).await {
+            Ok(memories) => project.memory = memory::memory_prompt_block(&memories),
+            Err(err) => eprintln!("[Memory] recall skipped: {err}"),
+        }
+        project
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_agent_loop(
         &self,
@@ -1320,10 +1361,13 @@ impl AgentRuntime {
             .ok_or_else(|| "Backend Agent LLM is not configured".to_string())?;
         let client = LlmClient::new(config.clone())?
             .structured_task_config(agent_structured_max_tokens(!skills.is_empty()));
-        let project_context = project_context_for_retrieval_mode(
-            load_project_context(&self.project_path),
-            request.retrieval_mode,
-        );
+        let project_context = self
+            .with_memory(
+                project_context_for_retrieval_mode(load_project_context(&self.project_path), request.retrieval_mode),
+                request,
+                message,
+            )
+            .await;
         let explicit_files =
             load_explicit_context_files(&self.project_path, &request.context_files).await;
         if !request.context_files.is_empty() {
@@ -5099,6 +5143,7 @@ mod tests {
             overview: Some("generated overview evidence".to_string()),
             schema: Some("domain schema evidence".to_string()),
             agent_workspace: "/project/agent-workspace".to_string(),
+            memory: None,
         };
 
         let faithful =

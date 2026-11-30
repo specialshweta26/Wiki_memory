@@ -1,0 +1,20 @@
+{
+  "description": "Retrieval checks for the Tutor project. A case passes at rank k when the k-th passage comes from `source` and contains `text`.",
+  "project": "/Users/gaurav/Desktop/Guru-Gyan/Tutor",
+  "cases": [
+    { "q": "Who defeated Harsha in the south?", "source": "History of India", "text": "Pulakeshin II" },
+    { "q": "What did Asoka do after the Kalinga war?", "source": "History of India", "text": "conquest of dharma" },
+    { "q": "Name important sites of the Indus Valley civilization", "source": "History of India", "text": "Lothal" },
+    { "q": "Why did the Indus Valley civilization decline?", "source": "History of India", "text": "natural calamities" },
+    { "q": "Which university was a centre of Buddhist learning alongside Nalanda?", "source": "History of India", "text": "Vikramasila" },
+    { "q": "What is the one-time platform setup cost in the MSA?", "source": "MSA", "text": "15,000" },
+    { "q": "How is Confidential Information defined in the MSA?", "source": "MSA", "text": "Confidential Information" },
+    { "q": "When does the MSA term start and end?", "source": "MSA", "text": "13 September 2027" },
+    { "q": "How long does the non-solicitation obligation last after the term?", "source": "MSA", "text": "1 (one) year after the Term" },
+    { "q": "What is the free shipping threshold now?", "source": "Northstar_Wiki_Knowledge_Update", "text": "₹1,999" },
+    { "q": "What is the return request window from 1 December 2026?", "source": "Northstar_Wiki_Knowledge_Update", "text": "21 calendar days" },
+    { "q": "Who is the Customer Operations Manager at Northstar?", "source": "Northstar_Wiki_Knowledge_Baseline", "text": "Meera Shah" },
+    { "q": "What does returns intelligence cover in the growth platform PRD?", "source": "Growth_Intelligence_Platform_PRD", "text": "ECM-03" },
+    { "q": "What is the TrailPoints December bonus?", "source": "Northstar_Wiki_Knowledge_Update", "text": "500 bonus points" }
+  ]
+}

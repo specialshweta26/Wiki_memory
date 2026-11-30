@@ -349,3 +349,32 @@ test("API errors include status and server message", async () => {
   const client = new LlmWikiApiClient({ fetchImpl })
   await assert.rejects(() => client.projects(), /LLM Wiki API 401: Unauthorized/)
 })
+
+test("memory calls use the scoped memory routes and methods", async () => {
+  const calls: Array<{ url: string; method?: string; body?: string }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), method: init?.method, body: init?.body as string | undefined })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const client = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", token: "secret", fetchImpl })
+  await client.addMemory("p1", { content: "User prefers page citations", kind: "preference", userId: "asha" })
+  await client.searchMemories("p1", "citations", { userId: "asha", limit: 5 })
+  await client.listMemories("p1", { userId: "asha", agentId: "" })
+  await client.updateMemory("p1", 7, "User prefers short answers")
+  await client.deleteMemory("p1", 7)
+  await client.memoryHistory("p1", 7)
+
+  assert.deepEqual(
+    calls.map((c) => `${c.method ?? "GET"} ${c.url.replace("http://localhost:19828/api/v1", "")}`),
+    [
+      "POST /projects/p1/memories",
+      "POST /projects/p1/memories/search",
+      "GET /projects/p1/memories?userId=asha",
+      "PATCH /projects/p1/memories/7",
+      "DELETE /projects/p1/memories/7",
+      "GET /projects/p1/memories/7/history",
+    ],
+  )
+  assert.equal(JSON.parse(calls[0]!.body!).userId, "asha")
+  assert.equal(JSON.parse(calls[1]!.body!).limit, 5)
+})

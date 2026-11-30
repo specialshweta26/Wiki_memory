@@ -16,6 +16,7 @@ const MAX_AUTO_SKILL_INDEX_CHARS: usize = 12_000;
 const MAX_AUTO_SKILLS: usize = 48;
 const MAX_EXPLICIT_CONTEXT_FILES: usize = 8;
 const MAX_EXPLICIT_CONTEXT_CHARS: usize = 24_000;
+const MAX_MEMORY_CHARS: usize = 4_000;
 const MAX_EXPLICIT_FILE_CHARS: usize = 8_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct ProjectContext {
     pub overview: Option<String>,
     pub schema: Option<String>,
     pub agent_workspace: String,
+    /// Prompt block of user memories (fallible context, not evidence).
+    pub memory: Option<String>,
 }
 
 pub fn load_project_context(project_path: &str) -> ProjectContext {
@@ -33,6 +36,7 @@ pub fn load_project_context(project_path: &str) -> ProjectContext {
         schema: read_trimmed(root.join("schema.md"), MAX_SCHEMA_CHARS)
             .or_else(|| read_trimmed(root.join("wiki").join("schema.md"), MAX_SCHEMA_CHARS)),
         agent_workspace: agent_workspace_display(root),
+        memory: None,
     }
 }
 
@@ -111,6 +115,10 @@ fn build_system_context(
     if let Some(schema) = project.schema.as_deref().filter(|v| !v.trim().is_empty()) {
         out.push_str("\n\nProject schema:\n");
         out.push_str(&trim_chars(schema, MAX_SCHEMA_CHARS));
+    }
+    if let Some(memory) = project.memory.as_deref().filter(|v| !v.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(&trim_chars(memory, MAX_MEMORY_CHARS));
     }
     if !skills.is_empty() {
         match skill_mode {
@@ -401,6 +409,7 @@ mod tests {
             overview: None,
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
+            memory: None,
         };
         let router = route_query("alpha", AgentMode::Standard, &AgentToolOptions::default());
         let references = vec![AgentReference {
@@ -477,6 +486,7 @@ mod tests {
             overview: None,
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
+            memory: None,
         };
         let router = route_query(
             "real request",
@@ -509,6 +519,7 @@ mod tests {
             overview: Some("Project overview text".to_string()),
             schema: Some("Schema text".to_string()),
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
+            memory: None,
         };
         let router = route_query(
             "latest policy",
@@ -540,6 +551,7 @@ mod tests {
             overview: None,
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
+            memory: None,
         };
         let router = route_query(
             "draw an article image",
@@ -619,6 +631,7 @@ mod tests {
             overview: None,
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
+            memory: None,
         };
         let router = route_query(
             "使用这些技能",

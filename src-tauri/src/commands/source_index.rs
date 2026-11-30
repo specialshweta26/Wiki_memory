@@ -36,6 +36,8 @@ use crate::commands::search::{
     supports_embedding_batch, SearchEmbeddingConfig,
 };
 
+use super::chunk_clean::CHUNKER_VERSION;
+
 const STORE_KEY: &str = "sourceIndexConfig";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_TARGET_CHARS: usize = 1_200;
@@ -104,6 +106,8 @@ CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_history_doc
 CREATE INDEX IF NOT EXISTS llmwiki_source_chunks_history_tsv
     ON llmwiki_source_chunks_history USING gin (tsv);
 ALTER TABLE llmwiki_source_documents ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
+-- Version of the chunking pipeline that produced the current passages.
+ALTER TABLE llmwiki_source_documents ADD COLUMN IF NOT EXISTS chunker_version integer NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS llmwiki_source_revisions (
     project_key    text        NOT NULL,
     source_path    text        NOT NULL,
@@ -142,6 +146,9 @@ pub struct SourceIndexConfig {
     /// Describe figures with a vision model and index them as passages.
     #[serde(default)]
     pub images: bool,
+    /// Optional hosted reranker applied to the fused candidates.
+    #[serde(default)]
+    pub reranker: Option<super::rerank::RerankerConfig>,
 }
 
 impl SourceIndexConfig {
@@ -339,6 +346,11 @@ fn heading(line: &str) -> Option<(usize, String)> {
 /// path that was active when they started, and track page ranges from
 /// `## Page N` markers emitted by the PDF extractor.
 pub fn chunk_source_text(text: &str) -> Vec<SourceChunk> {
+    let prepared = super::chunk_clean::prepare_text(text);
+    super::chunk_clean::merge_small_chunks(chunk_prepared_text(&prepared), CHUNK_MAX_CHARS)
+}
+
+fn chunk_prepared_text(text: &str) -> Vec<SourceChunk> {
     struct Builder {
         chunks: Vec<SourceChunk>,
         buf: String,
@@ -711,7 +723,7 @@ pub async fn index_source(
     if !force {
         let existing = client
             .query_opt(
-                "SELECT content_hash, embedding_model, chunk_count FROM llmwiki_source_documents \
+                "SELECT content_hash, embedding_model, chunk_count, chunker_version FROM llmwiki_source_documents \
                  WHERE project_key = $1 AND source_path = $2",
                 &[&key, &rel],
             )
@@ -719,7 +731,7 @@ pub async fn index_source(
             .map_err(|err| format!("source index lookup failed: {err}"))?;
         if let Some(row) = existing {
             let (old_hash, old_model, count): (String, String, i32) = (row.get(0), row.get(1), row.get(2));
-            if old_hash == hash && old_model == model {
+            if old_hash == hash && old_model == model && row.get::<_, i32>(3) == CHUNKER_VERSION {
                 return Ok(IndexOutcome::simple(rel, "unchanged", count as usize));
             }
         }
@@ -739,19 +751,22 @@ pub async fn index_source(
     // SCD2 merge: match new passages to current rows by content hash.
     let prior = client
         .query_opt(
-            "SELECT embedding_model, revision FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
+            "SELECT embedding_model, revision, chunker_version FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
             &[&key, &rel],
         )
         .await
         .map_err(|err| format!("source index lookup failed: {err}"))?;
-    let (prior_model, prior_revision): (Option<String>, i32) =
-        prior.map(|row| (Some(row.get(0)), row.get(1))).unwrap_or((None, 0));
+    let (prior_model, prior_revision, prior_chunker): (Option<String>, i32, i32) =
+        prior.map(|row| (Some(row.get(0)), row.get(1), row.get(2))).unwrap_or((None, 0, CHUNKER_VERSION));
+    // The chunking pipeline changed since this document was indexed: passages
+    // whose text is still in the document were only re-split, not edited.
+    let rechunk = prior_revision > 0 && prior_chunker != CHUNKER_VERSION;
     // A different embedding model re-embeds everything; content is the same,
     // so this is not a new revision of the document.
     let reembed_all = force || prior_model.as_deref().is_some_and(|m| m != model);
     let current_rows = client
         .query(
-            "SELECT id, content_hash, heading_path FROM llmwiki_source_chunks \
+            "SELECT id, content_hash, heading_path, content FROM llmwiki_source_chunks \
              WHERE project_key = $1 AND source_path = $2 AND kind = 'text'",
             &[&key, &rel],
         )
@@ -782,7 +797,34 @@ pub async fn index_source(
             }
         }
     }
-    let retired: Vec<(i64, String)> = available.into_values().flatten().collect();
+    let mut retired: Vec<(i64, String)> = available.into_values().flatten().collect();
+    // Re-chunk: unmatched old passages whose words are still in the new
+    // passages are replaced quietly (no history, no new revision), and new
+    // passages made of old text do not count as added content.
+    let mut resplit_ids: Vec<i64> = Vec::new();
+    let mut resplit_old: Vec<(String, String)> = Vec::new();
+    if rechunk {
+        let content_of: HashMap<i64, (String, String)> = current_rows
+            .iter()
+            .map(|row| (row.get::<_, i64>(0), (row.get::<_, String>(1), row.get::<_, String>(3))))
+            .collect();
+        let new_pool: std::collections::HashSet<u64> =
+            chunks.iter().flat_map(|chunk| super::chunk_clean::shingles(&chunk.content)).collect();
+        let old_pool: std::collections::HashSet<u64> =
+            content_of.values().flat_map(|(_, content)| super::chunk_clean::shingles(content)).collect();
+        retired.retain(|(id, _)| {
+            let Some((hash, content)) = content_of.get(id) else { return true };
+            if super::chunk_clean::coverage(content, &new_pool) >= super::chunk_clean::RECHUNK_SAME_CONTENT {
+                resplit_ids.push(*id);
+                resplit_old.push((hash.clone(), content.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        new_chunks.retain(|chunk| super::chunk_clean::coverage(&chunk.content, &old_pool) < super::chunk_clean::RECHUNK_SAME_CONTENT);
+    }
+    replace_all_ids.extend(resplit_ids.iter().copied());
     let new_content = new_chunks.len();
 
     let inputs: Vec<String> = fresh.iter().map(|chunk| embedding_input(&title, chunk)).collect();
@@ -899,12 +941,12 @@ pub async fn index_source(
         }
         client
             .execute(
-                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,now()) \
+                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at, chunker_version) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,now(),$8) \
                  ON CONFLICT (project_key, source_path) DO UPDATE SET content_hash = EXCLUDED.content_hash, \
                  embedding_model = EXCLUDED.embedding_model, dims = EXCLUDED.dims, chunk_count = EXCLUDED.chunk_count, \
-                 revision = EXCLUDED.revision, indexed_at = now()",
-                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32), &revision],
+                 revision = EXCLUDED.revision, indexed_at = now(), chunker_version = EXCLUDED.chunker_version",
+                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32), &revision, &CHUNKER_VERSION],
             )
             .await
             .map_err(|err| format!("record document failed: {err}"))?;
@@ -936,6 +978,16 @@ pub async fn index_source(
     drop(_guard);
     if dims > 0 {
         ensure_vector_index(&client, &url, dims).await?;
+    }
+    if !resplit_old.is_empty() {
+        let current: Vec<(String, i32, String)> = chunks
+            .iter()
+            .map(|chunk| {
+                let content = chunk.content.replace('\0', "");
+                (md5_hex(&content), chunk.index as i32, content)
+            })
+            .collect();
+        crate::commands::knowledge_graph::remap_resplit_evidence(&client, &key, &rel, &resplit_old, &current).await?;
     }
     Ok(IndexOutcome {
         source_path: rel,
@@ -1152,7 +1204,7 @@ async fn index_one_wiki(
     if !force {
         let existing = client
             .query_opt(
-                "SELECT content_hash, embedding_model, chunk_count FROM llmwiki_source_documents \
+                "SELECT content_hash, embedding_model, chunk_count, chunker_version FROM llmwiki_source_documents \
                  WHERE project_key = $1 AND source_path = $2 AND document_type = 'wiki'",
                 &[&key, &rel],
             )
@@ -1160,7 +1212,7 @@ async fn index_one_wiki(
             .map_err(|err| format!("wiki index lookup failed: {err}"))?;
         if let Some(row) = existing {
             let (old_hash, old_model, count): (String, String, i32) = (row.get(0), row.get(1), row.get(2));
-            if old_hash == hash && old_model == model {
+            if old_hash == hash && old_model == model && row.get::<_, i32>(3) == CHUNKER_VERSION {
                 return Ok(IndexOutcome::simple(rel.to_string(), "unchanged", count as usize));
             }
         }
@@ -1225,12 +1277,12 @@ async fn index_one_wiki(
         }
         client
             .execute(
-                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at, document_type) \
-                 VALUES ($1,$2,$3,$4,$5,$6,1,now(),'wiki') \
+                "INSERT INTO llmwiki_source_documents (project_key, source_path, content_hash, embedding_model, dims, chunk_count, revision, indexed_at, document_type, chunker_version) \
+                 VALUES ($1,$2,$3,$4,$5,$6,1,now(),'wiki',$7) \
                  ON CONFLICT (project_key, source_path) DO UPDATE SET content_hash = EXCLUDED.content_hash, \
                  embedding_model = EXCLUDED.embedding_model, dims = EXCLUDED.dims, chunk_count = EXCLUDED.chunk_count, \
-                 document_type = 'wiki', indexed_at = now()",
-                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32)],
+                 document_type = 'wiki', indexed_at = now(), chunker_version = EXCLUDED.chunker_version",
+                &[&key, &rel, &hash, &model, &dims, &(chunks.len() as i32), &CHUNKER_VERSION],
             )
             .await
             .map_err(|err| format!("record wiki document failed: {err}"))?;
@@ -1258,6 +1310,11 @@ fn store_path_cell() -> &'static OnceLock<std::path::PathBuf> {
 
 pub fn set_store_path(path: std::path::PathBuf) {
     let _ = store_path_cell().set(path);
+}
+
+/// Embedding settings saved by the app, for commands that run without one.
+pub(crate) fn stored_embedding_config() -> Option<SearchEmbeddingConfig> {
+    store_path_cell().get().and_then(|path| read_embedding_from_store(path))
 }
 
 fn read_embedding_from_store(path: &Path) -> Option<SearchEmbeddingConfig> {
@@ -1724,7 +1781,14 @@ pub(crate) fn build_tsquery(query: &str) -> Option<String> {
         }
         if clean.is_ascii() && clean.len() >= 4 {
             let stem = stem_source_word(&clean);
-            parts.insert(format!("{}:*", &stem[..tsquery_prefix_len(stem.len())]));
+            if stem.len() <= 4 {
+                // Short stems match whole words only: "free" must not match
+                // "freedom", but "freed" still matches through the word itself.
+                parts.insert(stem.clone());
+                parts.insert(clean);
+            } else {
+                parts.insert(format!("{}:*", &stem[..tsquery_prefix_len(stem.len())]));
+            }
         } else {
             parts.insert(clean);
         }
@@ -1789,9 +1853,108 @@ fn build_spans_with_exact(hits: &[Hit], radius: i32, max_spans: usize, exact_sou
         }
     }
     spans.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut spans = diversify_spans(spans, MAX_SPANS_PER_SOURCE_FIRST);
     spans.truncate(max_spans);
     spans
 }
+
+/// Reorder the top fused candidates with the reranker. Scores are rewritten
+/// on the same scale (best keeps the top fused score), so later steps that
+/// compare scores still work. On any error the fused order stays.
+async fn rerank_hits(
+    client: &Client,
+    key: &str,
+    query: &str,
+    reranker: &super::rerank::RerankerConfig,
+    hits: &mut Vec<Hit>,
+) {
+    let take = hits.len().min(super::rerank::RERANK_CANDIDATES);
+    if take < 2 {
+        return;
+    }
+    let paths: Vec<String> = hits[..take].iter().map(|h| h.source_path.clone()).collect();
+    let indexes: Vec<i32> = hits[..take].iter().map(|h| h.chunk_index).collect();
+    let rows = match client
+        .query(
+            "SELECT c.source_path, c.chunk_index, c.heading_path, c.content FROM llmwiki_source_chunks c \
+             JOIN unnest($2::text[], $3::int[]) AS t(p, i) ON c.source_path = t.p AND c.chunk_index = t.i \
+             WHERE c.project_key = $1",
+            &[&key, &paths, &indexes],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("[SourceIndex] rerank skipped: {err}");
+            return;
+        }
+    };
+    let text: HashMap<(String, i32), String> = rows
+        .iter()
+        .map(|row| {
+            let heading: String = row.get(2);
+            let content: String = row.get(3);
+            let doc = if heading.is_empty() { content } else { format!("{heading}\n{content}") };
+            ((row.get::<_, String>(0), row.get::<_, i32>(1)), doc)
+        })
+        .collect();
+    let documents: Vec<String> = hits[..take]
+        .iter()
+        .map(|h| text.get(&(h.source_path.clone(), h.chunk_index)).cloned().unwrap_or_default())
+        .collect();
+    match super::rerank::rerank(reranker, query, &documents).await {
+        Ok(order) => {
+            let top = hits[0].score;
+            let head: Vec<Hit> = hits.drain(..take).collect();
+            let mut reordered: Vec<Hit> = order
+                .into_iter()
+                .enumerate()
+                .map(|(rank, i)| Hit { score: top * (1.0 - rank as f64 * 0.005), ..head[i].clone() })
+                .collect();
+            let floor = reordered.last().map(|h| h.score).unwrap_or(0.0);
+            for rest in hits.iter_mut() {
+                rest.score = rest.score.min(floor * 0.999);
+            }
+            reordered.append(hits);
+            *hits = reordered;
+        }
+        Err(err) => eprintln!("[SourceIndex] rerank skipped: {err}"),
+    }
+}
+
+/// Spans per document before other documents get a turn.
+const MAX_SPANS_PER_SOURCE_FIRST: usize = 4;
+
+/// Keep score order, but move a document's spans beyond the first `cap` after
+/// every other document's top spans, so one long document cannot use up the
+/// whole evidence budget. With a single document the order is unchanged.
+fn diversify_spans(spans: Vec<Span>, cap: usize) -> Vec<Span> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let (mut first, mut later) = (Vec::with_capacity(spans.len()), std::collections::VecDeque::new());
+    for span in spans {
+        let count = counts.entry(span.source_path.clone()).or_default();
+        *count += 1;
+        if *count <= cap {
+            first.push(span);
+        } else {
+            later.push_back(span);
+        }
+    }
+    // A deferred span goes back in as soon as the next other-document span
+    // is clearly weaker than it, so diversity never promotes weak matches.
+    let mut out = Vec::with_capacity(first.len() + later.len());
+    for span in first {
+        while later.front().is_some_and(|deferred: &Span| span.score < deferred.score * DIVERSITY_MIN_RATIO) {
+            out.push(later.pop_front().unwrap());
+        }
+        out.push(span);
+    }
+    out.extend(later);
+    out
+}
+
+/// Another document's span must score at least this share of a deferred span.
+const DIVERSITY_MIN_RATIO: f64 = 0.75;
 
 pub(crate) fn page_label(start: Option<i32>, end: Option<i32>) -> Option<String> {
     match (start, end) {
@@ -1957,6 +2120,9 @@ pub async fn hybrid_search(
         })
         .collect();
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    if let Some(reranker) = active_config().and_then(|c| c.reranker).filter(|r| r.usable()) {
+        rerank_hits(&client, &key, query, &reranker, &mut hits).await;
+    }
 
     let max_chars = options.max_chars.max(2_000);
     let seeds = (max_chars / 2_500).clamp(3, 40).max(options.top_k.min(10));
@@ -2484,7 +2650,7 @@ pub(crate) mod tests {
         }
         text.push_str("## Page 50\n\nClosing remarks on the Mauryan decline.\n");
         let chunks = chunk_source_text(&text);
-        assert!(chunks.len() >= 3, "{chunks:#?}");
+        assert!(chunks.len() >= 2, "{chunks:#?}");
         assert!(chunks.iter().all(|c| c.content.chars().count() <= CHUNK_MAX_CHARS * 2));
         assert!(chunks.iter().all(|c| !c.content.contains("## Page")));
         let first = &chunks[0];
@@ -2499,6 +2665,16 @@ pub(crate) mod tests {
         for (i, chunk) in chunks.iter().enumerate() {
             assert_eq!(chunk.index, i);
         }
+    }
+
+    #[test]
+    fn diversity_defers_only_against_comparable_spans() {
+        let span = |source: &str, score: f64| Span { source_path: source.into(), start: 0, end: 0, seed: 0, score };
+        let order = |spans: Vec<Span>| diversify_spans(spans, 2).into_iter().map(|s| format!("{}{}", s.source_path, s.score)).collect::<Vec<_>>();
+        // B is comparable to A's third span: B goes first.
+        assert_eq!(order(vec![span("A", 1.0), span("A", 0.9), span("A", 0.8), span("B", 0.7)]), ["A1", "A0.9", "B0.7", "A0.8"]);
+        // B is much weaker: A's third span stays ahead of it.
+        assert_eq!(order(vec![span("A", 1.0), span("A", 0.9), span("A", 0.8), span("B", 0.3)]), ["A1", "A0.9", "A0.8", "B0.3"]);
     }
 
     #[test]
@@ -2576,6 +2752,7 @@ pub(crate) mod tests {
         assert_eq!(build_tsquery("ownership").unwrap(), "owner:*");
         assert_eq!(build_tsquery("administration").unwrap(), "administra:*");
         assert!(build_tsquery("the of and").is_none());
+        assert_eq!(build_tsquery("free").unwrap(), "free", "short words do not prefix-match");
         let cjk = build_tsquery("煤矿安全").unwrap();
         assert_eq!(cjk, "煤矿安全");
     }
@@ -3011,4 +3188,71 @@ pub(crate) mod tests {
         assert_eq!(left, 0);
         set_active_config(None);
     }
+
+    /// Retrieval evaluation on a copy of a real project, with the configured
+    /// embedding model (costs embedding calls; never touches the live index):
+    ///
+    /// LLM_WIKI_TEST_PG_URL=… LLM_WIKI_EVAL_PROJECT=/path/to/project \
+    /// LLM_WIKI_EVAL_CASES=../evals/tutor-retrieval.json \
+    /// LLM_WIKI_EVAL_STORE=~/Library/Application\ Support/com.llmwiki.app/app-state.json \
+    /// cargo test --lib retrieval_eval_on_project_copy -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn retrieval_eval_on_project_copy() {
+        let (Ok(url), Ok(source), Ok(cases), Ok(store)) = (
+            std::env::var("LLM_WIKI_TEST_PG_URL"),
+            std::env::var("LLM_WIKI_EVAL_PROJECT"),
+            std::env::var("LLM_WIKI_EVAL_CASES"),
+            std::env::var("LLM_WIKI_EVAL_STORE"),
+        ) else {
+            return;
+        };
+        let embedding = read_embedding_from_store(Path::new(&store)).expect("embedding config in store");
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let root = std::env::temp_dir().join("llm-wiki-eval-copy");
+        let project = root.to_string_lossy().to_string();
+        if !root.join("raw/sources").exists() {
+            std::fs::create_dir_all(root.join("raw")).unwrap();
+            let status = std::process::Command::new("cp")
+                .args(["-R", &format!("{source}/raw/sources"), &format!("{project}/raw/")])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let summary = index_project(&project, &embedding, false).await.unwrap();
+        println!("indexed copy: {summary:?}");
+        let suite: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cases).unwrap()).unwrap();
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new() };
+        let mut ranks: Vec<Option<usize>> = Vec::new();
+        for case in suite["cases"].as_array().unwrap() {
+            let q = case["q"].as_str().unwrap();
+            let want_source = norm(case["source"].as_str().unwrap());
+            let want_text = norm(case["text"].as_str().unwrap());
+            let started = std::time::Instant::now();
+            let results = hybrid_search(&project, q, Some(&embedding), &options).await.unwrap().unwrap_or_default();
+            let passages: Vec<_> = results.iter().filter(|r| r.knowledge_context.is_none() && !r.title.starts_with("Knowledge graph")).collect();
+            let rank = passages.iter().position(|r| {
+                norm(&format!("{} {}", r.path, r.title)).contains(&want_source)
+                    && norm(r.snippet.as_deref().unwrap_or("")).contains(&want_text)
+            });
+            let mark = match rank { Some(0) => "✓".to_string(), Some(i) => format!("@{}", i + 1), None => "✗".to_string() };
+            println!("{mark:<4} {:>5}ms  {q}", started.elapsed().as_millis());
+            if rank != Some(0) {
+                println!("            top: {}", passages.first().map(|r| r.title.as_str()).unwrap_or("-"));
+            }
+            if rank.is_none() {
+                for r in &passages {
+                    println!("              · {} [{} chars]", r.title, r.snippet.as_deref().map(|s| s.len()).unwrap_or(0));
+                }
+            }
+            ranks.push(rank.map(|i| i + 1));
+        }
+        let n = ranks.len() as f64;
+        let recall = |k: usize| ranks.iter().filter(|r| r.is_some_and(|r| r <= k)).count() as f64 / n;
+        let mrr = ranks.iter().map(|r| r.map(|r| 1.0 / r as f64).unwrap_or(0.0)).sum::<f64>() / n;
+        println!("\nrecall@1 {:.2}  @3 {:.2}  @5 {:.2}  @10 {:.2}  MRR {:.3}", recall(1), recall(3), recall(5), recall(10), mrr);
+        set_active_config(None);
+    }
+
 }

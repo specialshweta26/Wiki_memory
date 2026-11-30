@@ -343,6 +343,18 @@ fn handle_request(
         // retry instantly the way 401 would.
         return err(503, "API server is disabled in Settings → API Server");
     }
+    // Hosted multi-user callers authenticate with their own `lwk_` key and
+    // only reach the tenant routes, scoped to their workspaces and memories.
+    if let Some(key) = tenant_key(headers) {
+        let Some(parts) = api_path_parts(&path) else {
+            return err(404, "Not found");
+        };
+        return match tauri::async_runtime::block_on(commands::tenancy::authenticate(&key)) {
+            Ok(Some(identity)) => handle_tenant_request(app, &identity, method, parts.as_slice(), query, body),
+            Ok(None) => err(401, "Unauthorized"),
+            Err(e) => err(503, format!("Accounts are unavailable: {e}")),
+        };
+    }
     if is_token_required_request(&method, &path) && !is_token_authorized(app, query, headers) {
         return err(401, "Unauthorized");
     }
@@ -407,6 +419,21 @@ fn handle_request(
         (&Method::Post, ["projects", project_id, "pages", "write"]) => {
             handle_write_page(app, project_id, body)
         }
+        (&Method::Post, ["admin", ..]) | (&Method::Delete, ["admin", ..]) => handle_admin(app, method, parts.as_slice(), body),
+        (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(app, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(app, project_id, body),
+        (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(app, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(app, project_id, body),
+        (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(app, project_id, memory_id),
+        (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
+            handle_memory_update(app, project_id, memory_id, body)
+        }
+        (&Method::Delete, ["projects", project_id, "memories", memory_id]) => {
+            handle_memory_delete(app, project_id, memory_id)
+        }
+        (&Method::Get, ["projects", project_id, "memories", memory_id, "history"]) => {
+            handle_memory_history(app, project_id, memory_id)
+        }
         (&Method::Post, ["projects", project_id, "chat"]) => handle_chat(app, project_id, body),
         (&Method::Post, ["projects", project_id, "chat", session_id, "cancel"]) => {
             handle_cancel_chat(app, project_id, session_id)
@@ -458,6 +485,11 @@ fn is_token_required_request(method: &Method, path: &str) -> bool {
     let Some(parts) = api_path_parts(path) else {
         return false;
     };
+    // Memories are personal data, and admin routes manage accounts: every
+    // method needs the token.
+    if matches!(parts.as_slice(), ["projects", _, "memories", ..] | ["admin", ..]) {
+        return true;
+    }
     method == &Method::Post
         && matches!(
             parts.as_slice(),
@@ -3001,6 +3033,585 @@ fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRes
     }
 }
 
+
+// ── Hosted multi-user (tenant keys and admin) ───────────────────────────
+
+fn tenant_key(headers: &[(String, String)]) -> Option<String> {
+    headers.iter().find_map(|(key, value)| {
+        let token = if key == "authorization" {
+            value.strip_prefix("Bearer ")?.trim()
+        } else if key == "x-llm-wiki-token" {
+            value.trim()
+        } else {
+            return None;
+        };
+        token.starts_with(commands::tenancy::KEY_PREFIX).then(|| token.to_string())
+    })
+}
+
+fn public_workspaces(identity: &commands::tenancy::Identity) -> Vec<Value> {
+    identity
+        .workspaces
+        .iter()
+        .map(|w| json!({ "id": w.workspace.id, "name": w.workspace.name, "kind": w.workspace.kind, "role": w.role }))
+        .collect()
+}
+
+fn scope_label(access: &commands::tenancy::WorkspaceAccess) -> String {
+    if access.workspace.kind == "personal" {
+        "Personal".to_string()
+    } else {
+        access.workspace.name.clone()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TenantSearchRequest {
+    query: String,
+    #[serde(default)]
+    workspaces: Vec<String>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
+/// Search the caller's personal workspace and shared workspaces together.
+/// Each passage title starts with its scope ("Personal", or the shared
+/// workspace name); results are merged by score.
+fn tenant_search(app: &AppHandle, identity: &commands::tenancy::Identity, body: &str) -> ApiResponse {
+    let req: TenantSearchRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    let targets: Vec<&commands::tenancy::WorkspaceAccess> = if req.workspaces.is_empty() {
+        identity.workspaces.iter().collect()
+    } else {
+        let mut out = Vec::new();
+        for id in &req.workspaces {
+            match identity.workspace(id) {
+                Some(access) => out.push(access),
+                None => return err(403, format!("No access to workspace {id}")),
+            }
+        }
+        out
+    };
+    let total = req.max_chars.unwrap_or(24_000).clamp(4_000, 160_000);
+    let per_workspace = (total / targets.len().max(1)).max(4_000);
+    let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
+    let embedding = load_embedding_config(app);
+    let mut merged: Vec<(f64, Value)> = Vec::new();
+    for access in targets {
+        let label = scope_label(access);
+        match tauri::async_runtime::block_on(agent::tools::run_source_search(
+            &access.workspace.project_path,
+            &req.query,
+            top_k,
+            per_workspace,
+            Vec::new(),
+            embedding.as_ref(),
+        )) {
+            Ok(results) => {
+                for mut reference in results {
+                    reference.title = format!("{label} · {}", reference.title);
+                    let score = reference.score.unwrap_or(0.0);
+                    let mut value = serde_json::to_value(&reference).unwrap_or(Value::Null);
+                    value["workspaceId"] = json!(access.workspace.id);
+                    value["scope"] = json!(label);
+                    merged.push((score, value));
+                }
+            }
+            Err(e) => eprintln!("[Tenant] search in {} failed: {e}", access.workspace.id),
+        }
+    }
+    merged.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    ok(json!({ "ok": true, "results": merged.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
+}
+
+/// Routes available to a tenant key. Memories always belong to the caller:
+/// the user id comes from the key, never from the request.
+fn handle_tenant_request(
+    app: &AppHandle,
+    identity: &commands::tenancy::Identity,
+    method: &Method,
+    parts: &[&str],
+    query: &str,
+    body: &str,
+) -> ApiResponse {
+    let Some(personal) = identity.personal() else {
+        return err(403, "This account has no personal workspace");
+    };
+    let home = personal.workspace.project_path.clone();
+    let me = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..Default::default() };
+    let embedding = load_embedding_config(app);
+    let owned = |id: i64| -> Result<(), ApiResponse> {
+        match tauri::async_runtime::block_on(commands::memory::get_memory(&home, id)) {
+            Ok(Some(memory)) if memory.user_id == identity.user.id => Ok(()),
+            Ok(_) => Err(err(404, format!("Unknown memory: {id}"))),
+            Err(e) => Err(err(500, e)),
+        }
+    };
+    match (method, parts) {
+        (&Method::Get, ["me"]) => ok(json!({
+            "ok": true,
+            "user": { "id": identity.user.id, "email": identity.user.email, "name": identity.user.name, "role": identity.user.role },
+            "org": identity.org,
+            "workspaces": public_workspaces(identity),
+        })),
+        (&Method::Post, ["search"]) => tenant_search(app, identity, body),
+        (&Method::Post, ["workspaces", workspace_id, "sources", "search"]) => {
+            if identity.workspace(workspace_id).is_none() {
+                return err(403, format!("No access to workspace {workspace_id}"));
+            }
+            let mut value: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            value["workspaces"] = json!([workspace_id]);
+            tenant_search(app, identity, &value.to_string())
+        }
+        (&Method::Get, ["memories"]) => {
+            let params = parse_query(query);
+            let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+            match tauri::async_runtime::block_on(commands::memory::list_memories(&home, &me, limit, false)) {
+                Ok(memories) => ok(json!({ "ok": true, "memories": memories })),
+                Err(e) => err(500, e),
+            }
+        }
+        (&Method::Post, ["memories"]) => {
+            let mut req: MemoryAddRequest = match serde_json::from_str(body) {
+                Ok(req) => req,
+                Err(e) => return err(400, format!("Invalid JSON: {e}")),
+            };
+            req.scope.user_id = identity.user.id.clone();
+            let result = if !req.messages.is_empty() && req.infer.unwrap_or(true) {
+                let Some(llm) = tenant_llm_config(app) else {
+                    return err(400, "No LLM is configured for memory extraction; send infer: false");
+                };
+                tauri::async_runtime::block_on(commands::memory::add_from_messages(
+                    &home, &req.messages, &req.scope, &req.session_id, &llm, embedding.as_ref(),
+                ))
+            } else {
+                let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                    Some(content) => vec![content.to_string()],
+                    None => req.messages.iter().filter(|m| m.role == "user").map(|m| m.content.clone()).collect(),
+                };
+                if contents.is_empty() {
+                    return err(400, "content or messages is required");
+                }
+                tauri::async_runtime::block_on(async {
+                    let mut events = Vec::new();
+                    for content in contents {
+                        events.push(
+                            commands::memory::add_memory(
+                                &home,
+                                commands::memory::NewMemory {
+                                    content,
+                                    kind: req.kind.clone(),
+                                    origin: Some("user_stated".to_string()),
+                                    scope: req.scope.clone(),
+                                    session_id: req.session_id.clone(),
+                                    metadata: req.metadata.clone(),
+                                    expires_at: req.expires_at.clone(),
+                                    ..Default::default()
+                                },
+                                embedding.as_ref(),
+                            )
+                            .await?,
+                        );
+                    }
+                    Ok::<_, String>(events)
+                })
+            };
+            match result {
+                Ok(results) => ok(json!({ "ok": true, "results": results })),
+                Err(e) => err(500, e),
+            }
+        }
+        (&Method::Post, ["memories", "search"]) => {
+            let req: MemorySearchRequest = match serde_json::from_str(body) {
+                Ok(req) => req,
+                Err(e) => return err(400, format!("Invalid JSON: {e}")),
+            };
+            let scope = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..req.scope };
+            match tauri::async_runtime::block_on(commands::memory::search_memories(
+                &home, &req.query, &scope, req.limit.unwrap_or(10), embedding.as_ref(),
+            )) {
+                Ok(memories) => ok(json!({ "ok": true, "memories": memories })),
+                Err(e) => err(500, e),
+            }
+        }
+        (&Method::Get, ["memories", raw_id]) | (&Method::Patch, ["memories", raw_id]) | (&Method::Delete, ["memories", raw_id]) => {
+            let id = match memory_id(raw_id) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            if let Err(response) = owned(id) {
+                return response;
+            }
+            match *method {
+                Method::Get => match tauri::async_runtime::block_on(commands::memory::get_memory(&home, id)) {
+                    Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
+                    Err(e) => err(500, e),
+                },
+                Method::Patch => {
+                    let req: MemoryUpdateRequest = match serde_json::from_str(body) {
+                        Ok(req) => req,
+                        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+                    };
+                    match tauri::async_runtime::block_on(commands::memory::update_memory(&home, id, &req.content, embedding.as_ref())) {
+                        Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
+                        Err(e) => err(500, e),
+                    }
+                }
+                _ => match tauri::async_runtime::block_on(commands::memory::delete_memory(&home, id)) {
+                    Ok(_) => ok(json!({ "ok": true, "deleted": id })),
+                    Err(e) => err(500, e),
+                },
+            }
+        }
+        (&Method::Get, ["memories", raw_id, "history"]) => {
+            let id = match memory_id(raw_id) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            if let Err(response) = owned(id) {
+                return response;
+            }
+            match tauri::async_runtime::block_on(commands::memory::memory_history(&home, id)) {
+                Ok(history) => ok(json!({ "ok": true, "memoryId": id, "history": history })),
+                Err(e) => err(500, e),
+            }
+        }
+        _ => err(404, "Not found"),
+    }
+}
+
+/// The app's default LLM, used for tenant memory extraction until
+/// per-organization model settings exist.
+fn tenant_llm_config(app: &AppHandle) -> Option<agent::provider::LlmConfig> {
+    load_agent_runtime_config(app, None).llm
+}
+
+fn workspaces_root(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    if let Ok(root) = std::env::var("LLM_WIKI_WORKSPACES_ROOT") {
+        if !root.trim().is_empty() {
+            return Ok(std::path::PathBuf::from(root.trim()));
+        }
+    }
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("workspaces"))
+        .map_err(|e| format!("No app data folder: {e}"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    member_role: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// Account administration with the desktop app's token:
+/// POST admin/orgs {name} · POST admin/orgs/{org}/users {email, name, role}
+/// POST admin/orgs/{org}/workspaces {name, memberRole} · POST admin/users/{user}/keys {label}
+/// DELETE admin/keys/{key} · DELETE admin/users/{user}
+fn handle_admin(app: &AppHandle, method: &Method, parts: &[&str], body: &str) -> ApiResponse {
+    let req: AdminRequest = if body.trim().is_empty() {
+        AdminRequest { name: String::new(), email: String::new(), role: String::new(), member_role: String::new(), label: String::new() }
+    } else {
+        match serde_json::from_str(body) {
+            Ok(req) => req,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let root = match workspaces_root(app) {
+        Ok(root) => root,
+        Err(e) => return err(500, e),
+    };
+    let result: Result<Value, String> = tauri::async_runtime::block_on(async {
+        match (method, parts) {
+            (&Method::Post, ["admin", "orgs"]) => Ok(json!({ "org": commands::tenancy::create_org(&req.name).await? })),
+            (&Method::Post, ["admin", "orgs", org_id, "users"]) => {
+                let (user, personal) = commands::tenancy::create_user(org_id, &req.email, &req.name, &req.role, &root.join("users")).await?;
+                Ok(json!({ "user": user, "personalWorkspace": personal }))
+            }
+            (&Method::Post, ["admin", "orgs", org_id, "workspaces"]) => {
+                let folder = root.join("shared").join(uuid::Uuid::new_v4().simple().to_string());
+                let workspace = commands::tenancy::create_shared_workspace(org_id, &req.name, &folder, &req.member_role).await?;
+                Ok(json!({ "workspace": workspace }))
+            }
+            (&Method::Post, ["admin", "users", user_id, "keys"]) => {
+                Ok(json!({ "apiKey": commands::tenancy::issue_api_key(user_id, &req.label).await? }))
+            }
+            (&Method::Delete, ["admin", "keys", key_id]) => Ok(json!({ "revoked": commands::tenancy::revoke_api_key(key_id).await? })),
+            (&Method::Delete, ["admin", "users", user_id]) => {
+                commands::tenancy::delete_user(user_id).await?;
+                Ok(json!({ "deleted": user_id }))
+            }
+            _ => Err("Not found".to_string()),
+        }
+    });
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            ok(value)
+        }
+        Err(e) if e == "Not found" => err(404, e),
+        Err(e) => err(400, e),
+    }
+}
+
+// ── Agent memory ────────────────────────────────────────────────────────
+
+fn memory_scope_from_query(query: &str) -> commands::memory::MemoryScope {
+    let params = parse_query(query);
+    commands::memory::MemoryScope {
+        user_id: params.get("userId").cloned().unwrap_or_default(),
+        agent_id: params.get("agentId").cloned().unwrap_or_default(),
+        run_id: params.get("runId").cloned().unwrap_or_default(),
+    }
+}
+
+fn memory_id(raw: &str) -> Result<i64, ApiResponse> {
+    raw.parse::<i64>().map_err(|_| err(400, format!("Invalid memory id: {raw}")))
+}
+
+fn handle_memory_list(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+    let include_closed = params.get("includeReplaced").is_some_and(|v| v == "1" || v == "true");
+    match tauri::async_runtime::block_on(commands::memory::list_memories(
+        &project.path,
+        &memory_scope_from_query(query),
+        limit,
+        include_closed,
+    )) {
+        Ok(memories) => ok(json!({ "ok": true, "projectId": project.id, "memories": memories })),
+        Err(e) => err(500, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryAddRequest {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    messages: Vec<commands::memory::ChatMessage>,
+    /// With messages: extract memories with the LLM (default true).
+    #[serde(default)]
+    infer: Option<bool>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default, flatten)]
+    scope: commands::memory::MemoryScope,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+fn handle_memory_add(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: MemoryAddRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    let embedding = load_embedding_config(app);
+    let result = if !req.messages.is_empty() && req.infer.unwrap_or(true) {
+        let Some(llm) = llm_config_for_project(app, &project.id) else {
+            return err(400, "Configure an LLM to extract memories from messages, or send infer: false");
+        };
+        tauri::async_runtime::block_on(commands::memory::add_from_messages(
+            &project.path,
+            &req.messages,
+            &req.scope,
+            &req.session_id,
+            &llm,
+            embedding.as_ref(),
+        ))
+    } else {
+        let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(content) => vec![content.to_string()],
+            None => req.messages.iter().filter(|m| m.role == "user").map(|m| m.content.clone()).collect(),
+        };
+        if contents.is_empty() {
+            return err(400, "content or messages is required");
+        }
+        tauri::async_runtime::block_on(async {
+            let mut events = Vec::new();
+            for content in contents {
+                events.push(
+                    commands::memory::add_memory(
+                        &project.path,
+                        commands::memory::NewMemory {
+                            content,
+                            kind: req.kind.clone(),
+                            origin: Some("user_stated".to_string()),
+                            scope: req.scope.clone(),
+                            session_id: req.session_id.clone(),
+                            metadata: req.metadata.clone(),
+                            expires_at: req.expires_at.clone(),
+                            ..Default::default()
+                        },
+                        embedding.as_ref(),
+                    )
+                    .await?,
+                );
+            }
+            Ok::<_, String>(events)
+        })
+    };
+    match result {
+        Ok(results) => ok(json!({ "ok": true, "projectId": project.id, "results": results })),
+        Err(e) => err(500, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemorySearchRequest {
+    query: String,
+    #[serde(default, flatten)]
+    scope: commands::memory::MemoryScope,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn handle_memory_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: MemorySearchRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    let embedding = load_embedding_config(app);
+    match tauri::async_runtime::block_on(commands::memory::search_memories(
+        &project.path,
+        &req.query,
+        &req.scope,
+        req.limit.unwrap_or(10),
+        embedding.as_ref(),
+    )) {
+        Ok(memories) => ok(json!({ "ok": true, "projectId": project.id, "memories": memories })),
+        Err(e) => err(500, e),
+    }
+}
+
+fn handle_memory_get(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match tauri::async_runtime::block_on(commands::memory::get_memory(&project.path, id)) {
+        Ok(Some(memory)) => ok(json!({ "ok": true, "memory": memory })),
+        Ok(None) => err(404, format!("Unknown memory: {id}")),
+        Err(e) => err(500, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryUpdateRequest {
+    content: String,
+}
+
+fn handle_memory_update(app: &AppHandle, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let req: MemoryUpdateRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    let embedding = load_embedding_config(app);
+    match tauri::async_runtime::block_on(commands::memory::update_memory(&project.path, id, &req.content, embedding.as_ref())) {
+        Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
+        Err(e) if e.starts_with("Unknown memory") => err(404, e),
+        Err(e) => err(500, e),
+    }
+}
+
+fn handle_memory_delete(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match tauri::async_runtime::block_on(commands::memory::delete_memory(&project.path, id)) {
+        Ok(true) => ok(json!({ "ok": true, "deleted": id })),
+        Ok(false) => err(404, format!("Unknown memory: {id}")),
+        Err(e) => err(500, e),
+    }
+}
+
+/// Deleting everything needs a scope (userId/agentId/runId) or `all=true`.
+fn handle_memory_delete_all(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let scope = memory_scope_from_query(query);
+    let all = parse_query(query).get("all").is_some_and(|v| v == "true" || v == "1");
+    if scope == commands::memory::MemoryScope::default() && !all {
+        return err(400, "Pass userId, agentId or runId, or all=true to delete every memory in the project");
+    }
+    match tauri::async_runtime::block_on(commands::memory::delete_all(&project.path, &scope)) {
+        Ok(count) => ok(json!({ "ok": true, "deleted": count })),
+        Err(e) => err(500, e),
+    }
+}
+
+fn handle_memory_history(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match tauri::async_runtime::block_on(commands::memory::memory_history(&project.path, id)) {
+        Ok(history) => ok(json!({ "ok": true, "memoryId": id, "history": history })),
+        Err(e) => err(500, e),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KgSearchRequest {
@@ -3213,6 +3824,29 @@ mod tests {
         let path = std::env::temp_dir().join(format!("llm-wiki-api-test-{id}-{seq}"));
         fs::create_dir_all(path.join("wiki")).unwrap();
         path
+    }
+
+    #[test]
+    fn tenant_keys_are_recognised_and_app_tokens_are_not() {
+        let h = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        assert_eq!(tenant_key(&h("authorization", "Bearer lwk_abc")).as_deref(), Some("lwk_abc"));
+        assert_eq!(tenant_key(&h("x-llm-wiki-token", " lwk_abc ")).as_deref(), Some("lwk_abc"));
+        assert_eq!(tenant_key(&h("authorization", "Bearer app-token")), None);
+        assert_eq!(tenant_key(&h("authorization", "lwk_without_bearer")), None);
+        assert_eq!(tenant_key(&[]), None);
+    }
+
+    #[test]
+    fn memory_and_admin_routes_always_need_the_token() {
+        for (method, path) in [
+            (Method::Get, "/api/v1/projects/p1/memories"),
+            (Method::Delete, "/api/v1/projects/p1/memories/4"),
+            (Method::Post, "/api/v1/admin/orgs"),
+            (Method::Delete, "/api/v1/admin/users/usr_1"),
+        ] {
+            assert!(is_token_required_request(&method, path), "{path}");
+        }
+        assert!(!is_token_required_request(&Method::Get, "/api/v1/projects/p1/files"));
     }
 
     #[test]

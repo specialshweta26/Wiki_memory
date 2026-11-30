@@ -157,6 +157,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "llm_wiki_memory",
+      description: "Long-term memory for agents and users, kept per project and scoped by user_id / agent_id / run_id. Memories are fallible context (preferences, corrections, facts users told you), never document evidence: cite documents with llm_wiki_search_sources. action 'add' stores content as given, or extracts memories from messages with the LLM (infer, default true), replacing older ones that changed (kept in history). 'search' finds relevant active memories; 'list' shows them newest first; 'history' shows a memory's changes; 'update' edits one; 'delete' erases one for good.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          action: { type: "string", enum: ["add", "search", "list", "history", "update", "delete"], description: "Defaults to search." },
+          content: { type: "string", description: "add: one statement to remember. update: the new text." },
+          messages: {
+            type: "array",
+            description: "add: conversation turns to extract memories from.",
+            items: {
+              type: "object",
+              properties: { role: { type: "string" }, content: { type: "string" } },
+              required: ["role", "content"],
+            },
+          },
+          infer: { type: "boolean", description: "add with messages: extract with the LLM (default true); false stores each user message as is." },
+          kind: { type: "string", enum: ["fact", "preference", "procedure", "project_context", "correction"], description: "add with content: the memory type. Defaults to fact." },
+          query: { type: "string", description: "search: what to look for." },
+          memory_id: { type: "number", description: "history, update, delete: the memory id." },
+          user_id: { type: "string", description: "Whose memory. Filters search and list; set on add." },
+          agent_id: { type: "string", description: "Which agent's memory." },
+          run_id: { type: "string", description: "Which run or session's memory." },
+          expires_at: { type: "string", description: "add: YYYY-MM-DD after which the memory is ignored." },
+          limit: { type: "number", description: "search and list: maximum results." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: "llm_wiki_knowledge_graph",
       description: "Evidence-backed knowledge graph of the project's source documents: typed facts (subject, predicate, object, dates) extracted from the original text, each cited to the document and page. action 'search' returns the facts about the people, organisations, places, products or concepts named in query — use it for relationship, who/what/when and multi-hop questions, then read the cited passages with llm_wiki_search_sources for detail. 'status' reports entities, facts and build progress; 'build' extracts the graph from indexed sources in the background.",
       inputSchema: {
@@ -347,6 +378,44 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         await assertMcpEnabled()
         const scope = await resolveProjectScope(args)
         const result = await client.sourceHistory(scope.id, optionalStringArg(args.path))
+        return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
+      }
+      case "llm_wiki_memory": {
+        await assertMcpEnabled()
+        const scope = await resolveProjectScope(args)
+        const action = enumArg(args.action, ["add", "search", "list", "history", "update", "delete"] as const, "search")
+        const who = { userId: optionalStringArg(args.user_id), agentId: optionalStringArg(args.agent_id), runId: optionalStringArg(args.run_id) }
+        let result: Record<string, unknown>
+        if (action === "add") {
+          const messages = Array.isArray(args.messages)
+            ? (args.messages as Array<{ role?: unknown; content?: unknown }>)
+                .filter((m) => typeof m?.role === "string" && typeof m?.content === "string")
+                .map((m) => ({ role: String(m.role), content: String(m.content) }))
+            : undefined
+          const content = optionalStringArg(args.content)
+          if (!content && !messages?.length) throw new Error("add needs content or messages")
+          result = await client.addMemory(scope.id, {
+            content,
+            messages,
+            infer: typeof args.infer === "boolean" ? args.infer : undefined,
+            kind: optionalStringArg(args.kind),
+            expiresAt: optionalStringArg(args.expires_at),
+            ...who,
+          })
+        } else if (action === "search") {
+          result = await client.searchMemories(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit) })
+        } else if (action === "list") {
+          result = await client.listMemories(scope.id, { ...who, limit: numberArg(args.limit) })
+        } else {
+          const id = numberArg(args.memory_id)
+          if (id === undefined) throw new Error(`${action} needs memory_id`)
+          result =
+            action === "history"
+              ? await client.memoryHistory(scope.id, id)
+              : action === "update"
+                ? await client.updateMemory(scope.id, id, stringArg(args.content, "content"))
+                : await client.deleteMemory(scope.id, id)
+        }
         return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
       }
       case "llm_wiki_knowledge_graph": {

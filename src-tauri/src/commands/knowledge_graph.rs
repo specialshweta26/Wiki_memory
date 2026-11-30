@@ -13,7 +13,7 @@
 //! Every row carries `tenant_id` and `acl` columns so the enterprise phases
 //! (multi-tenant service, permission-trimmed retrieval) build on this schema.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use futures::stream::{self, StreamExt};
@@ -1911,4 +1911,215 @@ mod tests {
         );
         assert!(facts_reference(&GraphEvidence::default()).is_none());
     }
+
+    /// A new chunker version re-splits passages without making a revision:
+    /// no history rows, facts stay open, evidence follows its quote, and the
+    /// graph is not re-extracted.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn rechunk_keeps_revision_facts_and_extraction() {
+        use crate::commands::source_index::tests::{fake_embedding_config, policy_text};
+        use crate::commands::source_index::{index_source, remove_source, set_active_config, SourceIndexConfig};
+        use std::sync::atomic::Ordering;
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let (llm_url, calls) = spawn_counting_llm();
+        let llm: LlmConfig = serde_json::from_value(serde_json::json!({"provider":"custom","model":"fake-extractor","customEndpoint":llm_url})).unwrap();
+        let root = std::env::temp_dir().join(format!("llm-wiki-rechunk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("raw/sources")).unwrap();
+        let project = root.to_string_lossy().to_string();
+        let rel = "raw/sources/policy.txt";
+        std::fs::write(root.join(rel), policy_text("1.0", "1 November 2026", "Rs 1499", "Rs 99")).unwrap();
+        index_source(&project, rel, &embedding, false).await.unwrap();
+        assert_eq!(build_source_graph(&project, rel, &llm, false).await.unwrap().status, "built");
+        let first_calls = calls.load(Ordering::SeqCst);
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let open_facts = |client: std::sync::Arc<Client>, key: String| async move {
+            client
+                .query_one("SELECT count(*) FROM llmwiki_kg_facts WHERE project_key = $1 AND invalid_at IS NULL", &[&key])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        let facts_before = open_facts(client.clone(), key.clone()).await;
+        assert!(facts_before > 0);
+
+        // Pretend the passages came from an older chunker: slightly different
+        // text, with evidence and extraction state pointing at it.
+        client
+            .batch_execute(&format!(
+                "UPDATE llmwiki_kg_evidence e SET chunk_hash = md5(c.content || ' NOTES') FROM llmwiki_source_chunks c \
+                 WHERE c.project_key = e.project_key AND c.source_path = e.source_path AND c.content_hash = e.chunk_hash AND e.project_key = '{key}'; \
+                 UPDATE llmwiki_kg_chunks_done d SET chunk_hash = md5(c.content || ' NOTES') FROM llmwiki_source_chunks c \
+                 WHERE c.project_key = d.project_key AND c.source_path = d.source_path AND c.content_hash = d.chunk_hash AND d.project_key = '{key}'; \
+                 UPDATE llmwiki_source_chunks SET content = content || ' NOTES' WHERE project_key = '{key}'; \
+                 UPDATE llmwiki_source_documents SET chunker_version = 1 WHERE project_key = '{key}';"
+            ))
+            .await
+            .unwrap();
+
+        let outcome = index_source(&project, rel, &embedding, false).await.unwrap();
+        assert_eq!((outcome.status.as_str(), outcome.revision, outcome.retired, outcome.added), ("indexed", 1, 0, 0), "{outcome:?}");
+        let history: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_source_chunks_history WHERE project_key = $1", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(history, 0, "re-chunking writes no history");
+        let stale: i64 = client
+            .query_one(
+                "SELECT count(*) FROM llmwiki_kg_evidence e WHERE e.project_key = $1 AND NOT EXISTS \
+                 (SELECT 1 FROM llmwiki_source_chunks c WHERE c.project_key = e.project_key AND c.source_path = e.source_path AND c.content_hash = e.chunk_hash)",
+                &[&key],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(stale, 0, "evidence moved to the new passages");
+        let rebuilt = build_source_graph(&project, rel, &llm, false).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), first_calls, "no re-extraction: {rebuilt:?}");
+        assert_eq!(open_facts(client.clone(), key.clone()).await, facts_before, "facts stay open");
+        let again = index_source(&project, rel, &embedding, false).await.unwrap();
+        assert_eq!(again.status, "unchanged");
+
+        remove_source(&project, rel).await.unwrap();
+        clear_source_graph(&client, &key, rel).await.ok();
+        let _ = std::fs::remove_dir_all(root);
+        set_active_config(None);
+    }
+
+}
+
+/// After a re-chunk (new chunker version, same document text), move fact
+/// evidence from the old passages to the new passage that holds its quote,
+/// and mark new passages made of already-extracted text as done, so facts
+/// stay open and nothing is re-extracted.
+///
+/// `old` is (content hash, content) of the passages that were re-split;
+/// `current` is (content hash, chunk index, content) of every new passage.
+pub(crate) async fn remap_resplit_evidence(
+    client: &Client,
+    key: &str,
+    rel: &str,
+    old: &[(String, String)],
+    current: &[(String, i32, String)],
+) -> Result<(), String> {
+    use super::chunk_clean::{coverage, shingles, RECHUNK_SAME_CONTENT};
+    let exists: Option<String> = client
+        .query_one("SELECT to_regclass('llmwiki_kg_evidence')::text", &[])
+        .await
+        .map_err(|err| db_error("knowledge graph lookup failed", err))?
+        .get(0);
+    if exists.is_none() {
+        return Ok(());
+    }
+    let old_hashes: Vec<String> = old.iter().map(|(hash, _)| hash.clone()).collect();
+    let old_content: HashMap<&str, &str> = old.iter().map(|(h, c)| (h.as_str(), c.as_str())).collect();
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let current_norm: Vec<String> = current.iter().map(|(_, _, content)| normalize(content)).collect();
+    let current_shingles: Vec<HashSet<u64>> = current.iter().map(|(_, _, content)| shingles(content)).collect();
+
+    // Best new passage for a quote, falling back to the old passage's text.
+    let best_for = |quote: &str, old_text: &str| -> Option<usize> {
+        let q = normalize(quote);
+        if q.len() >= 12 {
+            if let Some(i) = current_norm.iter().position(|c| c.contains(&q)) {
+                return Some(i);
+            }
+        }
+        let probe = if quote.split_whitespace().count() >= 5 { quote } else { old_text };
+        let mut best: Option<(usize, f64)> = None;
+        for (i, pool) in current_shingles.iter().enumerate() {
+            let score = coverage(probe, pool);
+            if score > best.map(|(_, s)| s).unwrap_or(0.0) {
+                best = Some((i, score));
+            }
+        }
+        best.filter(|(_, s)| *s > 0.2).map(|(i, _)| i)
+    };
+
+    let rows = client
+        .query(
+            "SELECT fact_id, chunk_hash, quote FROM llmwiki_kg_evidence \
+             WHERE project_key = $1 AND source_path = $2 AND chunk_hash = ANY($3)",
+            &[&key, &rel, &old_hashes],
+        )
+        .await
+        .map_err(|err| db_error("evidence lookup failed", err))?;
+    let _guard = super::source_index::write_lock().lock().await;
+    for row in rows {
+        let fact_id: i64 = row.get(0);
+        let old_hash: String = row.get(1);
+        let quote: String = row.get(2);
+        let old_text = old_content.get(old_hash.as_str()).copied().unwrap_or("");
+        match best_for(&quote, old_text) {
+            Some(i) => {
+                let (new_hash, new_index, _) = &current[i];
+                let moved = client
+                    .execute(
+                        "UPDATE llmwiki_kg_evidence SET chunk_hash = $5, chunk_index = $6, retired_at = NULL \
+                         WHERE fact_id = $1 AND project_key = $2 AND source_path = $3 AND chunk_hash = $4 \
+                         AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_evidence o WHERE o.fact_id = $1 AND o.source_path = $3 AND o.chunk_hash = $5)",
+                        &[&fact_id, &key, &rel, &old_hash, new_hash, new_index],
+                    )
+                    .await
+                    .map_err(|err| db_error("evidence remap failed", err))?;
+                if moved == 0 {
+                    client
+                        .execute(
+                            "DELETE FROM llmwiki_kg_evidence WHERE fact_id = $1 AND project_key = $2 AND source_path = $3 AND chunk_hash = $4",
+                            &[&fact_id, &key, &rel, &old_hash],
+                        )
+                        .await
+                        .map_err(|err| db_error("evidence remap failed", err))?;
+                }
+            }
+            None => {
+                client
+                    .execute(
+                        "UPDATE llmwiki_kg_evidence SET retired_at = now() \
+                         WHERE fact_id = $1 AND project_key = $2 AND source_path = $3 AND chunk_hash = $4",
+                        &[&fact_id, &key, &rel, &old_hash],
+                    )
+                    .await
+                    .map_err(|err| db_error("evidence remap failed", err))?;
+            }
+        }
+    }
+
+    // New passages whose text was already extracted count as done.
+    let done = client
+        .query(
+            "SELECT chunk_hash, model FROM llmwiki_kg_chunks_done WHERE project_key = $1 AND source_path = $2 AND chunk_hash = ANY($3)",
+            &[&key, &rel, &old_hashes],
+        )
+        .await
+        .map_err(|err| db_error("extraction state lookup failed", err))?;
+    if let Some(model) = done.first().map(|row| row.get::<_, String>(1)) {
+        let pool: HashSet<u64> = done
+            .iter()
+            .filter_map(|row| old_content.get(row.get::<_, String>(0).as_str()).copied())
+            .flat_map(shingles)
+            .collect();
+        let covered: Vec<String> = current
+            .iter()
+            .filter(|(_, _, content)| coverage(content, &pool) >= RECHUNK_SAME_CONTENT)
+            .map(|(hash, _, _)| hash.clone())
+            .collect();
+        if !covered.is_empty() {
+            client
+                .execute(
+                    "INSERT INTO llmwiki_kg_chunks_done (project_key, source_path, chunk_hash, model) \
+                     SELECT $1, $2, h, $4 FROM unnest($3::text[]) h ON CONFLICT DO NOTHING",
+                    &[&key, &rel, &covered, &model],
+                )
+                .await
+                .map_err(|err| db_error("extraction state update failed", err))?;
+        }
+    }
+    Ok(())
 }
