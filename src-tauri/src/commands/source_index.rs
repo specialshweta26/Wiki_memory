@@ -751,13 +751,16 @@ pub async fn index_source(
     // SCD2 merge: match new passages to current rows by content hash.
     let prior = client
         .query_opt(
-            "SELECT embedding_model, revision, chunker_version FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
+            "SELECT embedding_model, revision, chunker_version, content_hash FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
             &[&key, &rel],
         )
         .await
         .map_err(|err| format!("source index lookup failed: {err}"))?;
-    let (prior_model, prior_revision, prior_chunker): (Option<String>, i32, i32) =
-        prior.map(|row| (Some(row.get(0)), row.get(1), row.get(2))).unwrap_or((None, 0, CHUNKER_VERSION));
+    let (prior_model, prior_revision, prior_chunker, prior_hash): (Option<String>, i32, i32, String) = prior
+        .map(|row| (Some(row.get(0)), row.get(1), row.get(2), row.get(3)))
+        .unwrap_or((None, 0, CHUNKER_VERSION, String::new()));
+    // Same extracted text: only the split changed, whatever the passages look like.
+    let same_text = prior_hash == hash;
     // The chunking pipeline changed since this document was indexed: passages
     // whose text is still in the document were only re-split, not edited.
     let rechunk = prior_revision > 0 && prior_chunker != CHUNKER_VERSION;
@@ -814,7 +817,7 @@ pub async fn index_source(
             content_of.values().flat_map(|(_, content)| super::chunk_clean::shingles(content)).collect();
         retired.retain(|(id, _)| {
             let Some((hash, content)) = content_of.get(id) else { return true };
-            if super::chunk_clean::coverage(content, &new_pool) >= super::chunk_clean::RECHUNK_SAME_CONTENT {
+            if same_text || super::chunk_clean::coverage(content, &new_pool) >= super::chunk_clean::RECHUNK_SAME_CONTENT {
                 resplit_ids.push(*id);
                 resplit_old.push((hash.clone(), content.clone()));
                 false
@@ -822,7 +825,7 @@ pub async fn index_source(
                 true
             }
         });
-        new_chunks.retain(|chunk| super::chunk_clean::coverage(&chunk.content, &old_pool) < super::chunk_clean::RECHUNK_SAME_CONTENT);
+        new_chunks.retain(|chunk| !same_text && super::chunk_clean::coverage(&chunk.content, &old_pool) < super::chunk_clean::RECHUNK_SAME_CONTENT);
     }
     replace_all_ids.extend(resplit_ids.iter().copied());
     let new_content = new_chunks.len();
@@ -3186,6 +3189,41 @@ pub(crate) mod tests {
             .unwrap()
             .get(0);
         assert_eq!(left, 0);
+        set_active_config(None);
+    }
+
+    /// A wiki summary page named after a source is not another version of it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn wiki_summary_is_not_a_version_of_its_source() {
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let root = std::env::temp_dir().join(format!("llm-wiki-wikiversion-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("raw/sources")).unwrap();
+        std::fs::create_dir_all(root.join("wiki/sources")).unwrap();
+        let project = root.to_string_lossy().to_string();
+        std::fs::write(root.join("raw/sources/msa.txt"), policy_text("1.0", "1 November 2026", "Rs 1499", "Rs 99")).unwrap();
+        std::fs::write(root.join("wiki/sources/msa.md"), "---\ntype: source\n---\n# MSA summary\n\nVersion: 2.0. Effective 1 December 2026. Summary of the agreement and its shipping terms.\n").unwrap();
+        index_source(&project, "raw/sources/msa.txt", &embedding, false).await.unwrap();
+        index_wiki_paths(&project, &["wiki/sources/msa.md".to_string()], &embedding).await.unwrap();
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let wiki_docs: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_source_documents WHERE project_key = $1 AND document_type = 'wiki'", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(wiki_docs, 1);
+        let versions = crate::commands::doc_versions::project_versions(&client, &key).await.unwrap();
+        assert_eq!(versions.len(), 1, "{versions:?}");
+        assert_eq!(versions["raw/sources/msa.txt"].status, "single");
+        remove_source(&project, "raw/sources/msa.txt").await.unwrap();
+        client.execute("DELETE FROM llmwiki_source_chunks WHERE project_key = $1", &[&key]).await.unwrap();
+        client.execute("DELETE FROM llmwiki_source_documents WHERE project_key = $1", &[&key]).await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
         set_active_config(None);
     }
 

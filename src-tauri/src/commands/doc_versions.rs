@@ -334,7 +334,7 @@ pub async fn project_versions(client: &Client, key: &str) -> Result<HashMap<Stri
             "SELECT d.source_path, d.content_hash, d.indexed_at::text, \
                     (SELECT c.content FROM llmwiki_source_chunks c WHERE c.project_key = d.project_key \
                        AND c.source_path = d.source_path AND c.kind = 'text' ORDER BY c.chunk_index LIMIT 1) \
-             FROM llmwiki_source_documents d WHERE d.project_key = $1",
+             FROM llmwiki_source_documents d WHERE d.project_key = $1 AND d.document_type = 'source'",
             &[&key],
         )
         .await
