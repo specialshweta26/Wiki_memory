@@ -24,6 +24,7 @@ services:
     env_file: server.env
     environment:
       LLM_WIKI_DATABASE_URL: postgres://llmwiki:${POSTGRES_PASSWORD:-change-me}@db/llmwiki
+      LLM_WIKI_INTERNAL_URL: http://server:8080
     ports:
       - "8080:8080"
     volumes:
@@ -31,6 +32,18 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    restart: unless-stopped
+
+  # Builds wikis on the server, so imports continue after the browser closes.
+  # Scale with: docker compose -f docker-compose.server.yml up -d --scale worker=3
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    environment:
+      LLM_WIKI_SERVER_URL: http://server:8080
+      LLM_WIKI_WORKER_TOKEN: ${LLM_WIKI_WORKER_TOKEN:?set LLM_WIKI_WORKER_TOKEN (same value as in server.env)}
+    depends_on: [server]
     restart: unless-stopped
 
 volumes:

@@ -1,5 +1,5 @@
 import { useWikiStore } from "@/stores/wiki-store"
-import { enqueueIngest } from "./ingest-queue"
+import { enqueueIngest } from "@/lib/ingest-queue"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 

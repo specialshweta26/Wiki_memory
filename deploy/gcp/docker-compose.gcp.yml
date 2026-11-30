@@ -26,6 +26,15 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Builds wikis on the server, so imports continue after browsers close.
+  worker:
+    image: ${LLM_WIKI_WORKER_IMAGE}
+    environment:
+      LLM_WIKI_SERVER_URL: http://server:8080
+    env_file: /srv/llm-wiki/secrets/worker.env
+    depends_on: [server]
+    restart: unless-stopped
+
   caddy:
     image: caddy:2
     ports: ["80:80", "443:443"]

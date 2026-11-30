@@ -31,6 +31,34 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             let a: A = parse(args)?;
             to_json(super::block_on(crate::commands::external_search::web_search(a.query, ctx.web_search()?, a.max_results))?)
         })(),
+        "extract_and_save_pdf_images_cmd" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] source_path: String,
+                #[serde(default)] dest_dir: String,
+                #[serde(default)] rel_to: String,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.source_path, true, false, "")?;
+            ctx.check_path_arg(&a.dest_dir, true, false, "")?;
+            to_json(super::block_on(crate::commands::extract_images::extract_and_save_pdf_images_cmd(a.source_path, a.dest_dir, a.rel_to))?)
+        })(),
+        "extract_and_save_office_images_cmd" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] source_path: String,
+                #[serde(default)] dest_dir: String,
+                #[serde(default)] rel_to: String,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.source_path, true, false, "")?;
+            ctx.check_path_arg(&a.dest_dir, true, false, "")?;
+            to_json(super::block_on(crate::commands::extract_images::extract_and_save_office_images_cmd(a.source_path, a.dest_dir, a.rel_to))?)
+        })(),
         "get_file_history_settings" => (|| -> Result<Value, String> {
             #[derive(Deserialize)]
             #[allow(dead_code)]
@@ -162,6 +190,18 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             ctx.check_path_arg(&a.path, true, false, "")?;
             to_json(super::block_on(crate::commands::fs::write_file(a.path, a.contents))?)
         })(),
+        "write_file_base64" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] path: String,
+                #[serde(default)] base64: String,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.path, true, false, "")?;
+            to_json(super::block_on(crate::commands::fs::write_file_base64(a.path, a.base64))?)
+        })(),
         "write_file_atomic" => (|| -> Result<Value, String> {
             #[derive(Deserialize)]
             #[allow(dead_code)]
@@ -264,6 +304,7 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             }
             let a: A = parse(args)?;
             ctx.check_path_arg(&a.project_path, false, true, a.project_path.as_str())?;
+            ctx.check_path_arg(&a.source_name, false, true, a.project_path.as_str())?;
             to_json(super::block_on(crate::commands::fs::find_related_wiki_pages(a.project_path, a.source_name))?)
         })(),
         "create_directory" => (|| -> Result<Value, String> {
@@ -276,6 +317,17 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             let a: A = parse(args)?;
             ctx.check_path_arg(&a.path, true, false, "")?;
             to_json(super::block_on(crate::commands::fs::create_directory(a.path))?)
+        })(),
+        "read_file_as_base64" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] path: String,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.path, false, false, "")?;
+            to_json(super::block_on(crate::commands::fs::read_file_as_base64(a.path))?)
         })(),
         "file_exists" => (|| -> Result<Value, String> {
             #[derive(Deserialize)]
@@ -309,6 +361,17 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             let a: A = parse(args)?;
             ctx.check_path_arg(&a.path, false, false, "")?;
             to_json(super::block_on(crate::commands::fs::get_file_size(a.path))?)
+        })(),
+        "get_file_md5" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] path: String,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.path, false, false, "")?;
+            to_json(super::block_on(crate::commands::fs::get_file_md5(a.path))?)
         })(),
         "kg_neighborhood" => (|| -> Result<Value, String> {
             #[derive(Deserialize)]
@@ -638,5 +701,5 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
     })
 }
 
-/// Commands handled by this table (51).
-pub(crate) const COMMANDS: &[&str] = &["agent_list_skills", "web_search", "get_file_history_settings", "set_file_history_settings", "list_file_history", "restore_file_history", "get_file_history_stats", "clear_file_history", "invalidate_project_file_snapshot_paths", "get_file_change_queue", "read_file", "preprocess_file", "write_file", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "list_directory", "copy_file", "copy_directory", "delete_file", "find_related_wiki_pages", "create_directory", "file_exists", "get_file_modified_time", "get_file_size", "kg_neighborhood", "kg_status", "kg_remove_source", "create_project", "open_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "search_project", "embedding_fetch", "embedding_fetch_batch", "get_page_links", "source_history_cmd", "source_index_status", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_search_chunks", "vector_delete_page", "vector_count_chunks", "vector_clear_chunks", "vector_optimize_chunks", "vector_legacy_row_count", "vector_drop_legacy"];
+/// Commands handled by this table (56).
+pub(crate) const COMMANDS: &[&str] = &["agent_list_skills", "web_search", "extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "get_file_history_settings", "set_file_history_settings", "list_file_history", "restore_file_history", "get_file_history_stats", "clear_file_history", "invalidate_project_file_snapshot_paths", "get_file_change_queue", "read_file", "preprocess_file", "write_file", "write_file_base64", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "list_directory", "copy_file", "copy_directory", "delete_file", "find_related_wiki_pages", "create_directory", "read_file_as_base64", "file_exists", "get_file_modified_time", "get_file_size", "get_file_md5", "kg_neighborhood", "kg_status", "kg_remove_source", "create_project", "open_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "search_project", "embedding_fetch", "embedding_fetch_batch", "get_page_links", "source_history_cmd", "source_index_status", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_search_chunks", "vector_delete_page", "vector_count_chunks", "vector_clear_chunks", "vector_optimize_chunks", "vector_legacy_row_count", "vector_drop_legacy"];

@@ -18,6 +18,7 @@ MACHINE="${MACHINE:-e2-standard-2}"
 DISK_GB="${DISK_GB:-50}"
 BUCKET="${BUCKET:-${PROJECT}-llm-wiki}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/llm-wiki/server:$(git rev-parse --short HEAD)"
+WORKER_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/llm-wiki/worker:$(git rev-parse --short HEAD)"
 SA="llm-wiki-vm@${PROJECT}.iam.gserviceaccount.com"
 g() { gcloud --project "$PROJECT" "$@"; }
 cd "$(dirname "$0")/../.."
@@ -29,7 +30,7 @@ g services enable compute.googleapis.com artifactregistry.googleapis.com cloudbu
 echo "== Image (Cloud Build, ~20-30 min the first time)"
 g artifacts repositories describe llm-wiki --location "$REGION" >/dev/null 2>&1 \
   || g artifacts repositories create llm-wiki --repository-format docker --location "$REGION"
-g builds submit --config deploy/gcp/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .
+g builds submit --config deploy/gcp/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE},_WORKER_IMAGE=${WORKER_IMAGE}" .
 
 echo "== Bucket for backups and deploy files"
 g storage buckets describe "gs://${BUCKET}" >/dev/null 2>&1 \
@@ -51,13 +52,14 @@ put_secret() { # name, value-from-stdin
 }
 python3 -c "import secrets;print(secrets.token_urlsafe(24),end='')" | put_secret llm-wiki-db-password keep
 python3 -c "import secrets;print(secrets.token_urlsafe(18),end='')" | put_secret llm-wiki-admin-password keep
+python3 -c "import secrets;print(secrets.token_urlsafe(32),end='')" | put_secret llm-wiki-worker-token keep
 put_secret llm-wiki-llm < "$LLM_JSON"
 put_secret llm-wiki-embedding < "$EMBEDDING_JSON"
 
 echo "== Service account"
 g iam service-accounts describe "$SA" >/dev/null 2>&1 \
   || g iam service-accounts create llm-wiki-vm --display-name "LLM Wiki VM"
-for s in llm-wiki-db-password llm-wiki-admin-password llm-wiki-llm llm-wiki-embedding; do
+for s in llm-wiki-db-password llm-wiki-admin-password llm-wiki-worker-token llm-wiki-llm llm-wiki-embedding; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:${SA}" --role roles/secretmanager.secretAccessor >/dev/null
 done
 g artifacts repositories add-iam-policy-binding llm-wiki --location "$REGION" \
@@ -75,7 +77,7 @@ g compute firewall-rules describe llm-wiki-web >/dev/null 2>&1 \
 echo "== Disk and VM"
 g compute disks describe llm-wiki-data --zone "$ZONE" >/dev/null 2>&1 \
   || g compute disks create llm-wiki-data --zone "$ZONE" --size "${DISK_GB}GB" --type pd-balanced
-METADATA="image=${IMAGE},domain=${DOMAIN},admin-email=${ADMIN_EMAIL},org-name=${ORG_NAME},backup-bucket=${BUCKET},region=${REGION}"
+METADATA="image=${IMAGE},worker-image=${WORKER_IMAGE},domain=${DOMAIN},admin-email=${ADMIN_EMAIL},org-name=${ORG_NAME},backup-bucket=${BUCKET},region=${REGION}"
 if g compute instances describe llm-wiki --zone "$ZONE" >/dev/null 2>&1; then
   g compute instances add-metadata llm-wiki --zone "$ZONE" --metadata "$METADATA" --metadata-from-file startup-script=deploy/gcp/vm-startup.sh
   g compute ssh llm-wiki --zone "$ZONE" --command "sudo google_metadata_script_runner startup"

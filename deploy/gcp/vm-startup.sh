@@ -32,7 +32,10 @@ secret llm-wiki-db-password > /srv/llm-wiki/secrets/db_password
   echo "LLM_WIKI_ADMIN_PASSWORD=$(secret llm-wiki-admin-password)"
   echo "LLM_WIKI_LLM=$(secret llm-wiki-llm)"
   echo "LLM_WIKI_EMBEDDING=$(secret llm-wiki-embedding)"
+  echo "LLM_WIKI_WORKER_TOKEN=$(secret llm-wiki-worker-token)"
+  echo "LLM_WIKI_INTERNAL_URL=http://server:8080"
 } > /srv/llm-wiki/secrets/server.env
+echo "LLM_WIKI_WORKER_TOKEN=$(secret llm-wiki-worker-token)" > /srv/llm-wiki/secrets/worker.env
 chmod 600 /srv/llm-wiki/secrets/*
 # The container runs as a non-root user; give it the data folder.
 chown -R 10001:10001 /srv/llm-wiki/data
@@ -42,7 +45,7 @@ mkdir -p /srv/llm-wiki/app/deploy/gcp
 gcloud storage cp "gs://$(meta backup-bucket)/deploy/*" /srv/llm-wiki/app/deploy/gcp/
 cd /srv/llm-wiki/app/deploy/gcp
 chmod +x backup.sh
-export LLM_WIKI_IMAGE="$(meta image)" LLM_WIKI_DOMAIN="$(meta domain)"
+export LLM_WIKI_IMAGE="$(meta image)" LLM_WIKI_WORKER_IMAGE="$(meta worker-image)" LLM_WIKI_DOMAIN="$(meta domain)"
 docker compose -f docker-compose.gcp.yml pull
 docker compose -f docker-compose.gcp.yml up -d
 

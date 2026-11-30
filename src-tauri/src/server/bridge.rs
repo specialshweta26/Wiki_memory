@@ -342,6 +342,12 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                     #[serde(default)]
                     watch_roots_only: Option<bool>,
                 }
+                // Viewers cannot change the project: show its queue, change nothing.
+                if let Err(read_only) = resolve_project(true) {
+                    let (_, path) = resolve_project(false).map_err(|_| read_only)?;
+                    let queue = crate::commands::file_sync::get_file_change_queue(path)?;
+                    return Ok(json!({ "queue": queue, "changedTasks": [] }));
+                }
                 let (project_id, path) = resolve_project(true)?;
                 let a: A = parse(args)?;
                 let emit = ctx.emitter();

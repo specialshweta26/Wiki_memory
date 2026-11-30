@@ -45,3 +45,26 @@ people and org-wide settings.
 | `PATCH /api/v1/projects/{id}/members/{userId}` | owner | Change role |
 | `DELETE /api/v1/projects/{id}/members/{userId}` | owner | Remove (not the owner) |
 | `GET /api/v1/org/people` | signed in | Name and email of people in your organization, for sharing |
+
+## Phase 2 status (2026-11-30): built and tested locally
+
+- **Jobs** (`src-tauri/src/server/jobs.rs`) live in Postgres, and the server is the only writer.
+  - Duplicate sources keep their place in the queue.
+  - Reordering and pausing work per project.
+  - Only one job runs at a time per project.
+  - A running job sees a cancel request through its heartbeat.
+  - A job whose worker stops sending heartbeats for 5 minutes goes back to the queue.
+- **Worker** (`src/worker/ingest-worker.ts`, bundled with `vite.worker.config.ts`) runs the app's own `autoIngest` under Node.
+  - It authenticates with `LLM_WIKI_WORKER_TOKEN` and acts as the user who queued the job, so the path guard applies that user's access.
+  - Model calls go through the server proxy; keys stay on the server.
+- **Browser:** the server build swaps `@/lib/ingest-queue` for `src/web/server-ingest-queue.ts`, which has the same functions. The activity panel shows the server queue, with live updates through `ingest-queue-changed` events.
+
+Verified with no browser open: the server built 10 wiki pages from an uploaded policy document in 80 seconds, and indexed 9 passages. A second user's browser showed another user's job progressing live.
+
+**Run locally:** `scripts/run-local-server.sh` and `scripts/run-local-worker.sh`.
+**Docker:** the `worker` service in `docker-compose.server.yml` (scale with `--scale worker=N`).
+**Google Cloud:** the `worker` container in `deploy/gcp`, with the token in Secret Manager.
+
+**Known gaps:**
+- Viewers still see Pause and Cancel buttons; the server refuses those actions for them.
+- Each job uses the queuing user's settings (output language and so on); there are no per-project model settings yet.

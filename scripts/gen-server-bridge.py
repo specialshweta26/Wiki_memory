@@ -13,8 +13,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src-tauri", "src")
 OUT = os.path.join(SRC, "server", "bridge_generated.rs")
 
-used = sorted(set(re.findall(r'invoke(?:<[^>]*>)?\(\s*"([a-z_]+)"',
-    subprocess.run(["grep", "-rhoE", r'invoke(<[^>]*>)?\(\s*"[a-z_]+"', os.path.join(ROOT, "src")], capture_output=True, text=True).stdout)))
+# Every command name quoted anywhere in the frontend (some are invoked with a
+# computed name, e.g. `invoke(isPdf ? "a_cmd" : "b_cmd")`).
+_quoted = set(re.findall(r'"([a-z][a-z0-9_]+)"',
+    subprocess.run(["grep", "-rhoE", r'"[a-z][a-z0-9_]+"', os.path.join(ROOT, "src")], capture_output=True, text=True).stdout))
+used = sorted(_quoted)
 
 SPECIAL = {
     # hand-written in bridge.rs (server config, user scope, desktop-only, AppHandle)
@@ -31,9 +34,10 @@ WRITE = {
     "vector_upsert_chunks", "vector_delete_page", "vector_clear_chunks", "vector_optimize_chunks", "vector_drop_legacy",
     "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove",
     "kg_remove_source", "create_project", "invalidate_project_file_snapshot_paths",
+    "extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "write_file_base64",
 }
 # Absolute paths (or relative to a project when the command has project_path).
-PATH_PARAMS = {"path", "project_path", "source", "destination", "archive_path", "file_path", "source_path", "paths"}
+PATH_PARAMS = {"path", "project_path", "source", "destination", "archive_path", "file_path", "source_path", "paths", "dest_dir", "source_name"}
 
 def module_of(path):
     rel = os.path.relpath(path, SRC)[:-3].replace(os.sep, "::")
@@ -117,6 +121,11 @@ for name, mod, is_async, params, is_result in cmds:
         call = f"super::block_on({call})"
     out.append(f"            to_json({call}{'?' if is_result else ''})")
     out.append("        })(),")
+SUSPECT = re.compile(r"(path|dir|dest|file|folder|root|source|target|output)", re.I)
+for name, mod, is_async, params, is_result in cmds:
+    for pname, ptype in params:
+        if SUSPECT.search(pname) and pname not in PATH_PARAMS and "String" in ptype:
+            print(f"WARNING unguarded path-like parameter: {name}({pname}: {ptype})")
 out += ["        _ => return None,", "    })", "}", "",
         f"/// Commands handled by this table ({len(cmds)}).",
         "pub(crate) const COMMANDS: &[&str] = &[" + ", ".join(f'"{c[0]}"' for c in cmds) + "];", ""]

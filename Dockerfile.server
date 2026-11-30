@@ -19,6 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY src-tauri ./src-tauri
+# Files the Rust code embeds from the frontend tree (include_str!).
+COPY src/lib/source-watch-defaults.json ./src/lib/source-watch-defaults.json
 # The crate embeds a frontend folder at compile time (tauri.conf.json
 # frontendDist = ../dist); the server serves dist-web itself, so the same
 # build is used for both.

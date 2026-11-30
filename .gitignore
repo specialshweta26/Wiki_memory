@@ -56,3 +56,4 @@ server.local.env
 .server-data/
 dist-web/
 server.env
+dist-worker/

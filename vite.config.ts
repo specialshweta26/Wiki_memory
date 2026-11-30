@@ -16,6 +16,10 @@ export default defineConfig(async ({ mode }) => ({
 
   resolve: {
     alias: {
+      // Hosted app: the server owns the ingest queue (see src/web/server-ingest-queue.ts).
+      ...(mode === "server"
+        ? { "@/lib/ingest-queue": path.resolve(__dirname, "./src/web/server-ingest-queue.ts") }
+        : {}),
       "@": path.resolve(__dirname, "./src"),
       ...(mode === "web" || mode === "server"
         ? {

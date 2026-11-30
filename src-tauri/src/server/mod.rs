@@ -19,6 +19,7 @@ pub(crate) mod bridge;
 #[rustfmt::skip]
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
+pub(crate) mod jobs;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,11 @@ pub struct ServerConfig {
     pub admin_password: Option<String>,
     pub org_name: String,
     pub workers: usize,
+    /// Shared secret for ingest workers (`LLM_WIKI_WORKER_TOKEN`); worker
+    /// routes are off without it.
+    pub worker_token: Option<String>,
+    /// URL the worker uses to reach this server (model proxy base for it).
+    pub internal_url: Option<String>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -100,6 +106,8 @@ impl ServerConfig {
             admin_password: env("LLM_WIKI_ADMIN_PASSWORD"),
             org_name: env("LLM_WIKI_ORG_NAME").unwrap_or_else(|| "My organization".into()),
             workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(16),
+            worker_token: env("LLM_WIKI_WORKER_TOKEN").filter(|t| t.len() >= 24),
+            internal_url: env("LLM_WIKI_INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
         })
     }
 }
@@ -279,7 +287,30 @@ fn handle(config: &ServerConfig, mut request: Request) {
     let _ = request.respond(response);
 }
 
+/// A request from an ingest worker (constant-time token check).
+fn is_worker(ctx: &Ctx) -> bool {
+    let Some(expected) = ctx.config.worker_token.as_deref() else { return false };
+    let given = ctx
+        .header("x-llm-wiki-worker")
+        .or_else(|| ctx.header("authorization").and_then(|v| v.strip_prefix("Bearer ")))
+        .unwrap_or("");
+    given.len() == expected.len() && given.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 fn identity(ctx: &Ctx) -> Result<Option<Identity>, String> {
+    // Workers act as the user who queued the job; the path guard then
+    // applies that user's access exactly as for the user.
+    if is_worker(ctx) {
+        if let Some(user) = ctx.header("x-llm-wiki-act-as").filter(|u| !u.is_empty()) {
+            return match block_on(tenancy::identity_for_user(user))? {
+                Some(mut identity) => {
+                    identity.workspaces.extend(block_on(crate::commands::projects::access_entries(&identity))?);
+                    Ok(Some(identity))
+                }
+                None => Ok(None),
+            };
+        }
+    }
     let found = 'found: {
         if let Some(key) = ctx.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim) {
             if key.starts_with(tenancy::KEY_PREFIX) {
@@ -313,11 +344,18 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
     if !path.starts_with("/api/") {
         return static_file(ctx);
     }
-    if ctx.method != Method::Get && !ctx.same_origin() {
+    // Workers authenticate with their secret token; the origin check is for
+    // browsers (cookies).
+    if ctx.method != Method::Get && !ctx.same_origin() && !is_worker(ctx) {
         return error(403, "Cross-site request refused");
     }
     if path == "/api/v1/auth/login" && ctx.method == Method::Post {
         return login(ctx, &body);
+    }
+    if is_worker(ctx) {
+        if let Some(reply) = worker_route(ctx, &body) {
+            return reply;
+        }
     }
     let identity = match identity(ctx) {
         Ok(Some(identity)) => identity,
@@ -361,6 +399,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/llm/embeddings") => proxy_llm(ctx, &body, true),
         (Method::Post, "/api/v1/admin/users") => admin_create_user(ctx, &identity, &body),
         (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
+        (Method::Get, "/api/v1/ingest") | (Method::Post, "/api/v1/ingest") => ingest_route(ctx, &identity, &body),
         (Method::Get, "/api/v1/org/people") => match block_on(crate::commands::projects::org_people(&identity)) {
             Ok(people) => json_reply(200, json!({ "ok": true, "people": people })),
             Err(e) => error(500, e),
@@ -510,6 +549,144 @@ fn admin_create_workspace(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply 
     }
 }
 
+// ── Ingest jobs ─────────────────────────────────────────────────────────
+
+/// Tell everyone in the job's organization that a project's queue changed.
+/// The event carries only the opaque project id; browsers re-read the queue
+/// through the access-checked route.
+fn notify_job(job_id: &str) {
+    if let Ok(Some((project_id, _, users))) = block_on(jobs::job_audience(job_id)) {
+        for user in users {
+            events::emit(&user, "ingest-queue-changed", json!({ "projectId": project_id }));
+        }
+    }
+}
+
+fn notify_project(identity: &Identity, project_id: &str) {
+    if let Ok(users) = block_on(jobs::org_user_ids(&identity.org.id)) {
+        for user in users {
+            events::emit(&user, "ingest-queue-changed", json!({ "projectId": project_id }));
+        }
+    }
+}
+
+/// `GET /api/v1/ingest?projectPath=…` lists the queue; `POST` enqueues or
+/// acts on it. Reading needs access to the project, changing it needs edit
+/// rights.
+fn ingest_route(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply {
+    let bctx = bridge::Ctx { identity, config: ctx.config };
+    if ctx.method == Method::Get {
+        let Some(project_path) = ctx.param("projectPath") else { return error(400, "projectPath is required") };
+        if let Err(e) = bctx.check_path(&project_path, false) {
+            return error(403, e);
+        }
+        return match block_on(jobs::list(&project_path)) {
+            Ok((tasks, summary)) => json_reply(200, json!({ "ok": true, "tasks": tasks, "summary": summary })),
+            Err(e) => error(500, e),
+        };
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Act {
+        action: String,
+        #[serde(default)]
+        project_id: String,
+        project_path: String,
+        #[serde(default)]
+        files: Vec<jobs::NewFile>,
+        #[serde(default)]
+        ids: Vec<String>,
+        #[serde(default)]
+        sources: Vec<String>,
+        #[serde(default)]
+        direction: Option<String>,
+    }
+    let req: Act = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    if let Err(e) = bctx.check_path(&req.project_path, true) {
+        return error(403, e);
+    }
+    let result = if req.action == "enqueue" {
+        if ctx.config.llm.is_none() {
+            return error(503, "The server has no chat model configured, so it cannot build the wiki");
+        }
+        block_on(jobs::enqueue(&identity.user.id, &req.project_id, &req.project_path, &req.files)).map(|ids| json!({ "ids": ids }))
+    } else {
+        block_on(jobs::act(&req.project_path, &req.action, &req.ids, &req.sources, req.direction.as_deref()))
+    };
+    match result {
+        Ok(mut value) => {
+            notify_project(identity, &req.project_id);
+            value["ok"] = json!(true);
+            json_reply(200, value)
+        }
+        Err(e) => error(400, e),
+    }
+}
+
+/// Routes only a worker may call. `None` lets the request continue as the
+/// user the worker acts for (bridge, settings, model proxy).
+fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
+    let path = ctx.path.as_str();
+    if path == "/api/v1/llm/chat/completions" && ctx.method == Method::Post {
+        return Some(proxy_llm(ctx, body, false));
+    }
+    if path == "/api/v1/llm/embeddings" && ctx.method == Method::Post {
+        return Some(proxy_llm(ctx, body, true));
+    }
+    let rest = path.strip_prefix("/api/v1/worker/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    Some(match (&ctx.method, parts.as_slice()) {
+        (Method::Post, ["claim"]) => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Claim {
+                #[serde(default)]
+                worker_id: String,
+            }
+            let req: Claim = serde_json::from_slice(body).unwrap_or_default();
+            match block_on(jobs::claim(&req.worker_id)) {
+                Ok(job) => {
+                    if let Some(job) = &job {
+                        notify_job(&job.id);
+                    }
+                    json_reply(200, json!({ "ok": true, "job": job }))
+                }
+                Err(e) => error(500, e),
+            }
+        }
+        (Method::Post, ["jobs", id, "heartbeat"]) => match block_on(jobs::heartbeat(id)) {
+            Ok(cancelled) => json_reply(200, json!({ "ok": true, "cancelled": cancelled })),
+            Err(e) => error(500, e),
+        },
+        (Method::Post, ["jobs", id, "finish"]) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Finish {
+                status: String,
+                #[serde(default)]
+                error: Option<String>,
+                #[serde(default)]
+                written_files: Value,
+            }
+            let req: Finish = match body_json(body) {
+                Ok(req) => req,
+                Err(reply) => return Some(reply),
+            };
+            match block_on(jobs::finish(id, &req.status, req.error.as_deref(), &req.written_files)) {
+                Ok(()) => {
+                    notify_job(id);
+                    json_reply(200, json!({ "ok": true }))
+                }
+                Err(e) => error(500, e),
+            }
+        }
+        _ => return None,
+    })
+}
+
 // ── Projects ────────────────────────────────────────────────────────────
 
 fn status_for(e: &str) -> u16 {
@@ -602,7 +779,12 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
 const MANAGED_KEYS: &[&str] = &["llmConfig", "embeddingConfig", "searchApiConfig", "sourceIndexConfig", "apiServerConfig", "proxyConfig"];
 
 fn managed_settings(ctx: &Ctx) -> serde_json::Map<String, Value> {
-    let origin = ctx.origin();
+    // Workers reach the server on its internal address.
+    let origin = if is_worker(ctx) {
+        ctx.config.internal_url.clone().unwrap_or_else(|| format!("http://{}", ctx.config.bind.replace("0.0.0.0", "127.0.0.1")))
+    } else {
+        ctx.origin()
+    };
     let mut out = serde_json::Map::new();
     if let Some(llm) = &ctx.config.llm {
         out.insert(
