@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { SIGNED_OUT_EVENT, getMe, serverJson, type ServerMe } from "@/web/shims/server"
 import { AdminConsole } from "@/web/admin-console"
+import { NotificationBell } from "@/web/collab"
 
 /**
  * Sign-in for the web app served by llm-wiki-server. Shows a login form until
@@ -173,6 +174,12 @@ function AcceptInvite({ token }: { token: string }) {
   )
 }
 
+function initials(me: ServerMe) {
+  const source = me.user.name?.trim() || me.user.email
+  const parts = source.split(/[\s@._-]+/).filter(Boolean)
+  return ((parts[0]?.[0] ?? "?") + (parts.length > 1 ? parts[1][0] : "")).toUpperCase()
+}
+
 function AccountBar({ me }: { me: ServerMe }) {
   const [open, setOpen] = useState(false)
   const [admin, setAdmin] = useState(false)
@@ -216,14 +223,18 @@ function AccountBar({ me }: { me: ServerMe }) {
           </button>
         </div>
       )}
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="rounded-full border bg-background/90 px-3 py-1 shadow-sm backdrop-blur hover:bg-accent"
-        title={me.user.email}
-      >
-        {me.user.email}
-      </button>
+      <div className="flex items-center gap-2">
+        <NotificationBell />
+        <button
+          type="button"
+          onClick={() => setOpen(!open)}
+          className="flex h-8 w-8 items-center justify-center rounded-full border bg-background/90 text-[11px] font-semibold uppercase shadow-sm backdrop-blur hover:bg-accent"
+          title={me.user.email}
+          aria-label={`Account: ${me.user.email}`}
+        >
+          {initials(me)}
+        </button>
+      </div>
       {admin && <AdminConsole selfId={me.user.id} onClose={() => setAdmin(false)} />}
     </div>
   )

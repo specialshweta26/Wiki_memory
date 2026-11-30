@@ -17,6 +17,7 @@
 pub(crate) mod admin;
 pub(crate) mod auth;
 pub(crate) mod bridge;
+pub(crate) mod collab;
 #[rustfmt::skip]
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
@@ -497,6 +498,23 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
         (Method::Get, "/api/v1/ingest") | (Method::Post, "/api/v1/ingest") => ingest_route(ctx, &identity, &body),
         (Method::Get, "/api/v1/file/versions") => file_versions(ctx, &identity),
+        (Method::Get, "/api/v1/notifications") => match block_on(collab::list_notifications(&identity.user.id, 50)) {
+            Ok((list, unread)) => json_reply(200, json!({ "ok": true, "notifications": list, "unread": unread })),
+            Err(e) => error(500, e),
+        },
+        (Method::Post, "/api/v1/notifications/read") => {
+            #[derive(Deserialize, Default)]
+            struct Read {
+                #[serde(default)]
+                ids: Vec<i64>,
+            }
+            let req: Read = serde_json::from_slice(&body).unwrap_or_default();
+            match block_on(collab::mark_read(&identity.user.id, &req.ids)) {
+                Ok(n) => json_reply(200, json!({ "ok": true, "marked": n })),
+                Err(e) => error(500, e),
+            }
+        }
+        (_, p) if p == "/api/v1/comments" || p.starts_with("/api/v1/comments/") => comments_route(ctx, &identity, &p["/api/v1/comments".len()..], &body),
         (Method::Get, "/api/v1/org/people") => match block_on(crate::commands::projects::org_people(&identity)) {
             Ok(people) => json_reply(200, json!({ "ok": true, "people": people })),
             Err(e) => error(500, e),
@@ -509,6 +527,89 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
                 return projects_route(ctx, &identity, rest, &body);
             }
             error(404, "Not found")
+        }
+    }
+}
+
+// ── Comments ────────────────────────────────────────────────────────────
+
+/// `GET /api/v1/comments?projectPath=…&page=wiki/x.md`, `POST /api/v1/comments`
+/// {projectPath, page, body}, `POST /api/v1/comments/{id}` {projectPath,
+/// action: resolve | reopen | delete}. Anyone who can read the project may
+/// comment; editors and owners moderate.
+fn comments_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
+    let bctx = bridge::Ctx { identity, config: ctx.config };
+    let access_for = |project_path: &str| -> Result<&tenancy::WorkspaceAccess, Reply> {
+        bctx.check_path(project_path, false).map_err(|e| error(403, e))?;
+        bctx.workspace_for(Path::new(project_path)).ok_or_else(|| error(403, "No access"))
+    };
+    if ctx.method == Method::Get {
+        let (Some(project_path), Some(page)) = (ctx.param("projectPath"), ctx.param("page")) else {
+            return error(400, "projectPath and page are required");
+        };
+        let access = match access_for(&project_path) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        return match block_on(collab::list_comments(&access.workspace.id, &page)) {
+            Ok(list) => json_reply(200, json!({ "ok": true, "comments": list })),
+            Err(e) => error(500, e),
+        };
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Post {
+        project_path: String,
+        #[serde(default)]
+        page: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        action: String,
+    }
+    let req: Post = match body_json(body) {
+        Ok(req) => req,
+        Err(reply) => return reply,
+    };
+    let access = match access_for(&req.project_path) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let project_id = access.workspace.id.clone();
+    let project_name = access.workspace.name.clone();
+    let id = rest.trim_matches('/');
+    if id.is_empty() {
+        let owner = access.workspace.owner_user_id.clone();
+        match block_on(collab::add_comment(&project_id, &req.page, &identity.user.id, &req.body, owner.as_deref())) {
+            Ok((comment, audience)) => {
+                let who = if identity.user.name.is_empty() { identity.user.email.clone() } else { identity.user.name.clone() };
+                let page_name = req.page.rsplit('/').next().unwrap_or(&req.page).trim_end_matches(".md").to_string();
+                let preview: String = req.body.chars().take(140).collect();
+                for user in audience {
+                    block_on(collab::notify(
+                        &user,
+                        "comment",
+                        &format!("{who} commented on {page_name} in {project_name}"),
+                        &preview,
+                        Some(&project_id),
+                        Some(&req.page),
+                        Some(&identity.user.id),
+                    ));
+                }
+                activity(identity, Some(&project_id), "comment.added", &req.page, json!({}));
+                json_reply(200, json!({ "ok": true, "comment": comment }))
+            }
+            Err(e) => error(400, e),
+        }
+    } else {
+        let Ok(comment_id) = id.parse::<i64>() else { return error(400, "Invalid comment id") };
+        let moderate = access.role == "owner" || access.role == "editor";
+        match block_on(collab::change_comment(comment_id, &project_id, &identity.user.id, moderate, &req.action)) {
+            Ok(page) => {
+                activity(identity, Some(&project_id), &format!("comment.{}", req.action), &page, json!({}));
+                json_reply(200, json!({ "ok": true }))
+            }
+            Err(e) => error(403, e),
         }
     }
 }
@@ -829,6 +930,11 @@ fn log_job_result(config: &ServerConfig, job_id: &str, status: &str, error_text:
         _ => "import.failed",
     };
     activity(&identity, project.as_deref(), action, &name, json!({ "pages": pages, "error": error_text }));
+    if status != "cancelled" {
+        let title = if status == "done" { format!("Import finished: {name}") } else { format!("Import failed: {name}") };
+        let body = if status == "done" { format!("{pages} wiki pages written.") } else { error_text.unwrap_or("").chars().take(200).collect() };
+        block_on(collab::notify(&identity.user.id, "import", &title, &body, project.as_deref(), None, None));
+    }
 }
 
 /// `GET /api/v1/ingest?projectPath=…` lists the queue; `POST` enqueues or
@@ -1035,6 +1141,17 @@ fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Re
             match body_json::<Add>(body) {
                 Ok(req) => block_on(projects::add_member(identity, id, &req.email, req.role.as_deref().unwrap_or("viewer"))).map(|m| {
                     activity(identity, Some(id), "member.added", &m.person.email, json!({ "role": m.role }));
+                    let name = block_on(projects::get_for(identity, id)).ok().flatten().map(|p| p.name).unwrap_or_default();
+                    let who = if identity.user.name.is_empty() { identity.user.email.clone() } else { identity.user.name.clone() };
+                    block_on(collab::notify(
+                        &m.person.id,
+                        "share",
+                        &format!("{who} shared “{name}” with you"),
+                        &format!("You can {} it.", if m.role == "editor" { "edit" } else { "read" }),
+                        Some(id),
+                        None,
+                        Some(&identity.user.id),
+                    ));
                     json!({ "member": m })
                 }),
                 Err(reply) => return reply,

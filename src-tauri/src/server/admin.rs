@@ -271,6 +271,10 @@ pub async fn accept_invite(token: &str, name: &str, password: &str, workspaces_r
     };
     super::auth::set_password(&user.id, password).await?;
     log(&org_id, None, Some(&user.id), "invite.accepted", &email, json!({ "role": role, "invitedBy": invited_by })).await;
+    if let Some(inviter) = &invited_by {
+        let who = if name.trim().is_empty() { email.clone() } else { name.trim().to_string() };
+        super::collab::notify(inviter, "joined", &format!("{who} joined"), &format!("{email} accepted your invitation."), None, None, Some(&user.id)).await;
+    }
     Ok(user.id)
 }
 

@@ -401,6 +401,59 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let emit = ctx.emitter();
                 to_json(crate::commands::file_sync::rescan_project_files_with(&emit, project_id, path, a.source_watch_config, a.watch_roots_only)?)
             }
+            // Page history from durable storage (every saved version, by
+            // whom); without it the local history commands below apply.
+            "list_file_history" | "restore_file_history" if super::durable().is_some() => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    project_path: String,
+                    file_path: String,
+                    #[serde(default)]
+                    entry_id: String,
+                }
+                let a: A = parse(args)?;
+                let write = command == "restore_file_history";
+                ctx.check_path(&a.project_path, write)?;
+                ctx.check_path(&a.file_path, write)?;
+                let st = super::durable().expect("checked");
+                let access = ctx.workspace_for(Path::new(&a.file_path)).ok_or("No access")?;
+                let root = PathBuf::from(&access.workspace.project_path);
+                let rel = Path::new(&a.file_path)
+                    .strip_prefix(&root)
+                    .map_err(|_| "File is outside its project".to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let root = root.canonicalize().unwrap_or(root);
+                if write {
+                    let version: i32 = a.entry_id.trim_start_matches('v').parse().map_err(|_| "Unknown history entry".to_string())?;
+                    let bytes = block_on(st.version_bytes(&root, &rel, version))?;
+                    let text = String::from_utf8(bytes).map_err(|_| "Only text files can be restored here".to_string())?;
+                    std::fs::write(&a.file_path, &text).map_err(|e| format!("restore failed: {e}"))?;
+                    return Ok(Value::String(text));
+                }
+                let versions = block_on(st.versions(&root, &rel))?;
+                let names = block_on(people_names(versions.iter().map(|v| v.created_by.clone()).collect()))?;
+                let mut entries = Vec::new();
+                // Oldest first, like the desktop history.
+                for v in versions.iter().rev() {
+                    if v.deleted || v.size > 1_000_000 {
+                        continue;
+                    }
+                    let Ok(bytes) = block_on(st.version_bytes(&root, &rel, v.version)) else { continue };
+                    let Ok(content) = String::from_utf8(bytes) else { continue };
+                    let millis = chrono::DateTime::parse_from_rfc3339(&v.created_at).map(|t| t.timestamp_millis()).unwrap_or(0);
+                    entries.push(json!({
+                        "id": format!("v{}", v.version),
+                        "path": a.file_path,
+                        "timestamp": millis,
+                        "author": names.get(&v.created_by).cloned().unwrap_or_else(|| "someone".into()),
+                        "tool": format!("version {}", v.version),
+                        "content": content,
+                    }));
+                }
+                Ok(Value::Array(entries))
+            }
             "stop_project_file_watcher" => Ok(Value::Null),
             "retry_file_change_task" | "ignore_file_change_task" => {
                 #[derive(Deserialize)]
@@ -421,6 +474,16 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
         }
     })())
     .filter(|r| !matches!(r, Err(e) if e.is_empty()))
+}
+
+/// Display names for user ids (name, else email).
+async fn people_names(ids: Vec<String>) -> Result<std::collections::HashMap<String, String>, String> {
+    let client = crate::commands::tenancy::schema_ready().await?;
+    let rows = client
+        .query("SELECT id, COALESCE(NULLIF(name, ''), email) FROM llmwiki_users WHERE id = ANY($1)", &[&ids])
+        .await
+        .map_err(|e| format!("people lookup failed: {e}"))?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 fn figure_step(ctx: &Ctx) -> Option<crate::commands::knowledge_graph::FigureStep> {

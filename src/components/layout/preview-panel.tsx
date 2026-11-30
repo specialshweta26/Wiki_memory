@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef } from "react"
+import { useEffect, useCallback, useRef, useState } from "react"
 import { ArrowLeft, ArrowRight, X } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -7,9 +7,16 @@ import { getFileCategory, isBinary, isExtractedTextPreviewFile } from "@/lib/fil
 import { WikiEditor } from "@/components/editor/wiki-editor"
 import { FilePreview } from "@/components/editor/file-preview"
 import { getFileName } from "@/lib/path-utils"
+import { SERVER_MODE, getMe, type ServerMe } from "@/web/shims/server"
+import { PageComments } from "@/web/collab"
 
 export function PreviewPanel() {
   const { t } = useTranslation()
+  const project = useWikiStore((s) => s.project)
+  const [me, setMe] = useState<ServerMe | null>(null)
+  useEffect(() => {
+    if (SERVER_MODE) getMe().then(setMe).catch(() => setMe(null))
+  }, [])
   const selectedFile = useWikiStore((s) => s.selectedFile)
   const fileContent = useWikiStore((s) => s.fileContent)
   const previewContentPath = useWikiStore((s) => s.previewContentPath)
@@ -155,6 +162,10 @@ export function PreviewPanel() {
           />
         )}
       </div>
+      {/* Hosted app: discussion for each wiki page, pinned below it. */}
+      {SERVER_MODE && project && category === "markdown" && externalPreview?.path !== selectedFile && (
+        <PageComments key={selectedFile} projectPath={project.path} filePath={selectedFile} me={me} />
+      )}
     </div>
   )
 }

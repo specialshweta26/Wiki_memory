@@ -128,9 +128,24 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 
 **Verified in the browser:** the admin created an invite in the console; the invitee opened the link, set a password and landed signed in on the projects home, seeing only organization-wide projects. Through the API, the new user's actions appeared in their project feed and in the admin audit, and a member was refused the audit log.
 
-**Not built yet in phase 4:**
+**Second part, also built** (`src-tauri/src/server/collab.rs`, `src/web/collab.tsx`):
+- **Comments on wiki pages:**
+  - Anyone who can read the project may comment (viewers included).
+  - Authors and editors resolve or reopen comments; authors and the owner delete them.
+  - A comments bar is pinned under each wiki page, and updates live when someone comments.
+- **Notifications:**
+  - Someone shared a project with you.
+  - Someone commented on a page you discussed, or in your project.
+  - An import you queued finished or failed.
+  - Someone accepted your invitation.
+
+  They show on a bell with an unread count, pushed live through the `notification` event. Your own actions never notify you.
+- **Page history:** the app's existing file-history screen now reads durable storage versions when `LLM_WIKI_STORAGE` is set. Each saved version is listed with its author, and restoring writes a new version. Viewers cannot restore.
+- **Account chip:** now an initials badge next to the bell, so it does not cover page controls.
+
+**Verified in the browser:** Meera saw the unread bell and read Ravi's comment. She opened the page's comments bar and posted a comment, which reached Ravi as a notification. Through the API, a viewer was refused a restore, and the share and comment notifications reached exactly the right people.
+
+**Still not built in phase 4:**
 - Google sign-in (needs an OAuth client in your Google Cloud project).
-- Email delivery of invitations (needs SMTP or an email service).
-- Comments and notifications.
-- A page-history screen (the API exists: `/api/v1/file/versions`).
+- Email delivery of invitations and notifications (needs SMTP or an email service).
 - Groups.
