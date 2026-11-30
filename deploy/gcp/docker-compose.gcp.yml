@@ -1,0 +1,38 @@
+# Runs on the VM: server + Postgres (pgvector) + Caddy (HTTPS).
+# Files live on the VM's persistent disk under /srv/llm-wiki.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: llmwiki
+      POSTGRES_PASSWORD_FILE: /run/llm-wiki/db_password
+      POSTGRES_DB: llmwiki
+    volumes:
+      - /srv/llm-wiki/postgres:/var/lib/postgresql/data
+      - /srv/llm-wiki/secrets:/run/llm-wiki:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmwiki -d llmwiki"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  server:
+    image: ${LLM_WIKI_IMAGE}
+    env_file: /srv/llm-wiki/secrets/server.env
+    volumes:
+      - /srv/llm-wiki/data:/var/lib/llm-wiki/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    environment:
+      LLM_WIKI_DOMAIN: ${LLM_WIKI_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /srv/llm-wiki/caddy:/data
+    depends_on: [server]
+    restart: unless-stopped

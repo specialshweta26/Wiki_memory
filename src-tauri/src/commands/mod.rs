@@ -14,6 +14,7 @@ pub mod memory;
 pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;
+pub mod projects;
 pub mod rerank;
 pub mod search;
 pub mod section_links;

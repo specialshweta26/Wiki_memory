@@ -280,13 +280,23 @@ fn handle(config: &ServerConfig, mut request: Request) {
 }
 
 fn identity(ctx: &Ctx) -> Result<Option<Identity>, String> {
-    if let Some(key) = ctx.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim) {
-        if key.starts_with(tenancy::KEY_PREFIX) {
-            return block_on(tenancy::authenticate(key));
+    let found = 'found: {
+        if let Some(key) = ctx.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim) {
+            if key.starts_with(tenancy::KEY_PREFIX) {
+                break 'found block_on(tenancy::authenticate(key))?;
+            }
         }
-    }
-    match ctx.cookie(auth::SESSION_COOKIE) {
-        Some(token) => block_on(auth::session_identity(&token)),
+        match ctx.cookie(auth::SESSION_COOKIE) {
+            Some(token) => block_on(auth::session_identity(&token))?,
+            None => None,
+        }
+    };
+    // Projects the user can open join the path guard's list.
+    match found {
+        Some(mut identity) => {
+            identity.workspaces.extend(block_on(crate::commands::projects::access_entries(&identity))?);
+            Ok(Some(identity))
+        }
         None => Ok(None),
     }
 }
@@ -351,9 +361,16 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/llm/embeddings") => proxy_llm(ctx, &body, true),
         (Method::Post, "/api/v1/admin/users") => admin_create_user(ctx, &identity, &body),
         (Method::Post, "/api/v1/admin/workspaces") => admin_create_workspace(ctx, &identity, &body),
+        (Method::Get, "/api/v1/org/people") => match block_on(crate::commands::projects::org_people(&identity)) {
+            Ok(people) => json_reply(200, json!({ "ok": true, "people": people })),
+            Err(e) => error(500, e),
+        },
         _ => {
             if let Some(name) = path.strip_prefix("/api/v1/store/") {
                 return store(ctx, &identity, name, &body);
+            }
+            if let Some(rest) = path.strip_prefix("/api/v1/projects") {
+                return projects_route(ctx, &identity, rest, &body);
             }
             error(404, "Not found")
         }
@@ -490,6 +507,91 @@ fn admin_create_workspace(ctx: &Ctx, identity: &Identity, body: &[u8]) -> Reply 
     match block_on(tenancy::create_shared_workspace(&identity.org.id, &req.name, &folder, &req.member_role)) {
         Ok(workspace) => json_reply(200, json!({ "ok": true, "workspace": workspace })),
         Err(e) => error(400, e),
+    }
+}
+
+// ── Projects ────────────────────────────────────────────────────────────
+
+fn status_for(e: &str) -> u16 {
+    if e.starts_with("Unknown project") {
+        404
+    } else if e.starts_with("Only the project owner") {
+        403
+    } else {
+        400
+    }
+}
+
+/// `/api/v1/projects…` (see plans/multi-user-collaboration.md).
+fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
+    use crate::commands::projects;
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let result: Result<Value, String> = match (&ctx.method, parts.as_slice()) {
+        (Method::Get, []) => block_on(projects::list_for(identity)).map(|mut list| {
+            list.extend(projects::workspace_projects(identity));
+            json!({ "projects": list })
+        }),
+        (Method::Post, []) => {
+            #[derive(Deserialize)]
+            struct New {
+                name: String,
+                #[serde(default)]
+                description: String,
+                #[serde(default)]
+                visibility: Option<String>,
+            }
+            match body_json::<New>(body) {
+                Ok(req) => {
+                    let root = ctx.config.data_dir.join("workspaces").join("projects");
+                    block_on(projects::create(identity, &req.name, &req.description, req.visibility.as_deref().unwrap_or("private"), &root))
+                        .map(|p| json!({ "project": p }))
+                }
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Get, [id]) => match block_on(projects::get_for(identity, id)) {
+            Ok(Some(p)) => Ok(json!({ "project": p })),
+            Ok(None) => Err(format!("Unknown project: {id}")),
+            Err(e) => Err(e),
+        },
+        (Method::Patch, [id]) => match body_json::<projects::ProjectUpdate>(body) {
+            Ok(change) => block_on(projects::update(identity, id, change)).map(|p| json!({ "project": p })),
+            Err(reply) => return reply,
+        },
+        (Method::Delete, [id]) => block_on(projects::archive(identity, id)).map(|_| json!({ "archived": id })),
+        (Method::Get, [id, "members"]) => block_on(projects::members(identity, id)).map(|m| json!({ "members": m })),
+        (Method::Post, [id, "members"]) => {
+            #[derive(Deserialize)]
+            struct Add {
+                email: String,
+                #[serde(default)]
+                role: Option<String>,
+            }
+            match body_json::<Add>(body) {
+                Ok(req) => block_on(projects::add_member(identity, id, &req.email, req.role.as_deref().unwrap_or("viewer")))
+                    .map(|m| json!({ "member": m })),
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Patch, [id, "members", user_id]) => {
+            #[derive(Deserialize)]
+            struct Role {
+                role: String,
+            }
+            match body_json::<Role>(body) {
+                Ok(req) => block_on(projects::set_member_role(identity, id, user_id, &req.role)).map(|_| json!({})),
+                Err(reply) => return reply,
+            }
+        }
+        (Method::Delete, [id, "members", user_id]) => block_on(projects::remove_member(identity, id, user_id)).map(|_| json!({})),
+        _ => return error(404, "Not found"),
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            json_reply(200, value)
+        }
+        Err(e) => error(status_for(&e), e),
     }
 }
 
@@ -724,6 +826,7 @@ fn proxy_llm(ctx: &Ctx, body: &[u8], embeddings: bool) -> Reply {
         Ok(v) => v,
         Err(reply) => return reply,
     };
+    let openai_upstream = !embeddings && ctx.config.llm.as_ref().is_some_and(|l| l.provider == "openai");
     let (url, key, model) = if embeddings {
         let Some(cfg) = &ctx.config.embedding else { return error(503, "The server has no embedding model configured") };
         (cfg.endpoint.clone(), cfg.api_key.clone(), cfg.model.clone())
@@ -736,6 +839,7 @@ fn proxy_llm(ctx: &Ctx, body: &[u8], embeddings: bool) -> Reply {
     };
     // The server decides which model is used and paid for.
     payload["model"] = Value::String(model);
+    adapt_for_upstream(&mut payload, openai_upstream);
     let streaming = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     let (meta_tx, meta_rx) = std::sync::mpsc::channel::<Result<(u16, String), String>>();
@@ -786,9 +890,34 @@ fn proxy_llm(ctx: &Ctx, body: &[u8], embeddings: bool) -> Reply {
     }
 }
 
+/// The browser speaks generic OpenAI-compatible chat. OpenAI's current models
+/// reject `max_tokens` and want `max_completion_tokens`, which the desktop
+/// app sends when it knows the provider is OpenAI.
+fn adapt_for_upstream(payload: &mut Value, openai: bool) {
+    if !openai {
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(max) = obj.remove("max_tokens") {
+            obj.entry("max_completion_tokens").or_insert(max);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openai_upstream_gets_max_completion_tokens() {
+        let mut body = json!({"model": "m", "max_tokens": 900, "messages": []});
+        adapt_for_upstream(&mut body, true);
+        assert_eq!(body["max_completion_tokens"], 900);
+        assert!(body.get("max_tokens").is_none());
+        let mut other = json!({"max_tokens": 900});
+        adapt_for_upstream(&mut other, false);
+        assert_eq!(other["max_tokens"], 900, "other providers keep max_tokens");
+    }
 
     #[test]
     fn decode_and_store_names() {

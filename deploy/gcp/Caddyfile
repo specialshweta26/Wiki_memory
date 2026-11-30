@@ -1,0 +1,18 @@
+# HTTPS with an automatic Let's Encrypt certificate for LLM_WIKI_DOMAIN.
+{$LLM_WIKI_DOMAIN} {
+	encode gzip
+	# Long-polled events and streamed model replies must not be buffered.
+	reverse_proxy server:8080 {
+		flush_interval -1
+		transport http {
+			read_timeout 10m
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "DENY"
+	}
+	request_body {
+		max_size 500MB
+	}
+}

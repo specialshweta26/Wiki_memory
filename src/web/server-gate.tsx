@@ -101,7 +101,7 @@ function LoginForm({ onSignedIn }: { onSignedIn: () => void }) {
 function AccountBar({ me }: { me: ServerMe }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="fixed bottom-3 left-3 z-50 text-xs">
+    <div className="fixed bottom-3 right-3 z-50 flex flex-col items-end text-xs">
       {open && (
         <div className="mb-2 w-64 rounded-md border bg-popover p-3 text-popover-foreground shadow-md">
           <div className="font-medium">{me.user.name || me.user.email}</div>

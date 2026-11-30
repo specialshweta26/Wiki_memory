@@ -17,6 +17,8 @@ import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
 import { AppLayout } from "@/components/layout/app-layout"
 import { WelcomeScreen } from "@/components/project/welcome-screen"
+import { ProjectsHome } from "@/web/projects-home"
+import { SERVER_MODE } from "@/web/shims/server"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
 import type { WikiProject } from "@/types/wiki"
 import { useAppDialog } from "@/stores/app-dialog-store"
@@ -653,6 +655,11 @@ function App() {
         Loading...
       </div>
     )
+  }
+
+  if (!project && SERVER_MODE) {
+    // Hosted app: projects are created and shared on the server, not picked as folders.
+    return <ProjectsHome onOpen={handleSelectRecent} />
   }
 
   if (!project) {
