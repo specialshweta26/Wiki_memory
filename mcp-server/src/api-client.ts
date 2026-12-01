@@ -300,6 +300,10 @@ export class LlmWikiApiClient {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories/search`, { method: "POST", body: { query, ...scope } })
   }
 
+  async answerFromMemory(projectId = "current", question: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/answer`, { method: "POST", body: { question, ...scope } })
+  }
+
   async listMemories(projectId = "current", scope: { userId?: string; agentId?: string; runId?: string; limit?: number; includeReplaced?: boolean } = {}): Promise<Record<string, unknown>> {
     const params = new URLSearchParams()
     for (const [key, value] of Object.entries(scope)) {

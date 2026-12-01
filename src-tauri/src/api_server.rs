@@ -459,6 +459,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
         (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(host, project_id, body),
+        (&Method::Post, ["projects", project_id, "memories", "answer"]) => handle_memory_answer(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
             handle_memory_update(host, project_id, memory_id, body)
@@ -3638,6 +3639,52 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
             "messages": messages.unwrap_or_default(),
         })),
         Err(e) => err(500, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryAnswerRequest {
+    question: String,
+    #[serde(default, flatten)]
+    scope: commands::memory::MemoryScope,
+    #[serde(default)]
+    limit: Option<i64>,
+    /// Split the question into several searches (default true).
+    #[serde(default)]
+    plan: Option<bool>,
+}
+
+/// Answer a question from memories and past messages (see
+/// commands/memory_answer.rs).
+fn handle_memory_answer(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let mut req: MemoryAnswerRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.question.trim().is_empty() {
+        return err(400, "question is required");
+    }
+    let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
+        return err(400, "Configure a chat model to answer from memory");
+    };
+    req.scope = host.memory_scope(std::mem::take(&mut req.scope));
+    let embedding = host.embedding();
+    match tauri::async_runtime::block_on(commands::memory_answer::answer(
+        &project.path,
+        &req.question,
+        &req.scope,
+        req.limit.unwrap_or(20),
+        req.plan.unwrap_or(true),
+        &llm,
+        embedding.as_ref(),
+    )) {
+        Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
+        Err(e) => err(502, e),
     }
 }
 

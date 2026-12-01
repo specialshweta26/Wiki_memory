@@ -14,6 +14,7 @@ pub mod file_sync;
 pub mod fs;
 pub mod knowledge_graph;
 pub mod memory;
+pub mod memory_answer;
 pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;

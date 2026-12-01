@@ -93,4 +93,4 @@ LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080 LLM_WIKI_API_TOKEN=lwk_… node scri
 
 ## Memory and learning (later the same day)
 
-The memory gaps listed above are now built: learning from conversations (memories and private graph facts), session memory, answer feedback used in ranking, "what changed" questions, and per-project graph models. LLM Wiki memory scored 0.785 on LoCoMo (two conversations, J score), up from 0.202; Cognee reports 0.91 on all ten. See [memory-and-learning.md](memory-and-learning.md).
+The memory gaps listed above are now built: learning from conversations (memories and private graph facts), session memory, answer feedback used in ranking, "what changed" questions, and per-project graph models. LLM Wiki memory scored 0.811 on LoCoMo (two conversations, J score), up from 0.202; Cognee reports 0.91 on all ten. See [memory-and-learning.md](memory-and-learning.md).

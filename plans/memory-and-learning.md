@@ -13,6 +13,14 @@ What LLM Wiki now learns from use, how it is kept private, and how it is measure
 - **Graph facts.** What the person states also becomes knowledge-graph facts, with evidence pointing at the conversation (`conversations/<session id>`), extracted the same way as from documents (`knowledge_graph::learn_from_conversation`). This only happens in projects that already have a graph built from their documents.
 - **Who triggers it.** The app's chat sets `learn: true` on its requests. API and MCP callers opt in, so scripts and tests do not fill anyone's memory.
 
+## 1b. Answering from memory
+
+`POST /projects/{id}/memories/answer` {question, userId/agentId/runId, limit, plan} answers a question from memories and past messages (`commands/memory_answer.rs`). It's also the `answer` action of the `llm_wiki_memory` MCP tool.
+
+1. **Several searches.** A question that combines several people, events or periods is split into up to three searches (one quick model call). The question's own search runs while that plan is made.
+2. Each search covers memories and the messages as written. The results are merged by rank, so items found by several searches come first.
+3. **Inference.** The answer may conclude what the evidence implies without stating it ("Likely not; her own struggles were why she chose counselling"). It says it doesn't know only when nothing relates.
+
 ## 2. Private by default on the hosted server
 
 - Memories are always the signed-in person's.
@@ -69,9 +77,10 @@ Category 5 (adversarial) is skipped, as usual. Results on the first two conversa
 | Before: facts about "the user" only, no dates | 0.163 | 0.048 | 0.308 | 0.289 | **0.202** |
 | Named people and absolute dates, a whole session per call | 0.256 | 0.635 | 0.462 | 0.500 | **0.489** |
 | Same, 8 messages per call (closer to the app, which learns per exchange) | 0.372 | 0.698 | 0.385 | 0.596 | **0.571** |
-| **Plus the messages kept as written and searched next to memories** | 0.558 | 0.921 | 0.462 | 0.833 | **0.785** |
+| Plus the messages kept as written and searched next to memories | 0.558 | 0.921 | 0.462 | 0.833 | **0.785** |
+| **Plus the product's answer step: several searches per question, and inference** (`--product`) | 0.605 | 0.937 | 0.615 | 0.842 | **0.811** |
 
-Memory search takes about 0.7 to 0.9 s (median). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
+Memory search takes about 0.7 to 0.9 s (median); the full answer step about 4 s (median 4.3 s, including the planning call). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
 
 For context: Mem0 reports about 0.67 on LoCoMo, and Cognee reports 0.91; both are the vendors' own figures, on all ten conversations. This run covers two conversations, so it is indicative. Next steps that would likely raise the score:
 - run the extraction with more context (the previous session's summary);

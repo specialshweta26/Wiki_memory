@@ -108,6 +108,21 @@ def ingest(sample, base, token, project, batch):
     return added
 
 
+def answer_with_product(item, base, token, project, key, model, limit, plan):
+    """The product answers (POST .../memories/answer: planned searches over
+    memories and messages, then an answer); the script only judges."""
+    started = time.time()
+    found = api(base, token, f"/projects/{project}/memories/answer",
+                {"question": item["question"], "runId": item["run"], "limit": limit, "plan": plan})
+    result = found.get("result") or {}
+    answer = result.get("answer", "")
+    elapsed = int((time.time() - started) * 1000)
+    raw = chat(JUDGE_PROMPT.format(question=item["question"], gold=item["gold"], answer=answer), key, model)
+    correct = '"CORRECT"' in raw.upper().replace("'", '"') or raw.strip().upper().startswith("CORRECT")
+    return {**item, "answer": answer, "correct": correct, "queries": result.get("queries", []),
+            "memories": len(result.get("memories") or []), "messages": len(result.get("messages") or []), "search_ms": elapsed}
+
+
 def answer_one(item, base, token, project, key, model, limit):
     run = item["run"]
     started = time.time()
@@ -138,6 +153,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--batch", type=int, default=0, help="messages per memory call (0: a whole session)")
     parser.add_argument("--skip-ingest", action="store_true")
+    parser.add_argument("--product", action="store_true", help="answer with the server's memory answer step (memories/answer)")
+    parser.add_argument("--no-plan", action="store_true", help="with --product: one search per question")
     parser.add_argument("--out")
     args = parser.parse_args()
 
@@ -161,7 +178,10 @@ def main():
     ]
     rows = []
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        futures = [pool.submit(answer_one, item, base, token, args.project, key, model, args.limit) for item in items]
+        if args.product:
+            futures = [pool.submit(answer_with_product, item, base, token, args.project, key, model, args.limit, not args.no_plan) for item in items]
+        else:
+            futures = [pool.submit(answer_one, item, base, token, args.project, key, model, args.limit) for item in items]
         for i, future in enumerate(concurrent.futures.as_completed(futures), 1):
             rows.append(future.result())
             if i % 25 == 0:
@@ -174,7 +194,7 @@ def main():
             print(f"  {name:12} {sum(r['correct'] for r in part) / len(part):.3f}  ({len(part)})")
     print(f"  {'overall':12} {sum(r['correct'] for r in rows) / len(rows):.3f}")
     ms = sorted(r["search_ms"] for r in rows)
-    print(f"  memory search median {ms[len(ms) // 2]} ms")
+    print(f"  {'answer' if args.product else 'memory search'} median {ms[len(ms) // 2]} ms")
     if args.out:
         json.dump(rows, open(args.out, "w"), indent=2)
 
