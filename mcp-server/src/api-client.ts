@@ -179,8 +179,12 @@ export function normalizeBaseUrl(value?: string): string {
   return raw.replace(/\/+$/, "")
 }
 
-function apiPath(path: string): string {
-  return path.startsWith("/api/v1") ? path : `/api/v1${path.startsWith("/") ? path : `/${path}`}`
+/** Where the project API lives: `/api/v1` on the desktop app, `/api/v1/agent` on llm-wiki-server. */
+export const DESKTOP_API_PREFIX = "/api/v1"
+export const SERVER_API_PREFIX = "/api/v1/agent"
+
+function apiPath(path: string, prefix = DESKTOP_API_PREFIX): string {
+  return path.startsWith("/api/v1") ? path : `${prefix}${path.startsWith("/") ? path : `/${path}`}`
 }
 
 function requireObject(value: unknown, context: string): Record<string, unknown> {
@@ -212,15 +216,28 @@ export class LlmWikiApiClient {
   private readonly baseUrl: string
   private readonly token?: string
   private readonly fetchImpl: typeof fetch
+  private readonly prefix: string
 
   constructor(options: LlmWikiApiClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? process.env.LLM_WIKI_API_BASE_URL)
     this.token = options.token ?? process.env.LLM_WIKI_API_TOKEN
     this.fetchImpl = options.fetchImpl ?? fetch
+    const forced = process.env.LLM_WIKI_API_PREFIX?.trim().replace(/\/+$/, "")
+    this.prefix = forced || (this.token?.trim().startsWith("lwk_") ? SERVER_API_PREFIX : DESKTOP_API_PREFIX)
   }
 
   async health(): Promise<ApiHealth> {
-    return this.request("/health", { auth: false }) as Promise<ApiHealth>
+    const health = (await this.request("/health", { auth: false })) as ApiHealth
+    return this.hosted ? { ...health, hosted: true, baseUrl: this.baseUrl } : health
+  }
+
+  /**
+   * The desktop app serves the project API under `/api/v1`; the hosted
+   * llm-wiki-server serves it under `/api/v1/agent` to people with a
+   * personal `lwk_` key. `LLM_WIKI_API_PREFIX` overrides the choice.
+   */
+  get hosted(): boolean {
+    return this.prefix === SERVER_API_PREFIX
   }
 
   async projects(): Promise<{ projects: ApiProject[]; currentProject: ApiProject | null }> {
@@ -470,7 +487,8 @@ export class LlmWikiApiClient {
   }
 
   private async request(path: string, options: { method?: "GET" | "POST" | "PATCH" | "DELETE"; body?: unknown; auth?: boolean } = {}): Promise<Record<string, unknown>> {
-    const url = `${this.baseUrl}${apiPath(path)}`
+    // Health is served at /api/v1/health by both.
+    const url = `${this.baseUrl}${apiPath(path, path === "/health" ? DESKTOP_API_PREFIX : this.prefix)}`
     const headers: Record<string, string> = { Accept: "application/json" }
     if (options.auth !== false && this.token?.trim()) {
       headers.Authorization = `Bearer ${this.token.trim()}`
@@ -485,7 +503,8 @@ export class LlmWikiApiClient {
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
       })
     } catch (err) {
-      throw new Error(`LLM Wiki API request failed. Is the desktop app running? ${err instanceof Error ? err.message : String(err)}`)
+      const where = this.hosted ? `llm-wiki-server at ${this.baseUrl}` : "the desktop app"
+      throw new Error(`LLM Wiki API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
     }
 
     const text = await response.text()

@@ -326,6 +326,46 @@ pub async fn issue_api_key(user_id: &str, label: &str) -> Result<IssuedKey, Stri
     Ok(IssuedKey { id, key: secret, prefix })
 }
 
+/// A person's own keys (never the secrets), newest first.
+pub async fn list_api_keys(user_id: &str) -> Result<Vec<serde_json::Value>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let rows = client
+        .query(
+            "SELECT id, prefix, label, created_at::text, last_used_at::text FROM llmwiki_api_keys \
+             WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+            &[&user_id],
+        )
+        .await
+        .map_err(|err| db("list API keys", err))?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<_, String>(0),
+                "prefix": r.get::<_, String>(1),
+                "label": r.get::<_, String>(2),
+                "createdAt": r.get::<_, String>(3),
+                "lastUsedAt": r.get::<_, Option<String>>(4),
+            })
+        })
+        .collect())
+}
+
+/// Revoke one of a person's own keys.
+pub async fn revoke_own_api_key(user_id: &str, key_id: &str) -> Result<bool, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let n = client
+        .execute(
+            "UPDATE llmwiki_api_keys SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+            &[&key_id, &user_id],
+        )
+        .await
+        .map_err(|err| db("revoke API key", err))?;
+    Ok(n > 0)
+}
+
 pub async fn revoke_api_key(key_id: &str) -> Result<bool, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;

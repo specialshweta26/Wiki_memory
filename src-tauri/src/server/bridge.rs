@@ -202,7 +202,7 @@ impl<'a> Ctx<'a> {
         crate::commands::memory::MemoryScope { user_id: self.identity.user.id.clone(), ..Default::default() }
     }
 
-    fn emitter(&self) -> impl Fn(&str, Value) + '_ {
+    pub(crate) fn emitter(&self) -> impl Fn(&str, Value) + '_ {
         let user = self.identity.user.id.clone();
         move |event, payload| events::emit(&user, event, payload)
     }
@@ -594,7 +594,7 @@ async fn people_names(ids: Vec<String>) -> Result<std::collections::HashMap<Stri
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
-fn figure_step(ctx: &Ctx) -> Option<crate::commands::knowledge_graph::FigureStep> {
+pub(crate) fn figure_step(ctx: &Ctx) -> Option<crate::commands::knowledge_graph::FigureStep> {
     if !ctx.config.figures {
         return None;
     }

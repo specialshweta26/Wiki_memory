@@ -154,6 +154,14 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 - Chats saved before this change sat in one shared folder. The project's owner (an org admin, for org-wide workspaces) takes them over the first time they open the project's chats.
 - Fixed with it: after a write, the sync now also records files that were deleted (it used to see only files that still existed, so a restore could bring deleted pages and chats back).
 
+## Agents and the MCP server on the hosted app (2026-12-01)
+
+- The desktop app's project API for agents (`/api/v1/projects/…`: projects, files, search, source search, graph, knowledge graph, source index and history, reviews, memories, chat, page write and embed) is now shared code (`route_projects` and the `ApiHost` trait in `api_server.rs`). The hosted server serves it at `/api/v1/agent/…` for the signed-in person (`server/agent_api.rs`).
+- People create and revoke their own `lwk_` keys in the web app (account badge → API keys for agents). Keys are managed only from a signed-in browser, so a leaked key cannot mint more. Requests with a key skip the browser-only origin check.
+- On the server, agents see only projects the person can open, write only as owner or editor, and memories are pinned to the person.
+- The llm-wiki MCP server picks the server's routes when its token is an `lwk_` key. Claude Desktop and Claude Code on this machine now point at the local server (`http://127.0.0.1:8080`) with an admin key labelled "Claude (MCP)"; the previous settings are kept beside each config as `*.before-hosted-mcp`.
+- Not served on the server: streaming chat (the MCP server does not use it) and the desktop's `/admin` and tenant routes.
+
 **Still not built in phase 4:**
 - Google sign-in (needs an OAuth client in your Google Cloud project).
 - Email delivery of invitations and notifications (needs SMTP or an email service).

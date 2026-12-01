@@ -18,6 +18,28 @@ Optional:
 
 - `LLM_WIKI_API_BASE_URL` to override the default API base URL.
 
+## Using the hosted server (llm-wiki-server)
+
+The same tools work against the hosted web app instead of the desktop app, with no desktop app running:
+
+1. In the web app, open your account badge (bottom right) → **API keys for agents** → **Create key**. Copy the key, or **Copy MCP settings**; the key is shown once.
+2. Point the MCP server at the server and use your key:
+
+   ```json
+   "llm-wiki": {
+     "command": "node",
+     "args": ["/path/to/llm_wiki/mcp-server/dist/src/index.js"],
+     "env": { "LLM_WIKI_API_BASE_URL": "https://wiki.example.com", "LLM_WIKI_API_TOKEN": "lwk_…" }
+   }
+   ```
+
+A token starting with `lwk_` makes the MCP server use the server's agent routes (`/api/v1/agent/…`); `LLM_WIKI_API_PREFIX` overrides that choice. On the server, the tools act as you:
+
+- `llm_wiki_projects` lists the projects you can open; your personal workspace is `current`.
+- Writes (pages, rescans, indexes, graph builds, reviews) need owner or editor on the project; viewers can search, read and chat.
+- Memories are always your own, whatever `user_id` a tool call passes.
+- Revoke a key from the same screen; agents using it stop working at once.
+
 ## Build
 
 ```bash

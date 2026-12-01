@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { SIGNED_OUT_EVENT, getMe, serverJson, type ServerMe } from "@/web/shims/server"
 import { AdminConsole } from "@/web/admin-console"
 import { NotificationBell } from "@/web/collab"
+import { ApiKeysDialog } from "@/web/api-keys"
 
 /**
  * Sign-in for the web app served by llm-wiki-server. Shows a login form until
@@ -183,6 +184,7 @@ function initials(me: ServerMe) {
 function AccountBar({ me }: { me: ServerMe }) {
   const [open, setOpen] = useState(false)
   const [admin, setAdmin] = useState(false)
+  const [keys, setKeys] = useState(false)
   return (
     <div className="fixed bottom-3 right-3 z-50 flex flex-col items-end text-xs">
       {open && (
@@ -214,6 +216,16 @@ function AccountBar({ me }: { me: ServerMe }) {
           <button
             type="button"
             className="mt-2 w-full rounded border px-2 py-1 hover:bg-accent"
+            onClick={() => {
+              setOpen(false)
+              setKeys(true)
+            }}
+          >
+            API keys for agents
+          </button>
+          <button
+            type="button"
+            className="mt-2 w-full rounded border px-2 py-1 hover:bg-accent"
             onClick={async () => {
               await serverJson("/api/v1/auth/logout", { method: "POST" }).catch(() => undefined)
               window.location.reload()
@@ -236,6 +248,7 @@ function AccountBar({ me }: { me: ServerMe }) {
         </button>
       </div>
       {admin && <AdminConsole selfId={me.user.id} onClose={() => setAdmin(false)} />}
+      {keys && <ApiKeysDialog onClose={() => setKeys(false)} />}
     </div>
   )
 }

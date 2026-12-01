@@ -378,3 +378,31 @@ test("memory calls use the scoped memory routes and methods", async () => {
   assert.equal(JSON.parse(calls[0]!.body!).userId, "asha")
   assert.equal(JSON.parse(calls[1]!.body!).limit, 5)
 })
+
+test("a personal lwk_ key uses the hosted server's agent routes", async () => {
+  const urls: string[] = []
+  const fetchImpl: typeof fetch = async (input) => {
+    urls.push(String(input))
+    return new Response(JSON.stringify({ ok: true, projects: [], results: [] }), { status: 200 })
+  }
+  const client = new LlmWikiApiClient({ baseUrl: "https://wiki.example.com/", token: "lwk_abc", fetchImpl })
+  await client.projects()
+  await client.search("p1", "returns")
+  const health = await client.health()
+  assert.deepEqual(urls, [
+    "https://wiki.example.com/api/v1/agent/projects",
+    "https://wiki.example.com/api/v1/agent/projects/p1/search",
+    "https://wiki.example.com/api/v1/health",
+  ])
+  assert.equal(health.hosted, true)
+})
+
+test("the desktop token keeps the desktop routes", async () => {
+  const urls: string[] = []
+  const fetchImpl: typeof fetch = async (input) => {
+    urls.push(String(input))
+    return new Response(JSON.stringify({ ok: true, projects: [] }), { status: 200 })
+  }
+  await new LlmWikiApiClient({ token: "desktop-token", fetchImpl }).projects()
+  assert.deepEqual(urls, ["http://127.0.0.1:19828/api/v1/projects"])
+})

@@ -282,8 +282,8 @@ fn process_request(app: AppHandle, mut request: tiny_http::Request) {
 }
 
 pub(crate) struct ApiResponse {
-    status: u16,
-    body: Value,
+    pub(crate) status: u16,
+    pub(crate) body: Value,
 }
 
 pub(crate) fn ok(body: Value) -> ApiResponse {
@@ -373,73 +373,114 @@ fn handle_request(
     };
 
     match (method, parts.as_slice()) {
-        (&Method::Get, ["projects"]) => handle_projects(app),
-        (&Method::Get, ["projects", project_id, "files"]) => handle_files(app, project_id, query),
+        (&Method::Post, ["admin", ..]) | (&Method::Delete, ["admin", ..]) => handle_admin(app, method, parts.as_slice(), body),
+        _ => route_projects(&DesktopHost(app), method, parts.as_slice(), query, body)
+            .unwrap_or_else(|| err(404, "Not found")),
+    }
+}
+
+
+/// The `/projects/…` routes, for the desktop app and the hosted server
+/// alike. `None` for any other path.
+pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str], query: &str, body: &str) -> Option<ApiResponse> {
+    let writes = matches!(
+        (method, parts),
+        (&Method::Post, ["projects", _, "reviews", "resolve"])
+            | (&Method::Patch, ["projects", _, "reviews", _])
+            | (&Method::Delete, ["projects", _, "reviews", _])
+            | (&Method::Post, ["projects", _, "sources", "rescan"])
+            | (&Method::Post, ["projects", _, "sources", "index"])
+            | (&Method::Post, ["projects", _, "kg", "build"])
+            | (&Method::Post, ["projects", _, "pages", "embed"])
+            | (&Method::Post, ["projects", _, "pages", "write"])
+    );
+    let project = match parts {
+        ["projects", project_id, _, ..] => match host.resolve_project(project_id) {
+            Ok(project) => Some(project),
+            Err(e) => return Some(err(404, e)),
+        },
+        _ => None,
+    };
+    if writes {
+        if let Some(project) = &project {
+            if let Err(e) = host.check_write(project) {
+                return Some(err(403, e));
+            }
+        }
+    }
+    let response = match (method, parts) {
+        (&Method::Get, ["projects"]) => handle_projects(host),
+        (&Method::Get, ["projects", project_id, "files"]) => handle_files(host, project_id, query),
         (&Method::Get, ["projects", project_id, "files", "content"]) => {
-            handle_file_content(app, project_id, query)
+            handle_file_content(host, project_id, query)
         }
         (&Method::Get, ["projects", project_id, "reviews"]) => {
-            handle_reviews(app, project_id, query)
+            handle_reviews(host, project_id, query)
         }
         (&Method::Post, ["projects", project_id, "reviews", "resolve"]) => {
-            handle_bulk_resolve_reviews(app, project_id, body)
+            handle_bulk_resolve_reviews(host, project_id, body)
         }
         (&Method::Patch, ["projects", project_id, "reviews", review_id]) => {
-            handle_patch_review(app, project_id, review_id, body)
+            handle_patch_review(host, project_id, review_id, body)
         }
         (&Method::Delete, ["projects", project_id, "reviews", review_id]) => {
-            handle_delete_review(app, project_id, review_id)
+            handle_delete_review(host, project_id, review_id)
         }
-        (&Method::Post, ["projects", project_id, "search"]) => handle_search(app, project_id, body),
-        (&Method::Get, ["projects", project_id, "graph"]) => handle_graph(app, project_id, query),
+        (&Method::Post, ["projects", project_id, "search"]) => handle_search(host, project_id, body),
+        (&Method::Get, ["projects", project_id, "graph"]) => handle_graph(host, project_id, query),
         (&Method::Post, ["projects", project_id, "sources", "rescan"]) => {
-            handle_rescan(app, project_id)
+            handle_rescan(host, project_id)
         }
         (&Method::Post, ["projects", project_id, "sources", "search"]) => {
-            handle_source_search(app, project_id, body)
+            handle_source_search(host, project_id, body)
         }
         (&Method::Get, ["projects", project_id, "sources", "index"]) => {
-            handle_source_index_status(app, project_id)
+            handle_source_index_status(host, project_id)
         }
-        (&Method::Get, ["projects", project_id, "kg"]) => handle_kg_status(app, project_id),
+        (&Method::Get, ["projects", project_id, "kg"]) => handle_kg_status(host, project_id),
         (&Method::Get, ["projects", project_id, "sources", "history"]) => {
-            handle_source_history(app, project_id, query)
+            handle_source_history(host, project_id, query)
         }
         (&Method::Get, ["projects", project_id, "kg", "neighborhood"]) => {
-            handle_kg_neighborhood(app, project_id, query)
+            handle_kg_neighborhood(host, project_id, query)
         }
-        (&Method::Post, ["projects", project_id, "kg", "build"]) => handle_kg_build(app, project_id, body),
-        (&Method::Post, ["projects", project_id, "kg", "search"]) => handle_kg_search(app, project_id, body),
+        (&Method::Post, ["projects", project_id, "kg", "build"]) => handle_kg_build(host, project_id, body),
+        (&Method::Post, ["projects", project_id, "kg", "search"]) => handle_kg_search(host, project_id, body),
         (&Method::Post, ["projects", project_id, "sources", "index"]) => {
-            handle_source_index_build(app, project_id, body)
+            handle_source_index_build(host, project_id, body)
         }
         (&Method::Post, ["projects", project_id, "pages", "embed"]) => {
-            handle_embed_page(app, project_id, body)
+            handle_embed_page(host, project_id, body)
         }
         (&Method::Post, ["projects", project_id, "pages", "write"]) => {
-            handle_write_page(app, project_id, body)
+            handle_write_page(host, project_id, body)
         }
-        (&Method::Post, ["admin", ..]) | (&Method::Delete, ["admin", ..]) => handle_admin(app, method, parts.as_slice(), body),
-        (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(app, project_id, query),
-        (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(app, project_id, body),
-        (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(app, project_id, query),
-        (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(app, project_id, body),
-        (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(app, project_id, memory_id),
+        (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(host, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
+        (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(host, project_id, body),
+        (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
-            handle_memory_update(app, project_id, memory_id, body)
+            handle_memory_update(host, project_id, memory_id, body)
         }
         (&Method::Delete, ["projects", project_id, "memories", memory_id]) => {
-            handle_memory_delete(app, project_id, memory_id)
+            handle_memory_delete(host, project_id, memory_id)
         }
         (&Method::Get, ["projects", project_id, "memories", memory_id, "history"]) => {
-            handle_memory_history(app, project_id, memory_id)
+            handle_memory_history(host, project_id, memory_id)
         }
-        (&Method::Post, ["projects", project_id, "chat"]) => handle_chat(app, project_id, body),
+        (&Method::Post, ["projects", project_id, "chat"]) => handle_chat(host, project_id, body),
         (&Method::Post, ["projects", project_id, "chat", session_id, "cancel"]) => {
-            handle_cancel_chat(app, project_id, session_id)
+            handle_cancel_chat(host, project_id, session_id)
         }
-        _ => err(404, "Not found"),
+        _ => return None,
+    };
+    if writes && response.status < 300 {
+        if let Some(project) = &project {
+            host.after_write(project);
+        }
     }
+    Some(response)
 }
 
 fn should_rate_limit(method: &Method, url: &str) -> bool {
@@ -806,15 +847,74 @@ fn load_app_state(app: &AppHandle) -> Option<Value> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProjectEntry {
-    id: String,
-    name: String,
-    path: String,
-    current: bool,
+pub(crate) struct ProjectEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) current: bool,
 }
 
-fn handle_projects(app: &AppHandle) -> ApiResponse {
-    let projects = load_projects(app);
+/// What the `/projects/…` routes need from whoever serves them: the desktop
+/// app (its projects and Settings) or the hosted server (the signed-in
+/// person's projects and the server's models).
+pub(crate) trait ApiHost {
+    fn projects(&self) -> Vec<ProjectEntry>;
+    fn resolve_project(&self, project_id: &str) -> Result<ProjectEntry, String>;
+    fn embedding(&self) -> Option<commands::search::SearchEmbeddingConfig>;
+    fn runtime_config(&self, project_id: Option<&str>) -> AgentRuntimeConfig;
+    fn figure_step(&self, project_id: &str) -> Option<commands::knowledge_graph::FigureStep>;
+    fn rescan(&self, project: &ProjectEntry) -> Result<Value, String>;
+    fn sessions(&self) -> &agent::session::AgentSessionStore;
+    fn cancels(&self) -> &agent::cancel::AgentCancellationRegistry;
+    /// The memory scope a request may use; the server pins it to the caller.
+    fn memory_scope(&self, scope: commands::memory::MemoryScope) -> commands::memory::MemoryScope {
+        scope
+    }
+    /// Whether the caller may see or change this memory.
+    fn check_memory(&self, _project: &ProjectEntry, _id: i64) -> Result<(), ApiResponse> {
+        Ok(())
+    }
+    /// Whether the caller may change this project.
+    fn check_write(&self, _project: &ProjectEntry) -> Result<(), String> {
+        Ok(())
+    }
+    /// After a change to a project succeeded.
+    fn after_write(&self, _project: &ProjectEntry) {}
+}
+
+pub(crate) struct DesktopHost<'a>(pub(crate) &'a AppHandle);
+
+impl ApiHost for DesktopHost<'_> {
+    fn projects(&self) -> Vec<ProjectEntry> {
+        load_projects(self.0)
+    }
+    fn resolve_project(&self, project_id: &str) -> Result<ProjectEntry, String> {
+        resolve_project(self.0, project_id)
+    }
+    fn embedding(&self) -> Option<commands::search::SearchEmbeddingConfig> {
+        load_embedding_config(self.0)
+    }
+    fn runtime_config(&self, project_id: Option<&str>) -> AgentRuntimeConfig {
+        load_agent_runtime_config(self.0, project_id)
+    }
+    fn figure_step(&self, project_id: &str) -> Option<commands::knowledge_graph::FigureStep> {
+        figure_step_for_project(self.0, project_id)
+    }
+    fn rescan(&self, project: &ProjectEntry) -> Result<Value, String> {
+        let config = load_source_watch_config(self.0, &project.id);
+        let result = commands::file_sync::rescan_project_files(self.0.clone(), project.id.clone(), project.path.clone(), config, None)?;
+        serde_json::to_value(result).map_err(|e| e.to_string())
+    }
+    fn sessions(&self) -> &agent::session::AgentSessionStore {
+        self.0.state::<agent::session::AgentSessionStore>().inner()
+    }
+    fn cancels(&self) -> &agent::cancel::AgentCancellationRegistry {
+        self.0.state::<agent::cancel::AgentCancellationRegistry>().inner()
+    }
+}
+
+fn handle_projects(host: &dyn ApiHost) -> ApiResponse {
+    let projects = host.projects();
     let current_project = projects.iter().find(|project| project.current).cloned();
     ok(json!({
         "ok": true,
@@ -948,8 +1048,8 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-fn handle_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_files(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -999,8 +1099,8 @@ fn handle_files(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
     }
 }
 
-fn handle_file_content(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_file_content(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1586,8 +1686,8 @@ fn copy_review_options(item: &Value, out: &mut Map<String, Value>) {
     out.insert("options".to_string(), Value::Array(options));
 }
 
-fn handle_reviews(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_reviews(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1623,12 +1723,12 @@ struct PatchReviewRequest {
 /// single review item's resolved state. Body `{ resolved?, action? }`;
 /// an empty body resolves the item (resolved defaults to true).
 fn handle_patch_review(
-    app: &AppHandle,
+    host: &dyn ApiHost,
     project_id: &str,
     review_id: &str,
     body: &str,
 ) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1666,8 +1766,8 @@ struct BulkResolveRequest {
     action: Option<String>,
 }
 
-fn handle_delete_review(app: &AppHandle, project_id: &str, review_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_delete_review(host: &dyn ApiHost, project_id: &str, review_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1706,8 +1806,8 @@ fn delete_review_item(project_path: &str, review_id: &str) -> Result<bool, Strin
 /// normal, so this returns 200 with `{ resolved, notFound, count }`
 /// rather than 404 — 404 is reserved for the single-item PATCH where
 /// one unknown id is the entire request.
-fn handle_bulk_resolve_reviews(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_bulk_resolve_reviews(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1907,8 +2007,8 @@ struct WritePageRequest {
     allow_overwrite: bool,
 }
 
-fn handle_write_page(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_write_page(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1964,8 +2064,8 @@ fn try_acquire_page_embed_slot() -> Option<PageEmbedSlot> {
         .map(|_| PageEmbedSlot)
 }
 
-fn handle_embed_page(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_embed_page(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -1976,7 +2076,7 @@ fn handle_embed_page(app: &AppHandle, project_id: &str, body: &str) -> ApiRespon
     if req.path.trim().is_empty() {
         return err(400, "path is required");
     }
-    let Some(config) = load_embedding_config(app) else {
+    let Some(config) = host.embedding() else {
         return err(400, "Embedding is not configured");
     };
     let Some(_slot) = try_acquire_page_embed_slot() else {
@@ -2007,8 +2107,8 @@ fn handle_embed_page(app: &AppHandle, project_id: &str, body: &str) -> ApiRespon
     }
 }
 
-fn handle_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -2025,7 +2125,7 @@ fn handle_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
         match tauri::async_runtime::block_on(commands::search::resolve_query_embedding(
             &query,
             req.query_embedding,
-            load_embedding_config(app),
+            host.embedding(),
         )) {
             Ok(embedding) => embedding,
             Err(e) => return err(400, e),
@@ -2063,11 +2163,11 @@ struct PreparedChat {
 }
 
 fn prepare_chat(
-    app: &AppHandle,
+    host: &dyn ApiHost,
     project_id: &str,
     body: &str,
 ) -> Result<PreparedChat, ApiResponse> {
-    let project = resolve_project(app, project_id).map_err(|e| err(404, e))?;
+    let project = host.resolve_project(project_id).map_err(|e| err(404, e))?;
     let mut req: agent::AgentChatRequest =
         serde_json::from_str(body).map_err(|e| err(400, format!("Invalid JSON: {e}")))?;
     // This is an internal desktop preflight escape hatch for CLI-backed chat.
@@ -2097,8 +2197,7 @@ fn prepare_chat(
     let requested_session_id = req.session_id.clone();
     if let Some(session_id) = requested_session_id.as_deref() {
         if req.history.is_empty() && !req.history_explicit {
-            req.history = app
-                .state::<agent::session::AgentSessionStore>()
+            req.history = host.sessions()
                 .recent_messages(&project.path, session_id, 12)
                 .into_iter()
                 .map(|message| agent::types::AgentConversationMessage {
@@ -2108,7 +2207,7 @@ fn prepare_chat(
                 .collect();
         }
     }
-    let runtime_config = load_agent_runtime_config(app, Some(&project.id));
+    let runtime_config = host.runtime_config(Some(&project.id));
     let runtime = agent::AgentRuntime::new(
         project.id.clone(),
         project.path.clone(),
@@ -2121,8 +2220,7 @@ fn prepare_chat(
     let persist_session = req.persist_session;
     let session_id = req.session_id.clone().unwrap_or_default();
     let run_id = req.run_id.clone().unwrap_or_default();
-    let cancellation = app
-        .state::<agent::cancel::AgentCancellationRegistry>()
+    let cancellation = host.cancels()
         .start(&project.id, &session_id, &run_id);
     Ok(PreparedChat {
         project,
@@ -2137,12 +2235,12 @@ fn prepare_chat(
 }
 
 fn persist_chat_response(
-    app: &AppHandle,
+    host: &dyn ApiHost,
     prepared: &PreparedChat,
     response: &agent::types::AgentChatResponse,
 ) {
     if prepared.persist_session {
-        app.state::<agent::session::AgentSessionStore>()
+        host.sessions()
             .append_turn(
                 &prepared.project.path,
                 &prepared.project.id,
@@ -2173,8 +2271,8 @@ fn external_chat_response(mut response: agent::types::AgentChatResponse) -> Valu
     })
 }
 
-fn handle_chat(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let mut prepared = match prepare_chat(app, project_id, body) {
+fn handle_chat(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let mut prepared = match prepare_chat(host, project_id, body) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -2182,11 +2280,11 @@ fn handle_chat(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
         std::mem::take(&mut prepared.request),
         prepared.cancellation.take(),
     ));
-    app.state::<agent::cancel::AgentCancellationRegistry>()
+    host.cancels()
         .finish(&prepared.project.id, &prepared.session_id, &prepared.run_id);
     match result {
         Ok(response) => {
-            persist_chat_response(app, &prepared, &response);
+            persist_chat_response(host, &prepared, &response);
             ok(external_chat_response(response))
         }
         Err(e) if e == "message is required" => err(400, e),
@@ -2264,7 +2362,7 @@ fn respond_chat_sse(
     _stream_slot: ChatStreamSlot,
 ) {
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        prepare_chat(&app, project_id, body)
+        prepare_chat(&DesktopHost(&app), project_id, body)
     }));
     let mut prepared = match prepared {
         Ok(Ok(prepared)) => prepared,
@@ -2355,7 +2453,7 @@ fn respond_chat_sse(
             .finish(&prepared.project.id, &prepared.session_id, &prepared.run_id);
         match result {
             Ok(Ok(response)) => {
-                persist_chat_response(&task_app, &prepared, &response);
+                persist_chat_response(&DesktopHost(&task_app), &prepared, &response);
                 send_terminal_sse(
                     sender.clone(),
                     sse_frame("done", &external_chat_response(response)),
@@ -2402,15 +2500,14 @@ fn respond_chat_sse(
     let _ = request.respond(response);
 }
 
-fn handle_cancel_chat(app: &AppHandle, project_id: &str, session_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_cancel_chat(host: &dyn ApiHost, project_id: &str, session_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
     ok(json!({
         "ok": true,
-        "cancelled": app
-            .state::<agent::cancel::AgentCancellationRegistry>()
+        "cancelled": host.cancels()
             .cancel(&project.id, session_id, None),
         "sessionId": session_id,
     }))
@@ -2423,11 +2520,11 @@ fn load_embedding_config(app: &AppHandle) -> Option<commands::search::SearchEmbe
 }
 
 #[derive(Debug, Clone, Default)]
-struct AgentRuntimeConfig {
-    embedding: Option<commands::search::SearchEmbeddingConfig>,
-    llm: Option<agent::provider::LlmConfig>,
-    web_search: Option<agent::tools::WebSearchConfig>,
-    anytxt: Option<agent::tools::AnyTxtConfig>,
+pub(crate) struct AgentRuntimeConfig {
+    pub(crate) embedding: Option<commands::search::SearchEmbeddingConfig>,
+    pub(crate) llm: Option<agent::provider::LlmConfig>,
+    pub(crate) web_search: Option<agent::tools::WebSearchConfig>,
+    pub(crate) anytxt: Option<agent::tools::AnyTxtConfig>,
 }
 
 fn project_llm_config(parsed: &Value, project_id: &str) -> Option<agent::provider::LlmConfig> {
@@ -2596,8 +2693,8 @@ struct GraphPage {
     has_more: bool,
 }
 
-fn handle_graph(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_graph(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -2999,8 +3096,8 @@ fn invalidate_graph_cache(project_path: &str) {
 /// Ranked full-text passage search over a project's raw/sources documents.
 /// Wiki pages are summaries; this exposes the original text so API and MCP
 /// clients can answer detailed questions and cite the source document.
-fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_source_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3014,7 +3111,7 @@ fn handle_source_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRes
     let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
     let prefer_paths: Vec<String> = req.prefer_paths.into_iter().take(32).collect();
     let max_chars = req.max_chars.unwrap_or(24_000);
-    let embedding = load_embedding_config(app);
+    let embedding = host.embedding();
     match tauri::async_runtime::block_on(agent::tools::run_source_search(
         &project.path,
         &req.query,
@@ -3386,8 +3483,8 @@ fn memory_id(raw: &str) -> Result<i64, ApiResponse> {
     raw.parse::<i64>().map_err(|_| err(400, format!("Invalid memory id: {raw}")))
 }
 
-fn handle_memory_list(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_list(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3396,7 +3493,7 @@ fn handle_memory_list(app: &AppHandle, project_id: &str, query: &str) -> ApiResp
     let include_closed = params.get("includeReplaced").is_some_and(|v| v == "1" || v == "true");
     match tauri::async_runtime::block_on(commands::memory::list_memories(
         &project.path,
-        &memory_scope_from_query(query),
+        &host.memory_scope(memory_scope_from_query(query)),
         limit,
         include_closed,
     )) {
@@ -3427,18 +3524,19 @@ struct MemoryAddRequest {
     expires_at: Option<String>,
 }
 
-fn handle_memory_add(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
-    let req: MemoryAddRequest = match serde_json::from_str(body) {
+    let mut req: MemoryAddRequest = match serde_json::from_str(body) {
         Ok(req) => req,
         Err(e) => return err(400, format!("Invalid JSON: {e}")),
     };
-    let embedding = load_embedding_config(app);
+    req.scope = host.memory_scope(std::mem::take(&mut req.scope));
+    let embedding = host.embedding();
     let result = if !req.messages.is_empty() && req.infer.unwrap_or(true) {
-        let Some(llm) = llm_config_for_project(app, &project.id) else {
+        let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
             return err(400, "Configure an LLM to extract memories from messages, or send infer: false");
         };
         tauri::async_runtime::block_on(commands::memory::add_from_messages(
@@ -3497,19 +3595,20 @@ struct MemorySearchRequest {
     limit: Option<i64>,
 }
 
-fn handle_memory_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
-    let req: MemorySearchRequest = match serde_json::from_str(body) {
+    let mut req: MemorySearchRequest = match serde_json::from_str(body) {
         Ok(req) => req,
         Err(e) => return err(400, format!("Invalid JSON: {e}")),
     };
     if req.query.trim().is_empty() {
         return err(400, "query is required");
     }
-    let embedding = load_embedding_config(app);
+    req.scope = host.memory_scope(std::mem::take(&mut req.scope));
+    let embedding = host.embedding();
     match tauri::async_runtime::block_on(commands::memory::search_memories(
         &project.path,
         &req.query,
@@ -3522,8 +3621,8 @@ fn handle_memory_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRes
     }
 }
 
-fn handle_memory_get(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_get(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3531,6 +3630,9 @@ fn handle_memory_get(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResp
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
     match tauri::async_runtime::block_on(commands::memory::get_memory(&project.path, id)) {
         Ok(Some(memory)) => ok(json!({ "ok": true, "memory": memory })),
         Ok(None) => err(404, format!("Unknown memory: {id}")),
@@ -3543,8 +3645,8 @@ struct MemoryUpdateRequest {
     content: String,
 }
 
-fn handle_memory_update(app: &AppHandle, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3552,11 +3654,14 @@ fn handle_memory_update(app: &AppHandle, project_id: &str, raw_id: &str, body: &
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
     let req: MemoryUpdateRequest = match serde_json::from_str(body) {
         Ok(req) => req,
         Err(e) => return err(400, format!("Invalid JSON: {e}")),
     };
-    let embedding = load_embedding_config(app);
+    let embedding = host.embedding();
     match tauri::async_runtime::block_on(commands::memory::update_memory(&project.path, id, &req.content, embedding.as_ref())) {
         Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
         Err(e) if e.starts_with("Unknown memory") => err(404, e),
@@ -3564,8 +3669,8 @@ fn handle_memory_update(app: &AppHandle, project_id: &str, raw_id: &str, body: &
     }
 }
 
-fn handle_memory_delete(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_delete(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3573,6 +3678,9 @@ fn handle_memory_delete(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiR
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
     match tauri::async_runtime::block_on(commands::memory::delete_memory(&project.path, id)) {
         Ok(true) => ok(json!({ "ok": true, "deleted": id })),
         Ok(false) => err(404, format!("Unknown memory: {id}")),
@@ -3581,12 +3689,12 @@ fn handle_memory_delete(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiR
 }
 
 /// Deleting everything needs a scope (userId/agentId/runId) or `all=true`.
-fn handle_memory_delete_all(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_delete_all(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
-    let scope = memory_scope_from_query(query);
+    let scope = host.memory_scope(memory_scope_from_query(query));
     let all = parse_query(query).get("all").is_some_and(|v| v == "true" || v == "1");
     if scope == commands::memory::MemoryScope::default() && !all {
         return err(400, "Pass userId, agentId or runId, or all=true to delete every memory in the project");
@@ -3597,8 +3705,8 @@ fn handle_memory_delete_all(app: &AppHandle, project_id: &str, query: &str) -> A
     }
 }
 
-fn handle_memory_history(app: &AppHandle, project_id: &str, raw_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_memory_history(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3606,6 +3714,9 @@ fn handle_memory_history(app: &AppHandle, project_id: &str, raw_id: &str) -> Api
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
     match tauri::async_runtime::block_on(commands::memory::memory_history(&project.path, id)) {
         Ok(history) => ok(json!({ "ok": true, "memoryId": id, "history": history })),
         Err(e) => err(500, e),
@@ -3619,8 +3730,8 @@ struct KgSearchRequest {
     max_facts: Option<i64>,
 }
 
-fn handle_kg_status(app: &AppHandle, project_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_kg_status(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3628,8 +3739,8 @@ fn handle_kg_status(app: &AppHandle, project_id: &str) -> ApiResponse {
     ok(json!({ "ok": true, "projectId": project.id, "status": status }))
 }
 
-fn handle_source_history(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_source_history(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3643,8 +3754,8 @@ fn handle_source_history(app: &AppHandle, project_id: &str, query: &str) -> ApiR
     }
 }
 
-fn handle_kg_neighborhood(app: &AppHandle, project_id: &str, query: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_kg_neighborhood(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3667,8 +3778,8 @@ fn handle_kg_neighborhood(app: &AppHandle, project_id: &str, query: &str) -> Api
     }
 }
 
-fn handle_kg_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_kg_build(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3680,18 +3791,18 @@ fn handle_kg_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse
             Err(e) => return err(400, format!("Invalid JSON: {e}")),
         }
     };
-    let Some(llm) = llm_config_for_project(app, &project.id) else {
+    let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
         return err(400, "Configure a chat model to build the knowledge graph");
     };
-    let figures = figure_step_for_project(app, &project.id);
+    let figures = host.figure_step(&project.id);
     match commands::knowledge_graph::start_project_build(project.path.clone(), llm, figures, req.force) {
         Ok(()) => ok(json!({ "ok": true, "projectId": project.id, "started": true })),
         Err(e) => err(409, e),
     }
 }
 
-fn handle_kg_search(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_kg_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3714,12 +3825,12 @@ fn handle_kg_search(app: &AppHandle, project_id: &str, body: &str) -> ApiRespons
     }
 }
 
-fn handle_source_index_status(app: &AppHandle, project_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_source_index_status(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
-    let model = load_embedding_config(app).map(|cfg| cfg.model);
+    let model = host.embedding().map(|cfg| cfg.model);
     let status = tauri::async_runtime::block_on(commands::source_index::index_status(
         &project.path,
         model.as_deref(),
@@ -3727,8 +3838,8 @@ fn handle_source_index_status(app: &AppHandle, project_id: &str) -> ApiResponse 
     ok(json!({ "ok": true, "projectId": project.id, "status": status }))
 }
 
-fn handle_source_index_build(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_source_index_build(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
@@ -3740,7 +3851,7 @@ fn handle_source_index_build(app: &AppHandle, project_id: &str, body: &str) -> A
             Err(e) => return err(400, format!("Invalid JSON: {e}")),
         }
     };
-    let Some(embedding) = load_embedding_config(app) else {
+    let Some(embedding) = host.embedding() else {
         return err(400, "Configure an embedding model in Settings → Embeddings first");
     };
     match tauri::async_runtime::block_on(commands::source_index::index_project(
@@ -3753,20 +3864,13 @@ fn handle_source_index_build(app: &AppHandle, project_id: &str, body: &str) -> A
     }
 }
 
-fn handle_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
-    let project = match resolve_project(app, project_id) {
+fn handle_rescan(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
     };
     invalidate_graph_cache(&project.path);
-    let source_watch_config = load_source_watch_config(app, &project.id);
-    match commands::file_sync::rescan_project_files(
-        app.clone(),
-        project.id.clone(),
-        project.path.clone(),
-        source_watch_config,
-        None,
-    ) {
+    match host.rescan(&project) {
         Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
         Err(e) => err(500, e),
     }

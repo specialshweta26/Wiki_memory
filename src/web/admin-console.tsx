@@ -80,6 +80,7 @@ const ACTION_TEXT: Record<string, string> = {
   "person.deactivated": "deactivated",
   "person.reactivated": "reactivated",
   "person.password_reset": "reset the password of",
+  "apikey.created": "created an API key",
 }
 
 /** One line of activity: who, what, on what, when. */

@@ -15,6 +15,7 @@
 //! - anything else: the web app's files (SPA fallback to `index.html`)
 
 pub(crate) mod admin;
+pub(crate) mod agent_api;
 pub(crate) mod auth;
 pub(crate) mod bridge;
 pub(crate) mod collab;
@@ -356,6 +357,14 @@ fn handle(config: &ServerConfig, mut request: Request) {
     let _ = request.respond(response);
 }
 
+/// A request carrying a personal `lwk_` API key (agents, the MCP server).
+/// Browsers never send one on their own, so it needs no origin check.
+fn has_api_key(ctx: &Ctx) -> bool {
+    ctx.header("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|key| key.trim().starts_with(tenancy::KEY_PREFIX))
+}
+
 /// A request from an ingest worker (constant-time token check).
 fn is_worker(ctx: &Ctx) -> bool {
     let Some(expected) = ctx.config.worker_token.as_deref() else { return false };
@@ -413,9 +422,9 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
     if !path.starts_with("/api/") {
         return static_file(ctx);
     }
-    // Workers authenticate with their secret token; the origin check is for
-    // browsers (cookies).
-    if ctx.method != Method::Get && !ctx.same_origin() && !is_worker(ctx) {
+    // Workers and agents authenticate with a secret token or API key; the
+    // origin check is for browsers (cookies).
+    if ctx.method != Method::Get && !ctx.same_origin() && !is_worker(ctx) && !has_api_key(ctx) {
         return error(403, "Cross-site request refused");
     }
     if path == "/api/v1/auth/login" && ctx.method == Method::Post {
@@ -441,6 +450,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         (Method::Post, "/api/v1/auth/logout") => logout(ctx),
         (Method::Get, "/api/v1/auth/me") => json_reply(200, me(&identity)),
         (Method::Post, "/api/v1/auth/password") => change_password(&identity, &body),
+        (_, p) if p == "/api/v1/auth/keys" || p.starts_with("/api/v1/auth/keys/") => api_keys(ctx, &identity, &p["/api/v1/auth/keys".len()..], &body),
         (Method::Post, "/api/v1/bridge") => {
             #[derive(Deserialize)]
             struct Call {
@@ -526,11 +536,68 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
             if let Some(name) = path.strip_prefix("/api/v1/store/") {
                 return store(ctx, &identity, name, &body);
             }
+            if let Some(rest) = path.strip_prefix("/api/v1/agent/") {
+                let host = agent_api::ServerHost { identity: &identity, config: ctx.config };
+                return match agent_api::route(&host, &ctx.method, rest, &ctx.query, &body) {
+                    Some(response) => json_reply(response.status, response.body),
+                    None => error(404, "Not found"),
+                };
+            }
             if let Some(rest) = path.strip_prefix("/api/v1/projects") {
                 return projects_route(ctx, &identity, rest, &body);
             }
             error(404, "Not found")
         }
+    }
+}
+
+// ── API keys ────────────────────────────────────────────────────────────
+
+/// A person's own API keys, for agents such as the llm-wiki MCP server:
+/// `GET /api/v1/auth/keys`, `POST /api/v1/auth/keys` {label} (the key is
+/// shown once), `POST /api/v1/auth/keys/{id}/revoke`. Managed only from a
+/// signed-in browser, so a leaked key cannot mint more.
+fn api_keys(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
+    if has_api_key(ctx) || is_worker(ctx) {
+        return error(403, "API keys are managed from the web app");
+    }
+    let user = &identity.user.id;
+    match (&ctx.method, rest) {
+        (Method::Get, "") => match block_on(tenancy::list_api_keys(user)) {
+            Ok(keys) => json_reply(200, json!({ "ok": true, "keys": keys })),
+            Err(e) => error(500, e),
+        },
+        (Method::Post, "") => {
+            #[derive(Deserialize, Default)]
+            struct Req {
+                #[serde(default)]
+                label: String,
+            }
+            let req: Req = if body.is_empty() { Req::default() } else {
+                match body_json(body) {
+                    Ok(req) => req,
+                    Err(reply) => return reply,
+                }
+            };
+            let label = req.label.trim().chars().take(80).collect::<String>();
+            let label = if label.is_empty() { "Agent key".to_string() } else { label };
+            match block_on(tenancy::issue_api_key(user, &label)) {
+                Ok(key) => {
+                    activity(identity, None, "apikey.created", &label, json!({ "prefix": key.prefix }));
+                    json_reply(200, json!({ "ok": true, "key": key, "label": label }))
+                }
+                Err(e) => error(500, e),
+            }
+        }
+        (Method::Post, r) if r.ends_with("/revoke") => {
+            let id = r.trim_start_matches('/').trim_end_matches("/revoke");
+            match block_on(tenancy::revoke_own_api_key(user, id)) {
+                Ok(true) => json_reply(200, json!({ "ok": true })),
+                Ok(false) => error(404, "Unknown key"),
+                Err(e) => error(500, e),
+            }
+        }
+        _ => error(404, "Not found"),
     }
 }
 
