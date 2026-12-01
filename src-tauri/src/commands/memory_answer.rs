@@ -1,10 +1,11 @@
 //! Answering a question from memory: what people said and what was learned
 //! about them, across conversations.
 //!
-//! 1. Plan the searches: a question that combines several people, events
-//!    or periods ("What did Jon and Gina both do after losing their jobs?")
-//!    is split into up to three searches; the question itself is always one
-//!    of them.
+//! 1. Plan the searches, without a model call: a question that names
+//!    several people or things ("What did Jon and Gina both do after losing
+//!    their jobs?") also gets one search per name; the question itself is
+//!    always one. List-style questions ("What activities has Melanie done?",
+//!    "How many…") gather twice as much evidence.
 //! 2. Run each search over memories (the gist) and the messages as written
 //!    (the details), in parallel, and merge the results by rank (RRF).
 //! 3. Answer from that evidence. The answer may infer what the evidence
@@ -13,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::agent::provider::{LlmClient, LlmConfig};
 use crate::commands::conversation::{self, ConversationMessage};
@@ -33,11 +34,6 @@ pub struct MemoryAnswer {
     pub messages: Vec<ConversationMessage>,
 }
 
-const PLAN_SYSTEM: &str = "You plan searches over a person's long-term memory (facts and past messages). \
-Split the question into at most 3 short search queries, one per person, event, object or period it combines, \
-so that each fact it needs can be found on its own. A simple question needs only itself. \
-Reply with JSON only: {\"queries\": [\"...\"]}";
-
 const ANSWER_SYSTEM: &str = "You answer questions about people and their past conversations, using only the \
 memories and messages given. Memories summarise what was said; messages are quoted as written, each with the \
 date it was said in brackets and the message before it.\n\
@@ -49,30 +45,59 @@ most likely answer, starting with \"Likely\", and a few words of why.\n\
 - Say you do not know only when nothing given relates to the question.\n\
 - Answer briefly: a few words or one sentence.";
 
-#[derive(Deserialize)]
-struct Plan {
-    #[serde(default)]
-    queries: Vec<String>,
+const QUESTION_WORDS: &[&str] = &[
+    "What", "When", "Where", "Who", "Whom", "Whose", "Which", "Why", "How", "Did", "Does", "Do", "Is", "Are", "Was",
+    "Were", "Has", "Have", "Had", "Would", "Could", "Should", "Can", "Will", "Might", "May", "I", "The", "A", "An",
+    "In", "On", "At", "For", "And", "Or", "But", "If", "After", "Before", "Since", "During", "January", "February",
+    "March", "April", "June", "July", "August", "September", "October", "November", "December", "Monday",
+    "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
+
+/// Names in a question: capitalised words that are not question words,
+/// months or days, in order, without repeats ("Jon", "Gina").
+fn names(question: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’')) {
+        let word = word.trim_end_matches("'s").trim_end_matches("’s");
+        let capital = word.chars().next().is_some_and(|c| c.is_uppercase());
+        if capital && word.chars().count() > 1 && !QUESTION_WORDS.contains(&word) && !out.iter().any(|n| n == word) {
+            out.push(word.to_string());
+        }
+    }
+    out
 }
 
-/// The searches for a question: the question itself, plus the parts the
-/// model splits off. On any planning failure, the question alone.
-async fn plan_queries(question: &str, llm: &LlmClient) -> Vec<String> {
+/// The searches for a question: the question itself, and when it names
+/// several people or things, the question once per name with the other
+/// names left out.
+fn plan_queries(question: &str) -> Vec<String> {
     let mut queries = vec![question.trim().to_string()];
-    if let Ok(raw) = llm.generate_text(PLAN_SYSTEM, question, &[]).await {
-        if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) {
-            if let Ok(plan) = serde_json::from_str::<Plan>(&raw[start..=end]) {
-                for q in plan.queries {
-                    let q = q.trim().to_string();
-                    if !q.is_empty() && !queries.iter().any(|x| x.eq_ignore_ascii_case(&q)) {
-                        queries.push(q);
-                    }
-                }
+    let names = names(question);
+    if names.len() >= 2 {
+        for name in names.iter().take(MAX_QUERIES) {
+            let mut q = question.to_string();
+            for other in names.iter().filter(|n| *n != name) {
+                q = q.replace(other.as_str(), " ");
+            }
+            let q = q.split_whitespace().collect::<Vec<_>>().join(" ").replace(" and ?", "?").replace(" and and ", " and ");
+            if !queries.contains(&q) {
+                queries.push(q);
             }
         }
     }
-    queries.truncate(MAX_QUERIES + 1);
     queries
+}
+
+/// List-style questions gather items from many conversations and need more
+/// evidence: "What activities has Melanie done?", "Which books…", "How many…".
+fn wants_list(question: &str) -> bool {
+    let q = format!(" {} ", question.to_lowercase());
+    const CUES: &[&str] = &[
+        " how many ", " both ", " all ", " every ", " ever ", " list ", " activities ", " things ", " kinds of ", " types of ",
+        " books ", " places ", " events ", " hobbies ", " pets ", " games ", " instruments ", " countries ", " cities ",
+        " artists ", " bands ", " sports ", " foods ", " ways ", " items ", " gifts ", " trips ", " projects ",
+    ];
+    CUES.iter().any(|cue| q.contains(cue)) || (q.starts_with(" which ") && q.contains("s "))
 }
 
 /// Merge several ranked lists by reciprocal rank; `key` identifies an item.
@@ -112,7 +137,7 @@ fn evidence_prompt(question: &str, memories: &[Memory], messages: &[Conversation
 }
 
 /// Answer a question from the memories and messages in `scope`.
-/// `plan`: split the question into several searches (one extra model call).
+/// `plan`: also search once per name the question mentions.
 pub async fn answer(
     project_path: &str,
     question: &str,
@@ -127,19 +152,18 @@ pub async fn answer(
         return Err("question is required".to_string());
     }
     let client = LlmClient::new(llm.clone())?;
-    let limit = limit.clamp(1, 50);
+    let limit = if wants_list(question) { (limit * 2).clamp(1, 80) } else { limit.clamp(1, 50) };
     let search = |q: String| async move {
         tokio::join!(
             memory::search_memories(project_path, &q, scope, limit, embedding),
             conversation::search(project_path, &q, scope, limit, embedding, None)
         )
     };
-    // The question's own search runs while the plan is made; only the
-    // searches the plan adds wait for it.
-    let (first, queries) = tokio::join!(search(question.to_string()), async {
-        if plan { plan_queries(question, &client).await } else { vec![question.to_string()] }
-    });
-    let more = futures::future::join_all(queries.iter().skip(1).cloned().map(search)).await;
+    let queries = if plan { plan_queries(question) } else { vec![question.to_string()] };
+    let (first, more) = tokio::join!(
+        search(question.to_string()),
+        futures::future::join_all(queries.iter().skip(1).cloned().map(search))
+    );
     let mut memory_lists = Vec::new();
     let mut message_lists = Vec::new();
     for (memories, messages) in std::iter::once(first).chain(more) {
@@ -155,6 +179,26 @@ pub async fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_questions_that_name_several_people() {
+        assert_eq!(names("What did Jon and Gina both do after losing their jobs in March?"), vec!["Jon", "Gina"]);
+        let q = plan_queries("What did Jon and Gina both do after losing their jobs?");
+        assert_eq!(q.len(), 3, "{q:?}");
+        assert!(q[1].contains("Jon") && !q[1].contains("Gina"), "{q:?}");
+        assert!(q[2].contains("Gina") && !q[2].contains("Jon"), "{q:?}");
+        assert_eq!(plan_queries("Where did Oliver hide his bone?").len(), 1);
+        assert_eq!(names("When did Melanie's kids visit Paris?"), vec!["Melanie", "Paris"]);
+    }
+
+    #[test]
+    fn recognises_list_questions() {
+        assert!(wants_list("What activities has Melanie done with her family?"));
+        assert!(wants_list("How many times has John been to Paris?"));
+        assert!(wants_list("Which books did Caroline recommend?"));
+        assert!(!wants_list("Where did Oliver hide his bone?"));
+        assert!(!wants_list("When did Melanie go camping?"));
+    }
 
     #[test]
     fn fusion_rewards_items_found_by_several_searches() {
