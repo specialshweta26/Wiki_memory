@@ -5,6 +5,8 @@
 //
 // Calls the running app's HTTP API (LLM_WIKI_API_BASE_URL, default
 // http://127.0.0.1:19828; token from LLM_WIKI_API_TOKEN when required).
+// With a personal `lwk_` key it calls a hosted llm-wiki-server's agent
+// routes instead; --project <id or path> overrides the suite's project.
 // A case passes at rank k when the k-th passage comes from the case's
 // `source` (substring of path or title) and its text contains `text`.
 // Reports recall@1/3/5/10 and mean reciprocal rank, and exits non-zero when
@@ -14,7 +16,7 @@ import { readFileSync, writeFileSync } from "node:fs"
 const args = process.argv.slice(2)
 const file = args.find((a) => !a.startsWith("--"))
 if (!file) {
-  console.error("usage: node scripts/retrieval-eval.mjs <cases.json> [--top N] [--max-chars N] [--json out.json] [--min-recall5 0.8]")
+  console.error("usage: node scripts/retrieval-eval.mjs <cases.json> [--project ID] [--top N] [--max-chars N] [--json out.json] [--min-recall5 0.8]")
   process.exit(2)
 }
 const flag = (name, fallback) => {
@@ -27,13 +29,14 @@ const minRecall5 = Number(flag("min-recall5", "0"))
 const out = flag("json", null)
 const base = (process.env.LLM_WIKI_API_BASE_URL || "http://127.0.0.1:19828").replace(/\/+$/, "")
 const token = process.env.LLM_WIKI_API_TOKEN?.trim()
+const prefix = process.env.LLM_WIKI_API_PREFIX?.trim() || (token?.startsWith("lwk_") ? "/api/v1/agent" : "/api/v1")
 
 const suite = JSON.parse(readFileSync(file, "utf8"))
-const project = encodeURIComponent(suite.project || "current")
+const project = encodeURIComponent(flag("project", null) || suite.project || "current")
 const norm = (s) => String(s ?? "").toLowerCase().replace(/\s+/g, " ")
 
 async function search(q) {
-  const res = await fetch(`${base}/api/v1/projects/${project}/sources/search`, {
+  const res = await fetch(`${base}${prefix}/projects/${project}/sources/search`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify({ query: q, topK: top, maxChars }),
