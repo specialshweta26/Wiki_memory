@@ -38,6 +38,7 @@ import { filterRawSourceTree } from "@/lib/source-filter"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { getFileCategory, getFileExtension, isTextReadable } from "@/lib/file-types"
 import { AgentFileActivity } from "@/components/chat/agent-file-activity"
+import { AnswerFeedback } from "@/components/chat/answer-feedback"
 import { buildFactGraph } from "@/components/chat/answer-fact-graph"
 import { useAnswerDetailsStore, type AnswerDetailsTab } from "@/stores/answer-details-store"
 
@@ -198,6 +199,7 @@ function ChatMessageImpl({
           <div className="flex items-center gap-1">
             <CopyButton content={message.content} />
             <SaveToWikiButton content={message.content} visible={true} />
+            <AnswerFeedback message={message} />
             {isLastAssistant && onRegenerate && (
               <button
                 type="button"

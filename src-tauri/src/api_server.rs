@@ -880,6 +880,11 @@ pub(crate) trait ApiHost {
     }
     /// After a change to a project succeeded.
     fn after_write(&self, _project: &ProjectEntry) {}
+    /// Who is asking: graph facts private to a person are shown only to
+    /// them. The desktop is one local person.
+    fn viewer(&self) -> String {
+        String::new()
+    }
 }
 
 pub(crate) struct DesktopHost<'a>(pub(crate) &'a AppHandle);
@@ -2173,6 +2178,12 @@ fn prepare_chat(
     // This is an internal desktop preflight escape hatch for CLI-backed chat.
     // The public API must retain its actionable generator-configuration error.
     req.allow_empty_retrieval = false;
+    // On the hosted server the turn is always the key owner's: their
+    // memories, their private graph facts, and what it learns stays theirs.
+    let viewer = host.viewer();
+    if !viewer.is_empty() {
+        req.user_id = Some(viewer);
+    }
     if req.message.trim().is_empty() {
         return Err(err(400, "message is required"));
     }
@@ -3119,6 +3130,7 @@ fn handle_source_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
         max_chars,
         prefer_paths,
         embedding.as_ref(),
+        &host.viewer(),
     )) {
         Ok(results) => ok(json!({
             "ok": true,
@@ -3211,6 +3223,7 @@ fn tenant_search(app: &AppHandle, identity: &commands::tenancy::Identity, body: 
             per_workspace,
             Vec::new(),
             embedding.as_ref(),
+            &identity.user.id,
         )) {
             Ok(results) => {
                 for mut reference in results {
@@ -3772,6 +3785,7 @@ fn handle_kg_neighborhood(host: &dyn ApiHost, project_id: &str, query: &str) -> 
         entity,
         limit,
         params.get("history").is_some_and(|v| v == "1" || v == "true"),
+        &host.viewer(),
     )) {
         Ok(graph) => ok(json!({ "ok": true, "projectId": project.id, "nodes": graph.nodes, "edges": graph.edges })),
         Err(e) => err(400, e),
@@ -3816,7 +3830,7 @@ fn handle_kg_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResp
     let key = commands::source_index::project_key(&project.path);
     let result = tauri::async_runtime::block_on(async {
         let client = commands::source_index::active_client().await?;
-        commands::knowledge_graph::graph_evidence(&client, &key, &req.query, req.max_facts.unwrap_or(30).clamp(1, 100)).await
+        commands::knowledge_graph::graph_evidence(&client, &key, &req.query, req.max_facts.unwrap_or(30).clamp(1, 100), &host.viewer()).await
     });
     match result {
         Ok(Some(evidence)) => ok(json!({ "ok": true, "projectId": project.id, "entities": evidence.entities, "facts": evidence.facts })),

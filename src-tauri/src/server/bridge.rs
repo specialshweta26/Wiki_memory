@@ -372,6 +372,59 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
             "api_server_status" | "clip_server_status" => Ok(Value::String("stopped".into())),
             "claude_cli_detect" | "codex_cli_detect" => Ok(json!({ "available": false, "path": null, "version": null })),
 
+            // Anyone who can read a project can rate its answers; owners
+            // and editors read the ratings to improve the wiki.
+            "submit_answer_feedback" => {
+                #[derive(Deserialize)]
+                struct A {
+                    feedback: Value,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                let input: crate::commands::feedback::FeedbackInput =
+                    serde_json::from_value(a.feedback).map_err(|err| format!("invalid feedback: {err}"))?;
+                block_on(crate::commands::feedback::record(&path, &ctx.identity.user.id, input, ctx.config.embedding.as_ref()))?;
+                Ok(Value::Null)
+            }
+            "list_answer_feedback" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    limit: Option<i64>,
+                    #[serde(default)]
+                    only_negative: Option<bool>,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                to_json(block_on(crate::commands::feedback::list(&path, a.limit.unwrap_or(100), a.only_negative.unwrap_or(false)))?)
+            }
+            // The Evidence graph shows facts private to the signed-in person
+            // (learned from their conversations) besides the shared ones.
+            "kg_neighborhood" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    query: Option<String>,
+                    #[serde(default)]
+                    entity_id: Option<i64>,
+                    #[serde(default)]
+                    limit: Option<i64>,
+                    #[serde(default)]
+                    include_history: Option<bool>,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                to_json(block_on(crate::commands::knowledge_graph::neighborhood(
+                    &path,
+                    a.query.as_deref(),
+                    a.entity_id,
+                    a.limit.unwrap_or(150),
+                    a.include_history.unwrap_or(false),
+                    &ctx.identity.user.id,
+                ))?)
+            }
             "memory_list" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]

@@ -54,6 +54,9 @@ pub struct AgentRuntime {
     llm_config: Option<LlmConfig>,
     web_search_config: Option<WebSearchConfig>,
     anytxt_config: Option<AnyTxtConfig>,
+    /// Who the current turn is for (`request.user_id`): graph facts private
+    /// to a person are shown only to them.
+    viewer: Arc<std::sync::Mutex<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -143,6 +146,7 @@ impl AgentRuntime {
             llm_config,
             web_search_config,
             anytxt_config,
+            viewer: Default::default(),
         }
     }
 
@@ -161,6 +165,54 @@ impl AgentRuntime {
     }
 
     pub async fn run_once_with_cancel_and_events(
+        &self,
+        request: AgentChatRequest,
+        cancellation: Option<AgentCancellationToken>,
+        event_sink: Option<AgentEventSink>,
+    ) -> Result<AgentChatResponse, String> {
+        if let Ok(mut viewer) = self.viewer.lock() {
+            *viewer = request.user_id.clone().unwrap_or_default();
+        }
+        let learn = request.learn.then(|| (request.message.clone(), request.user_id.clone().unwrap_or_default(), request.session_id.clone().unwrap_or_default()));
+        let response = self.run_turn(request, cancellation, event_sink).await?;
+        if let Some((message, user_id, session_id)) = learn {
+            self.learn_from_turn(message, response.message.clone(), user_id, session_id);
+        }
+        Ok(response)
+    }
+
+    /// Remember what a chat turn taught about the person, in the background
+    /// (the answer never waits): their facts, preferences, corrections and
+    /// dated events, merged with and replacing earlier memories as needed.
+    fn learn_from_turn(&self, message: String, answer: String, user_id: String, session_id: String) {
+        use crate::commands::memory;
+        if crate::commands::source_index::active_config().is_none() {
+            return;
+        }
+        let Some(llm) = self.llm_config.clone().filter(|cfg| cfg.is_usable_for_backend_http()) else {
+            return;
+        };
+        let project_path = self.project_path.clone();
+        let embedding = self.embedding_config.clone();
+        let today = chrono::Utc::now().format("%-d %B %Y").to_string();
+        tokio::spawn(async move {
+            let messages = vec![
+                memory::ChatMessage { role: "user".to_string(), content: format!("[{today}] {message}") },
+                memory::ChatMessage { role: "assistant".to_string(), content: answer.chars().take(1_500).collect() },
+            ];
+            let scope = memory::MemoryScope { user_id: user_id.clone(), ..Default::default() };
+            if let Err(err) = memory::add_from_messages(&project_path, &messages, &scope, &session_id, &llm, embedding.as_ref()).await {
+                eprintln!("[Memory] learning from the conversation failed: {err}");
+            }
+            // What the person stated also becomes graph facts (private to
+            // them on the hosted server), so later answers can link it.
+            if let Err(err) = crate::commands::knowledge_graph::learn_from_conversation(&project_path, &user_id, &session_id, &message, &llm).await {
+                eprintln!("[Graph] learning from the conversation failed: {err}");
+            }
+        });
+    }
+
+    async fn run_turn(
         &self,
         request: AgentChatRequest,
         cancellation: Option<AgentCancellationToken>,
@@ -1331,8 +1383,20 @@ impl AgentRuntime {
                 eprintln!("[Memory] remember failed: {err}");
             }
         }
-        match memory::context_memories(&self.project_path, message, &scope, self.embedding_config.as_ref()).await {
-            Ok(memories) => project.memory = memory::memory_prompt_block(&memories),
+        let session_id = request.session_id.clone().unwrap_or_default();
+        let (relevant, session) = tokio::join!(
+            memory::context_memories(&self.project_path, message, &scope, self.embedding_config.as_ref()),
+            memory::session_memories(&self.project_path, &scope, &session_id, 12)
+        );
+        match relevant {
+            Ok(mut memories) => {
+                for m in session.unwrap_or_default() {
+                    if !memories.iter().any(|existing| existing.id == m.id) {
+                        memories.push(m);
+                    }
+                }
+                project.memory = memory::memory_prompt_block_for_session(&memories, &session_id);
+            }
             Err(err) => eprintln!("[Memory] recall skipped: {err}"),
         }
         project
@@ -2661,6 +2725,7 @@ impl AgentRuntime {
             embedding_config: self.embedding_config.clone(),
             web_search_config: self.web_search_config.clone(),
             anytxt_config: self.anytxt_config.clone(),
+            viewer: self.viewer.lock().map(|v| v.clone()).unwrap_or_default(),
         }
     }
 

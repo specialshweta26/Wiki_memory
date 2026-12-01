@@ -111,6 +111,8 @@ pub struct ToolContext<'a> {
     pub embedding_config: Option<SearchEmbeddingConfig>,
     pub web_search_config: Option<WebSearchConfig>,
     pub anytxt_config: Option<AnyTxtConfig>,
+    /// Who is asking (see `SourceSearchOptions::viewer`).
+    pub viewer: String,
 }
 
 impl ToolRegistry for BuiltinToolRegistry {
@@ -250,6 +252,7 @@ impl ToolRegistry for BuiltinToolRegistry {
                         max_chars,
                         prefer_paths,
                         context.embedding_config.as_ref(),
+                        &context.viewer,
                     )
                     .await?;
                     serde_json::to_value(references)
@@ -2560,12 +2563,14 @@ pub async fn run_source_search(
     max_chars: usize,
     prefer_paths: Vec<String>,
     embedding_config: Option<&SearchEmbeddingConfig>,
+    viewer: &str,
 ) -> Result<Vec<AgentReference>, String> {
     let max_chars = max_chars.clamp(MIN_SOURCE_EVIDENCE_CHARS, MAX_SOURCE_EVIDENCE_CHARS);
     let options = crate::commands::source_index::SourceSearchOptions {
         top_k,
         max_chars,
         prefer_paths: prefer_paths.clone(),
+        viewer: viewer.to_string(),
     };
     match crate::commands::source_index::hybrid_search(project_path, query, embedding_config, &options)
         .await
@@ -3407,6 +3412,7 @@ mod tests {
             embedding_config: None,
             web_search_config: None,
             anytxt_config: None,
+            viewer: String::new(),
         };
         let read = registry
             .execute(
@@ -3437,6 +3443,7 @@ mod tests {
             embedding_config: None,
             web_search_config: None,
             anytxt_config: None,
+            viewer: String::new(),
         };
         let output = registry
             .execute(

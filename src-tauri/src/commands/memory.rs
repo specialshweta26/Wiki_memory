@@ -30,7 +30,7 @@ const CONTEXT_MEMORIES: i64 = 8;
 /// Vector matches below this cosine similarity are not related enough.
 const MIN_SIMILARITY: f64 = 0.2;
 
-pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction"];
+pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction", "event"];
 
 const SCHEMA_SQL: &str = r#"
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -420,14 +420,15 @@ async fn close_memory(client: &Client, key: &str, old_id: i64, new_id: Option<i6
 
 // ── LLM extraction ──────────────────────────────────────────────────────
 
-const EXTRACTION_SYSTEM: &str = "You maintain long-term memory for an assistant. From the conversation, extract durable facts worth remembering about the user, their work, preferences, corrections and instructions. Rules:\n\
-- One atomic statement per memory, written in the third person (\"User prefers page citations\").\n\
-- Only what the conversation states or the user confirms. Never invent.\n\
-- Skip greetings, one-off questions, and facts that are only document content the assistant looked up.\n\
-- kind is one of: fact, preference, procedure, project_context, correction.\n\
+const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the conversation, extract durable facts worth remembering about the people in it: who they are, their work, relationships, preferences, plans, the events they take part in, corrections and instructions. Rules:\n\
+- One atomic statement per memory, in the third person. When the conversation names the people, use their names (\"Caroline joined a support group\"); otherwise write \"User\" for the person talking to the assistant (\"User prefers page citations\").\n\
+- A message may start with a date in brackets: the day it was said. Give every event an absolute date: resolve \"yesterday\", \"last week\" or \"next month\" against that day and write the date in the memory (\"Caroline went to an LGBTQ support group on 7 May 2023\"). Never write a relative date.\n\
+- Only what the conversation states or the person confirms. Never invent.\n\
+- Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
+- kind is one of: fact, preference, procedure, project_context, correction, event.\n\
 - If a new memory contradicts or updates an existing one, set \"replaces\" to that existing memory's number.\n\
 - If nothing is worth remembering, return {\"memories\": []}.\n\
-Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"preference\", \"replaces\": 2}]}";
+Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"replaces\": 2}]}";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 struct Extracted {
@@ -858,6 +859,49 @@ pub async fn context_memories(
         }
     }
     Ok(out)
+}
+
+/// Session memory: what was learned earlier in this conversation (newest
+/// first), so it stays in view after the turns that taught it leave the
+/// chat history window.
+pub async fn session_memories(project_path: &str, scope: &MemoryScope, session_id: &str, limit: i64) -> Result<Vec<Memory>, String> {
+    if session_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 3, &mut params);
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key, &session_id];
+    for p in &params {
+        refs.push(p);
+    }
+    let limit = limit.clamp(1, 50);
+    let sql = format!(
+        "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND session_id = $2 AND valid_to IS NULL \
+         AND (expires_at IS NULL OR expires_at > now()){filter} ORDER BY updated_at DESC LIMIT {limit}"
+    );
+    let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("session memory", err))?;
+    Ok(rows.iter().map(row_to_memory).collect())
+}
+
+/// Prompt block for memories, with those from the current conversation
+/// (session memory) listed first under their own heading.
+pub fn memory_prompt_block_for_session(memories: &[Memory], session_id: &str) -> Option<String> {
+    let (here, earlier): (Vec<Memory>, Vec<Memory>) = memories
+        .iter()
+        .cloned()
+        .partition(|m| !session_id.is_empty() && m.session_id == session_id);
+    let mut block = memory_prompt_block(&earlier).unwrap_or_default();
+    if !here.is_empty() {
+        let mut part = String::from("Learned earlier in this conversation (fallible, not evidence):\n");
+        for memory in &here {
+            part.push_str(&format!("- [{}] {}\n", memory.kind.replace('_', " "), memory.content));
+        }
+        block = if block.is_empty() { part } else { format!("{part}\n{block}") };
+    }
+    (!block.is_empty()).then_some(block)
 }
 
 /// Prompt block for memories. They are labelled as fallible context so the

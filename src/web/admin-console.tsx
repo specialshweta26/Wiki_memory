@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
-import { Activity as ActivityIcon, BarChart3, Copy, KeyRound, Mail, Users, X } from "lucide-react"
+import { Activity as ActivityIcon, BarChart3, Copy, KeyRound, Mail, MessageSquareWarning, Users, X } from "lucide-react"
+import { invoke } from "@tauri-apps/api/core"
+import type { ServerProject } from "@/web/projects-home"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { serverJson } from "@/web/shims/server"
@@ -40,7 +42,7 @@ export interface ActivityItem {
   user?: { id: string; email?: string | null; name?: string | null } | null
 }
 
-type Tab = "people" | "invites" | "activity" | "usage"
+type Tab = "people" | "invites" | "activity" | "usage" | "answers"
 
 function errorText(err: unknown) {
   return err instanceof Error ? err.message : String(err)
@@ -109,6 +111,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
     { id: "invites", label: "Invitations", icon: Mail },
     { id: "activity", label: "Activity", icon: ActivityIcon },
     { id: "usage", label: "Usage", icon: BarChart3 },
+    { id: "answers", label: "Answers", icon: MessageSquareWarning },
   ]
   return (
     <div className="fixed inset-0 z-[60] flex bg-background/95 text-foreground backdrop-blur-sm">
@@ -137,6 +140,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
           {tab === "invites" && <InvitesTab />}
           {tab === "activity" && <AuditTab />}
           {tab === "usage" && <UsageTab />}
+          {tab === "answers" && <AnswersTab />}
         </div>
       </div>
     </div>
@@ -406,6 +410,87 @@ function UsageTab() {
         ))}
       </div>
       <p className="mt-4 text-xs text-muted-foreground">Model API costs are billed by your model provider; check its dashboard for spend.</p>
+    </div>
+  )
+}
+
+interface FeedbackEntry {
+  id: number
+  userId: string
+  question: string
+  answer: string
+  rating: number
+  comment: string
+  references: Array<{ kind: string; path: string; title: string }>
+  createdAt: string
+}
+
+/** Rated chat answers for one project: what people disliked, and why. */
+function AnswersTab() {
+  const [projects, setProjects] = useState<ServerProject[]>([])
+  const [projectPath, setProjectPath] = useState("")
+  const [onlyBad, setOnlyBad] = useState(true)
+  const [items, setItems] = useState<FeedbackEntry[]>([])
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    serverJson<{ projects: ServerProject[] }>("/api/v1/projects")
+      .then((body) => {
+        setProjects(body.projects)
+        setProjectPath((current) => current || body.projects[0]?.path || "")
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+  }, [])
+
+  useEffect(() => {
+    if (!projectPath) return
+    invoke<FeedbackEntry[]>("list_answer_feedback", { projectPath, limit: 200, onlyNegative: onlyBad })
+      .then((list) => {
+        setItems(list)
+        setError(null)
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+  }, [projectPath, onlyBad])
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <select className="rounded-md border bg-background px-2 py-1.5" value={projectPath} onChange={(e) => setProjectPath(e.target.value)}>
+          {projects.map((p) => (
+            <option key={p.id} value={p.path}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <label className="inline-flex items-center gap-1.5">
+          <input type="checkbox" checked={onlyBad} onChange={(e) => setOnlyBad(e.target.checked)} />
+          Only answers rated 👎
+        </label>
+        <span className="text-muted-foreground">{items.length} answer(s)</span>
+      </div>
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {items.length === 0 && !error && <p className="text-sm text-muted-foreground">No rated answers yet.</p>}
+      <ul className="space-y-2">
+        {items.map((item) => (
+          <li key={item.id} className="rounded-md border p-3 text-sm">
+            <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
+              <span>{item.rating > 0 ? "👍" : "👎"}</span>
+              <span>{timeAgo(item.createdAt)}</span>
+            </div>
+            <div className="font-medium">{item.question}</div>
+            {item.comment && <div className="mt-1 text-destructive">“{item.comment}”</div>}
+            <details className="mt-1">
+              <summary className="cursor-pointer text-xs text-muted-foreground">Answer and sources</summary>
+              <p className="mt-1 whitespace-pre-wrap text-xs">{item.answer}</p>
+              <ul className="mt-1 list-disc pl-4 text-xs text-muted-foreground">
+                {item.references.map((r, i) => (
+                  <li key={i}>{r.title || r.path}</li>
+                ))}
+              </ul>
+            </details>
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }

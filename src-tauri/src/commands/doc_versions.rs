@@ -93,7 +93,7 @@ const MONTHS: &[&str] = &[
     "december",
 ];
 
-fn month_number(word: &str) -> Option<u32> {
+pub(crate) fn month_number(word: &str) -> Option<u32> {
     let lower = word.to_lowercase();
     let lower = lower.trim_end_matches('.');
     MONTHS

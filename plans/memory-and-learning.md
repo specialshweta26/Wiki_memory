@@ -1,0 +1,88 @@
+# Memory and learning (2026-12-01)
+
+What LLM Wiki now learns from use, how it is kept private, and how it is measured. These close the gaps listed against Cognee in [cognee-comparison.md](cognee-comparison.md).
+
+## 1. Conversations become knowledge
+
+- **Memories.** After each chat answer in the app, a background task extracts lasting facts from the exchange into the person's memories. The answer never waits for it.
+  - The extractor writes facts about named people ("Caroline joined a support group"), not only about "the user".
+  - Events get absolute dates: each message carries the day it was said, and "yesterday" or "next month" is resolved against it.
+  - Duplicates are merged, and changed facts replace older ones with history kept (`commands/memory.rs`).
+- **Graph facts.** What the person states also becomes knowledge-graph facts, with evidence pointing at the conversation (`conversations/<session id>`), extracted the same way as from documents (`knowledge_graph::learn_from_conversation`). This only happens in projects that already have a graph built from their documents.
+- **Who triggers it.** The app's chat sets `learn: true` on its requests. API and MCP callers opt in, so scripts and tests do not fill anyone's memory.
+
+## 2. Private by default on the hosted server
+
+- Memories are always the signed-in person's.
+- Graph facts and entities learned from a person's chat carry an access list with only that person (`acl`). Every graph read checks it: knowledge-graph search, the facts shown with answers, the Evidence graph screen and the agent API. Shared document facts have an empty list and are visible to everyone who can open the project.
+- If a document later states the same fact, it becomes shared.
+- On the desktop app (one local person) learned facts belong to the project.
+- The agent API always acts as the key's owner, whatever `userId` a request sends.
+
+## 3. Session memory
+
+Facts learned earlier in the current conversation are always included in the chat context, under "Learned earlier in this conversation", even after the turns that taught them leave the 12-message history window (`memory::session_memories`).
+
+## 4. Feedback on answers
+
+- 👍 and 👎 under each answer (hover the answer), with an optional comment on 👎. Anyone who can read a project can rate.
+- Each rating is stored with the question and its embedding, the answer, and the passages it used (`commands/feedback.rs`, table `llmwiki_answer_feedback`).
+- **Ranking:** for a later question at least 0.85 similar in meaning to a rated one, passages behind liked answers score up to 25% higher and those behind disliked answers up to 25% lower.
+- **Review:** owners, editors and admins see rated answers in the admin console (Answers tab), filtered to 👎 by default, with the person's comment and the sources used.
+
+## 5. "What changed?" questions
+
+Questions such as "What changed in December 2026?", "What's new since 1 November 2026?" or "How does the update differ from the baseline?" get a dated changes summary ahead of the passages (`commands/changes.rs`):
+
+- newer document versions and the sections of the older version they replace or confirm (for example Northstar Update v2.0, effective 2026-12-01, replacing seven sections of the v1.0 baseline);
+- re-imports of the same file, with sections added, changed and removed.
+
+Periods are read from the question: a year, a month and year, "since" or "before" a date, or a range between two dates.
+
+## 6. Custom graph models (ontologies)
+
+A project can define its own graph model in `ontology.json` at its root:
+
+```json
+{
+  "entityTypes": [{ "name": "customer", "description": "A company that buys from us" }, { "name": "sku" }],
+  "relations": [{ "name": "signed contract", "description": "customer signed a contract" }],
+  "instructions": "Record contract values with their currency."
+}
+```
+
+Its entity types join the built-in ones, its relations become preferred predicates, and its instructions are added to the extraction prompt. Editing the file makes the next graph build re-extract every passage with the new model.
+
+## 7. Measuring memory: LoCoMo
+
+`scripts/memory-benchmark/locomo.py` runs the public LoCoMo benchmark through the memory API:
+1. Feed each conversation session to `POST /memories` (the model extracts memories).
+2. Answer each question from `POST /memories/search`.
+3. Have the model judge each answer against the reference: the "J" score Mem0 and Cognee report.
+
+Category 5 (adversarial) is skipped, as usual. Results on the first two conversations (233 questions), with `gpt-6-luna`:
+
+| Run | Multi-hop (43) | Time (63) | Open-domain (13) | Single-hop (114) | Overall |
+|---|---|---|---|---|---|
+| Before: facts about "the user" only, no dates | 0.163 | 0.048 | 0.308 | 0.289 | **0.202** |
+| Named people and absolute dates, a whole session per call | 0.256 | 0.635 | 0.462 | 0.500 | **0.489** |
+| Same, 8 messages per call (closer to the app, which learns per exchange) | 0.372 | 0.698 | 0.385 | 0.596 | **0.571** |
+
+Memory search takes about 0.7 s (median). Giving each answer 40 memories instead of 20 made no difference (0.571).
+
+For context: Mem0 reports about 0.67 on LoCoMo, and Cognee reports 0.91; both are the vendors' own figures, on all ten conversations. This run covers two conversations, so it is indicative. Next steps that would likely raise the score:
+- run the extraction with more context (the previous session's summary);
+- link memories to the knowledge graph for multi-hop questions;
+- run all ten conversations for a figure comparable with the published ones.
+
+Re-run:
+
+```bash
+LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080 LLM_WIKI_API_TOKEN=lwk_… LLM_API_KEY=… \
+  python3 scripts/memory-benchmark/locomo.py locomo10.json --project <project id> --convs 2 --batch 8
+```
+
+## Checks after these changes
+
+- The 20 Tutor questions in the web app: right passage first 80%, MRR 0.863 (unchanged); median answer time 3.9 s.
+- One answer came back in Indonesian once; three re-runs of the same question answered in English.

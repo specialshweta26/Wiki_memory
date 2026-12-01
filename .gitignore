@@ -58,3 +58,4 @@ dist-web/
 server.env
 dist-worker/
 .server-objects/
+__pycache__/

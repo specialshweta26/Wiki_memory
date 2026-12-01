@@ -116,6 +116,11 @@ pub struct AgentChatRequest {
     // messages into a new chat.
     #[serde(default)]
     pub history_explicit: bool,
+    /// Learn from this turn: extract lasting facts about the person into
+    /// their memories, in the background. The app's chat sets it; API and
+    /// MCP callers opt in.
+    #[serde(default)]
+    pub learn: bool,
     #[serde(default)]
     pub skills: Vec<String>,
     // Explicit project-relative files selected by the user in the chat
@@ -162,6 +167,7 @@ impl Default for AgentChatRequest {
             include_content: None,
             history: Vec::new(),
             history_explicit: false,
+            learn: false,
             skills: Vec::new(),
             context_files: Vec::new(),
             skill_mode: AgentSkillMode::default(),

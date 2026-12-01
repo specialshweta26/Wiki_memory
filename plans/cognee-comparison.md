@@ -90,3 +90,7 @@ The scripts and raw results are in the session scratchpad, not in the repo. The 
 ```bash
 LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080 LLM_WIKI_API_TOKEN=lwk_… node scripts/retrieval-eval.mjs evals/tutor-retrieval.json --project <project id>
 ```
+
+## Memory and learning (later the same day)
+
+The memory gaps listed above are now built: learning from conversations (memories and private graph facts), session memory, answer feedback used in ranking, "what changed" questions, and per-project graph models. LLM Wiki memory scored 0.571 on LoCoMo (two conversations, J score), up from 0.202. See [memory-and-learning.md](memory-and-learning.md).

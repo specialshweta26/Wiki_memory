@@ -364,6 +364,109 @@ pub(crate) struct ChunkText {
     pub content: String,
 }
 
+// ── Project graph model (ontology) ──────────────────────────────────────
+
+/// A project's own graph model, from `ontology.json` at the project root:
+///
+/// ```json
+/// {
+///   "entityTypes": [{"name": "customer", "description": "A company that buys from us"}],
+///   "relations":   [{"name": "signed", "description": "customer signed contract"}],
+///   "instructions": "Treat SKUs as products; record contract values with currency."
+/// }
+/// ```
+///
+/// Its entity types join the built-in ones, its relations are the preferred
+/// predicates, and its instructions are added to the extraction prompt.
+/// Editing it re-extracts passages on the next build.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ontology {
+    pub entity_types: Vec<OntologyTerm>,
+    pub relations: Vec<OntologyTerm>,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct OntologyTerm {
+    pub name: String,
+    pub description: String,
+}
+
+pub const ONTOLOGY_FILE: &str = "ontology.json";
+
+impl Ontology {
+    fn type_names(&self) -> Vec<String> {
+        self.entity_types.iter().map(|t| type_token(&t.name)).filter(|t| !t.is_empty()).collect()
+    }
+
+    /// Short fingerprint, so a changed model re-extracts passages.
+    fn fingerprint(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        sha256_hex(&json)[..10].to_string()
+    }
+}
+
+/// A project's graph model, if it has a valid `ontology.json`.
+pub fn load_ontology(project_path: &str) -> Option<Ontology> {
+    let raw = std::fs::read_to_string(std::path::Path::new(project_path).join(ONTOLOGY_FILE)).ok()?;
+    match serde_json::from_str::<Ontology>(&raw) {
+        Ok(o) if !o.entity_types.is_empty() || !o.relations.is_empty() || !o.instructions.trim().is_empty() => Some(o),
+        Ok(_) => None,
+        Err(err) => {
+            eprintln!("[KnowledgeGraph] {ONTOLOGY_FILE} ignored: {err}");
+            None
+        }
+    }
+}
+
+fn type_token(name: &str) -> String {
+    name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect::<String>().trim_matches('_').chars().take(40).collect()
+}
+
+/// An extracted entity type: one of the project's own types, else a
+/// built-in type (with synonyms), else "other".
+fn resolve_type(raw: &str, custom: &[String]) -> String {
+    let token = type_token(raw);
+    if custom.contains(&token) {
+        token
+    } else {
+        normalize_type(raw)
+    }
+}
+
+fn extraction_system(ontology: Option<&Ontology>) -> String {
+    let Some(ontology) = ontology else {
+        return EXTRACTION_SYSTEM.to_string();
+    };
+    let mut types: Vec<String> = ontology.type_names();
+    for t in ENTITY_TYPES {
+        if !types.iter().any(|x| x == t) {
+            types.push(t.to_string());
+        }
+    }
+    let mut system = EXTRACTION_SYSTEM.replace(
+        "person|organization|place|event|product|project|concept|document|role|other",
+        &types.join("|"),
+    );
+    system.push_str("\nThis project's graph model:");
+    for t in &ontology.entity_types {
+        if !t.name.trim().is_empty() {
+            system.push_str(&format!("\n- entity type {}: {}", type_token(&t.name), t.description.trim()));
+        }
+    }
+    for r in &ontology.relations {
+        if !r.name.trim().is_empty() {
+            system.push_str(&format!("\n- preferred predicate {}: {}", normalize_predicate(&r.name), r.description.trim()));
+        }
+    }
+    if !ontology.instructions.trim().is_empty() {
+        system.push_str(&format!("\nInstructions: {}", ontology.instructions.trim()));
+    }
+    system
+}
+
 const EXTRACTION_SYSTEM: &str = "You build an evidence-backed knowledge graph from document passages. \
 Extract the named entities and the factual relations the passages state. Use only what the passages say; \
 never add outside knowledge. Return compact JSON only, no Markdown:\n\
@@ -447,14 +550,21 @@ pub(crate) fn parse_extraction(raw: &str, valid_chunks: &BTreeSet<i32>) -> Resul
     Ok(extraction)
 }
 
-async fn extract_batch(client: &LlmClient, title: &str, batch: &[ChunkText]) -> Result<Extraction, String> {
+async fn extract_batch(client: &LlmClient, title: &str, batch: &[ChunkText], ontology: Option<&Ontology>) -> Result<Extraction, String> {
     let valid: BTreeSet<i32> = batch.iter().map(|c| c.index).collect();
     let prompt = extraction_prompt(title, batch);
+    let system = extraction_system(ontology);
+    let custom: Vec<String> = ontology.map(|o| o.type_names()).unwrap_or_default();
     let mut last_err = String::new();
     for attempt in 0..2 {
-        match client.generate_text(EXTRACTION_SYSTEM, &prompt, &[]).await {
+        match client.generate_text(&system, &prompt, &[]).await {
             Ok(raw) => match parse_extraction(&raw, &valid) {
-                Ok(extraction) => return Ok(extraction),
+                Ok(mut extraction) => {
+                    for entity in &mut extraction.entities {
+                        entity.entity_type = resolve_type(&entity.entity_type, &custom);
+                    }
+                    return Ok(extraction);
+                }
                 Err(err) => last_err = err,
             },
             Err(err) => last_err = err,
@@ -555,7 +665,12 @@ pub async fn build_source_graph(
         return Ok(SourceGraphOutcome { source_path: rel, status: "not_indexed".to_string(), entities: 0, facts: 0, failed_batches: 0 });
     };
     let content_hash: String = doc.get(0);
-    let model = llm.model.trim().to_string();
+    let ontology = load_ontology(project_path);
+    // Passages are re-extracted when the model or the project's graph model changes.
+    let model = match &ontology {
+        Some(o) => format!("{}#{}", llm.model.trim(), o.fingerprint()),
+        None => llm.model.trim().to_string(),
+    };
     let had_graph = client
         .query_opt("SELECT 1 FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
         .await
@@ -603,8 +718,9 @@ pub async fn build_source_graph(
                 let client = llm_client.clone();
                 let title = title.clone();
                 let key = key.clone();
+                let ontology = ontology.clone();
                 async move {
-                    let result = extract_batch(&client, &title, &batch).await;
+                    let result = extract_batch(&client, &title, &batch, ontology.as_ref()).await;
                     update_progress(&key, |p| p.batches_done += 1);
                     (result, batch)
                 }
@@ -686,7 +802,7 @@ pub(crate) async fn store_extractions(
 ) -> Result<(usize, usize), String> {
     let _guard = write_lock().lock().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
-    let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model).await;
+    let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model, &[]).await;
     match result {
         Ok(counts) => {
             client.batch_execute("COMMIT").await.map_err(|err| format!("graph commit failed: {err}"))?;
@@ -706,13 +822,16 @@ async fn store_extractions_inner(
     extractions: &[(Extraction, Vec<ChunkText>)],
     current_hashes: &[String],
     model: &str,
+    acl: &[String],
 ) -> Result<(usize, usize), String> {
+    let acl: Vec<String> = acl.to_vec();
+    let acl = acl.as_slice();
     let db = |err: tokio_postgres::Error| db_error("graph write failed", err);
     let mut ids: HashMap<String, i64> = HashMap::new();
     let mut touched_entities: BTreeSet<i64> = BTreeSet::new();
     for (extraction, _) in extractions {
         for entity in &extraction.entities {
-            let id = upsert_entity(client, key, entity).await?;
+            let id = upsert_entity(client, key, entity, acl).await?;
             ids.insert(canonical_key(&entity.name), id);
             for alias in &entity.aliases {
                 let alias_key = canonical_key(alias);
@@ -736,6 +855,7 @@ async fn store_extractions_inner(
                         client,
                         key,
                         &ExtractedEntity { name: fact.subject.clone(), entity_type: "other".into(), ..Default::default() },
+                        acl,
                     )
                     .await?;
                     ids.insert(subject_key.clone(), id);
@@ -751,6 +871,7 @@ async fn store_extractions_inner(
                             client,
                             key,
                             &ExtractedEntity { name: fact.object.clone(), entity_type: "other".into(), ..Default::default() },
+                            acl,
                         )
                         .await?;
                         ids.insert(object_key.clone(), id);
@@ -772,11 +893,14 @@ async fn store_extractions_inner(
             let statement = trim_text(fact.statement.trim(), 400);
             let row = client
                 .query_one(
-                    "INSERT INTO llmwiki_kg_facts (tenant_id, project_key, fact_key, subject_id, predicate, object_id, \
-                     object_value, statement, valid_from, confidence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
-                     ON CONFLICT (project_key, fact_key) DO UPDATE SET confidence = GREATEST(llmwiki_kg_facts.confidence, EXCLUDED.confidence), \
-                     valid_from = COALESCE(llmwiki_kg_facts.valid_from, EXCLUDED.valid_from), invalid_at = NULL RETURNING id",
-                    &[&DEFAULT_TENANT, &key, &fact_key, &subject_id, &predicate, &object_id, &object_value, &statement, &date, &confidence],
+                    &format!(
+                        "INSERT INTO llmwiki_kg_facts (tenant_id, project_key, fact_key, subject_id, predicate, object_id, \
+                         object_value, statement, valid_from, confidence, acl) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+                         ON CONFLICT (project_key, fact_key) DO UPDATE SET confidence = GREATEST(llmwiki_kg_facts.confidence, EXCLUDED.confidence), \
+                         valid_from = COALESCE(llmwiki_kg_facts.valid_from, EXCLUDED.valid_from), invalid_at = NULL, acl = {} RETURNING id",
+                        MERGE_ACL.replace("acl", "llmwiki_kg_facts.acl").replace("$ACL", "$11")
+                    ),
+                    &[&DEFAULT_TENANT, &key, &fact_key, &subject_id, &predicate, &object_id, &object_value, &statement, &date, &confidence, &acl],
                 )
                 .await
                 .map_err(db)?;
@@ -872,7 +996,71 @@ async fn store_extractions_inner(
     Ok((live_entities as usize, source_facts as usize))
 }
 
-async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity) -> Result<i64, String> {
+/// Learn graph facts from what a person said in a chat: entities and
+/// relations are extracted from their message as from a document passage,
+/// with evidence pointing at the conversation
+/// (`conversations/<session id>`). On the hosted server the facts are
+/// private to that person (`viewer`); on the desktop (no viewer) they are
+/// the project's. Returns the number of facts recorded.
+pub async fn learn_from_conversation(
+    project_path: &str,
+    viewer: &str,
+    session_id: &str,
+    text: &str,
+    llm: &crate::agent::provider::LlmConfig,
+) -> Result<usize, String> {
+    let text = text.trim();
+    if text.chars().count() < 20 || session_id.trim().is_empty() {
+        return Ok(0);
+    }
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    // Only projects that built a graph from their documents learn into it.
+    let has_graph: bool = client
+        .query_one("SELECT EXISTS (SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1 AND cardinality(acl) = 0)", &[&key])
+        .await
+        .map_err(|err| db_error("graph check failed", err))?
+        .get(0);
+    if !has_graph {
+        return Ok(0);
+    }
+    let rel = format!("conversations/{}", session_id.trim());
+    let hash = crate::commands::source_index::md5_hex(text);
+    // Turns of the same conversation keep their evidence: they are all
+    // "current" for this source.
+    let mut current: Vec<String> = client
+        .query(
+            "SELECT DISTINCT chunk_hash FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2 AND chunk_hash IS NOT NULL",
+            &[&key, &rel],
+        )
+        .await
+        .map_err(|err| db_error("conversation evidence lookup failed", err))?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    if current.contains(&hash) {
+        return Ok(0);
+    }
+    current.push(hash.clone());
+    let index = current.len() as i32;
+    let chunk = ChunkText { index, hash, heading: "Conversation".to_string(), page: None, content: text.to_string() };
+    let llm_client = LlmClient::new(llm.clone())?;
+    let ontology = load_ontology(project_path);
+    let extraction = extract_batch(&llm_client, "Conversation with the user", std::slice::from_ref(&chunk), ontology.as_ref()).await?;
+    if extraction.facts.is_empty() {
+        return Ok(0);
+    }
+    let acl: Vec<String> = if viewer.trim().is_empty() { Vec::new() } else { vec![viewer.trim().to_string()] };
+    let (_, facts) = store_extractions_inner(&client, &key, &rel, &[(extraction, vec![chunk])], &current, &llm.model, &acl).await?;
+    Ok(facts)
+}
+
+/// Access list merge: shared (empty) wins over private; private lists join.
+const MERGE_ACL: &str = "CASE WHEN cardinality(acl) = 0 OR cardinality($ACL::text[]) = 0 THEN '{}'::text[] \
+     ELSE ARRAY(SELECT DISTINCT unnest(acl || $ACL::text[])) END";
+
+async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity, acl: &[String]) -> Result<i64, String> {
     let canonical = canonical_key(&entity.name);
     let aliases: Vec<String> = entity
         .aliases
@@ -882,7 +1070,11 @@ async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity) -> 
         .take(10)
         .collect();
     let alias_keys: Vec<String> = aliases.iter().map(|a| canonical_key(a)).collect();
-    let entity_type = normalize_type(&entity.entity_type);
+    // Types were resolved at extraction (project types kept); others normalise.
+    let entity_type = {
+        let token = type_token(&entity.entity_type);
+        if token.is_empty() || token == "other" { normalize_type(&entity.entity_type) } else if ENTITY_TYPES.contains(&token.as_str()) { token } else if normalize_type(&token) != "other" { normalize_type(&token) } else { token }
+    };
     let description = trim_text(entity.description.trim(), 400);
     // An existing entity whose name or alias matches this name or any alias.
     let mut probe = alias_keys.clone();
@@ -899,13 +1091,16 @@ async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity) -> 
         let id: i64 = row.get(0);
         client
             .execute(
-                "UPDATE llmwiki_kg_entities SET \
-                 aliases = ARRAY(SELECT DISTINCT unnest(aliases || $2::text[])), \
-                 alias_keys = ARRAY(SELECT DISTINCT unnest(alias_keys || $3::text[])), \
-                 description = CASE WHEN description = '' THEN $4 ELSE description END, \
-                 entity_type = CASE WHEN entity_type = 'other' THEN $5 ELSE entity_type END, \
-                 mention_count = mention_count + 1, updated_at = now() WHERE id = $1",
-                &[&id, &aliases, &alias_keys, &description, &entity_type],
+                &format!(
+                    "UPDATE llmwiki_kg_entities SET \
+                     aliases = ARRAY(SELECT DISTINCT unnest(aliases || $2::text[])), \
+                     alias_keys = ARRAY(SELECT DISTINCT unnest(alias_keys || $3::text[])), \
+                     description = CASE WHEN description = '' THEN $4 ELSE description END, \
+                     entity_type = CASE WHEN entity_type = 'other' THEN $5 ELSE entity_type END, \
+                     acl = {}, mention_count = mention_count + 1, updated_at = now() WHERE id = $1",
+                    MERGE_ACL.replace("$ACL", "$6")
+                ),
+                &[&id, &aliases, &alias_keys, &description, &entity_type, &acl],
             )
             .await
             .map_err(|err| db_error("entity update failed", err))?;
@@ -920,9 +1115,9 @@ async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity) -> 
     }
     let row = client
         .query_one(
-            "INSERT INTO llmwiki_kg_entities (tenant_id, project_key, canonical_key, name, entity_type, aliases, alias_keys, description, search_text, mention_count) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1) RETURNING id",
-            &[&DEFAULT_TENANT, &key, &canonical, &entity.name.trim(), &entity_type, &aliases, &alias_keys, &description, &format!("{} {}", entity.name.trim(), aliases.join(" "))],
+            "INSERT INTO llmwiki_kg_entities (tenant_id, project_key, canonical_key, name, entity_type, aliases, alias_keys, description, search_text, mention_count, acl) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10) RETURNING id",
+            &[&DEFAULT_TENANT, &key, &canonical, &entity.name.trim(), &entity_type, &aliases, &alias_keys, &description, &format!("{} {}", entity.name.trim(), aliases.join(" ")), &acl],
         )
         .await
         .map_err(|err| format!("entity insert failed: {err}"))?;
@@ -1118,21 +1313,21 @@ pub struct GraphEvidence {
 
 /// Entities named in a query: whole-name matches on a spelling-tolerant
 /// key (longest first), else a word search over names.
-pub(crate) async fn link_entities(client: &Client, key: &str, query: &str) -> Result<Vec<(i64, String)>, String> {
+pub(crate) async fn link_entities(client: &Client, key: &str, query: &str, viewer: &str) -> Result<Vec<(i64, String)>, String> {
     // Whole-name matching on a spelling-tolerant key (see `phonetic_key`),
     // longest names first.
     let padded = format!(" {} ", phonetic_key(&canonical_key(query)));
     let mut linked: Vec<(i64, String)> = client
         .query(
             &format!(
-                "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND ( \
+                "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND (cardinality(acl) = 0 OR $4 = ANY(acl)) AND ( \
                    position(' ' || {} || ' ' IN $2) > 0 OR \
                    EXISTS (SELECT 1 FROM unnest(alias_keys) a WHERE position(' ' || {} || ' ' IN $2) > 0)) \
                  ORDER BY length(canonical_key) DESC, mention_count DESC LIMIT $3",
                 sql_phonetic("canonical_key"),
                 sql_phonetic("a")
             ),
-            &[&key, &padded, &MAX_LINKED_ENTITIES],
+            &[&key, &padded, &MAX_LINKED_ENTITIES, &viewer],
         )
         .await
         .map_err(|err| format!("entity linking failed: {err}"))?
@@ -1146,10 +1341,10 @@ pub(crate) async fn link_entities(client: &Client, key: &str, query: &str) -> Re
         if let Some(tsquery) = full_tsquery.as_deref() {
             let rows = client
                 .query(
-                    "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND \
+                    "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND (cardinality(acl) = 0 OR $4 = ANY(acl)) AND \
                      to_tsvector('simple', search_text) @@ to_tsquery('simple', $2) \
                      ORDER BY mention_count DESC LIMIT $3",
-                    &[&key, &tsquery, &5i64],
+                    &[&key, &tsquery, &5i64, &viewer],
                 )
                 .await
                 .map_err(|err| format!("entity search failed: {err}"))?;
@@ -1166,8 +1361,9 @@ pub async fn graph_evidence(
     key: &str,
     query: &str,
     max_facts: i64,
+    viewer: &str,
 ) -> Result<Option<GraphEvidence>, String> {
-    graph_evidence_near(client, key, query, max_facts, &[]).await
+    graph_evidence_near(client, key, query, max_facts, &[], viewer).await
 }
 
 /// Like [`graph_evidence`], and also matching by meaning: `near` lists the
@@ -1179,6 +1375,7 @@ pub async fn graph_evidence_near(
     query: &str,
     max_facts: i64,
     near: &[(String, i32)],
+    viewer: &str,
 ) -> Result<Option<GraphEvidence>, String> {
     ensure_schema(client).await?;
     let has_graph = client
@@ -1189,7 +1386,7 @@ pub async fn graph_evidence_near(
     if !has_graph {
         return Ok(None);
     }
-    let linked = link_entities(client, key, query).await?;
+    let linked = link_entities(client, key, query, viewer).await?;
     let full_tsquery = if linked.is_empty() { graph_pair_tsquery(query) } else { graph_tsquery(query, &BTreeSet::new()) };
     if linked.is_empty() && full_tsquery.is_none() && near.is_empty() {
         return Ok(Some(GraphEvidence::default()));
@@ -1224,7 +1421,7 @@ pub async fn graph_evidence_near(
                SELECT min(t.r) AS near_rank FROM llmwiki_kg_evidence e \
                JOIN unnest($8::text[], $9::int[]) WITH ORDINALITY AS t(p, i, r) ON e.source_path = t.p AND e.chunk_index = t.i \
                WHERE e.fact_id = f.id AND e.project_key = $1) n ON true \
-             WHERE f.project_key = $1 AND f.invalid_at IS NULL AND ( \
+             WHERE f.project_key = $1 AND f.invalid_at IS NULL AND (cardinality(f.acl) = 0 OR $10 = ANY(f.acl)) AND ( \
                f.subject_id = ANY($2) OR f.object_id = ANY($2) OR n.near_rank IS NOT NULL OR \
                ($6 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $6) \
                 AND ($7 = '' OR to_tsvector('simple', f.statement) @@ to_tsquery('simple', $7)))) \
@@ -1237,7 +1434,7 @@ pub async fn graph_evidence_near(
              + CASE WHEN $6 <> '' THEN 5.0 * ts_rank(to_tsvector('simple', f.statement), to_tsquery('simple', $6)) ELSE 0.0 END \
              + f.confidence) DESC, f.id \
              LIMIT $3",
-            &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery, &near_paths, &near_chunks],
+            &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery, &near_paths, &near_chunks, &viewer],
         )
         .await
         .map_err(|err| db_error("fact lookup failed", err))?;
@@ -1461,6 +1658,7 @@ pub async fn neighborhood(
     entity_id: Option<i64>,
     limit: i64,
     include_history: bool,
+    viewer: &str,
 ) -> Result<Neighborhood, String> {
     let key = project_key(project_path);
     let client = active_client().await?;
@@ -1468,12 +1666,13 @@ pub async fn neighborhood(
     let limit = limit.clamp(10, 500);
     let (focus, overview): (Vec<i64>, bool) = match (entity_id, query.map(str::trim).filter(|q| !q.is_empty())) {
         (Some(id), _) => (vec![id], false),
-        (None, Some(q)) => (link_entities(&client, &key, q).await?.into_iter().map(|(id, _)| id).collect(), false),
+        (None, Some(q)) => (link_entities(&client, &key, q, viewer).await?.into_iter().map(|(id, _)| id).collect(), false),
         (None, None) => {
             let rows = client
                 .query(
-                    "SELECT id FROM llmwiki_kg_entities WHERE project_key = $1 ORDER BY mention_count DESC, id LIMIT 40",
-                    &[&key],
+                    "SELECT id FROM llmwiki_kg_entities WHERE project_key = $1 AND (cardinality(acl) = 0 OR $2 = ANY(acl)) \
+                     ORDER BY mention_count DESC, id LIMIT 40",
+                    &[&key, &viewer],
                 )
                 .await
                 .map_err(|err| db_error("overview failed", err))?;
@@ -1494,9 +1693,10 @@ pub async fn neighborhood(
                 "SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate, f.statement, f.valid_from, \
                         to_char(f.recorded_from, 'YYYY-MM-DD HH24:MI'), to_char(f.invalid_at, 'YYYY-MM-DD HH24:MI') \
                  FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND ($4 OR f.invalid_at IS NULL) AND {edge_filter} \
+                 AND (cardinality(f.acl) = 0 OR $5 = ANY(f.acl)) \
                  ORDER BY f.invalid_at NULLS FIRST, f.confidence DESC, f.id LIMIT $3"
             ),
-            &[&key, &focus, &limit, &include_history],
+            &[&key, &focus, &limit, &include_history, &viewer],
         )
         .await
         .map_err(|err| db_error("neighbourhood facts failed", err))?;
@@ -1594,7 +1794,8 @@ pub async fn kg_neighborhood(
     include_history: Option<bool>,
 ) -> Result<Neighborhood, String> {
     run_guarded_async("kg_neighborhood", async move {
-        neighborhood(&project_path, query.as_deref(), entity_id, limit.unwrap_or(150), include_history.unwrap_or(false)).await
+        // Desktop: one local person; facts private to someone else never exist here.
+        neighborhood(&project_path, query.as_deref(), entity_id, limit.unwrap_or(150), include_history.unwrap_or(false), "").await
     })
     .await
 }
@@ -1618,6 +1819,29 @@ pub async fn kg_remove_source(project_path: String, source_path: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_ontology_shapes_extraction() {
+        let o: Ontology = serde_json::from_value(serde_json::json!({
+            "entityTypes": [{"name": "Customer", "description": "A company that buys from us"}, {"name": "SKU"}],
+            "relations": [{"name": "signed contract", "description": "customer signed a contract"}],
+            "instructions": "Record contract values with currency."
+        }))
+        .unwrap();
+        let custom = o.type_names();
+        assert_eq!(custom, vec!["customer", "sku"]);
+        assert_eq!(resolve_type("Customer", &custom), "customer");
+        assert_eq!(resolve_type("company", &custom), "organization");
+        assert_eq!(resolve_type("gadget", &custom), "other");
+        let system = extraction_system(Some(&o));
+        assert!(system.contains("customer|sku|person|organization"), "{system}");
+        assert!(system.contains("preferred predicate signed_contract"));
+        assert!(system.contains("Record contract values with currency."));
+        assert_eq!(extraction_system(None), EXTRACTION_SYSTEM);
+        let mut changed = o.clone();
+        changed.instructions.push('!');
+        assert_ne!(o.fingerprint(), changed.fingerprint());
+    }
 
     #[test]
     fn wording_only_fact_matches_need_two_words() {
@@ -1770,9 +1994,9 @@ mod tests {
         assert!(state("Rs 1999").await, "new threshold fact is current");
         assert!(state("2:00 PM IST").await, "untouched section's fact stays current");
 
-        let current = neighborhood(&project, Some("Standard shipping"), None, 50, false).await.unwrap();
+        let current = neighborhood(&project, Some("Standard shipping"), None, 50, false, "").await.unwrap();
         assert!(current.edges.iter().all(|e| e.invalid_at.is_none()));
-        let with_history = neighborhood(&project, Some("Standard shipping"), None, 50, true).await.unwrap();
+        let with_history = neighborhood(&project, Some("Standard shipping"), None, 50, true, "").await.unwrap();
         let old = with_history.edges.iter().find(|e| e.statement.contains("Rs 1499")).expect("history edge");
         assert!(old.invalid_at.is_some());
         assert!(old.evidence.iter().any(|e| e.retired), "{:?}", old.evidence);
@@ -1785,6 +2009,54 @@ mod tests {
 
     /// Build → search → hybrid search → remove, against a real Postgres.
     /// `LLM_WIKI_TEST_PG_URL=postgres://localhost/llm_wiki cargo test knowledge_graph -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn conversation_facts_are_private_to_their_person() {
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let project = format!("/tmp/llm-wiki-kg-acl-{}", uuid::Uuid::new_v4());
+        let key = project_key(&project);
+        let client = active_client().await.unwrap();
+        ensure_schema(&client).await.unwrap();
+        let chunk = |i: i32, text: &str| ChunkText { index: i, hash: format!("h{i}"), heading: String::new(), page: None, content: text.into() };
+        let fact = |s: &str, p: &str, o: &str, st: &str| ExtractedFact {
+            subject: s.into(), predicate: p.into(), object: o.into(), object_is_entity: Some(true),
+            statement: st.into(), chunk: Some(1), quote: st.into(), ..Default::default()
+        };
+        let entity = |n: &str| ExtractedEntity { name: n.into(), entity_type: "organization".into(), ..Default::default() };
+        // A shared document fact, and one fact Asha stated in her chat.
+        let doc = Extraction { entities: vec![entity("Northstar"), entity("TrailPoints")], facts: vec![fact("Northstar", "runs", "TrailPoints", "Northstar runs TrailPoints.")] };
+        store_extractions_inner(&client, &key, "raw/sources/a.md", &[(doc, vec![chunk(1, "Northstar runs TrailPoints.")])], &["h1".into()], "m", &[]).await.unwrap();
+        let chat = Extraction { entities: vec![entity("Northstar"), entity("Acme Ltd")], facts: vec![fact("Northstar", "acquires", "Acme Ltd", "Northstar is acquiring Acme Ltd.")] };
+        store_extractions_inner(&client, &key, "conversations/s1", &[(chat, vec![chunk(1, "Northstar is acquiring Acme Ltd.")])], &["h1".into()], "m", &["usr_asha".into()]).await.unwrap();
+
+        let facts = |e: GraphEvidence| e.facts.into_iter().map(|f| f.statement).collect::<Vec<_>>();
+        let asha = facts(graph_evidence(&client, &key, "Northstar", 30, "usr_asha").await.unwrap().unwrap());
+        let ravi = facts(graph_evidence(&client, &key, "Northstar", 30, "usr_ravi").await.unwrap().unwrap());
+        assert!(asha.contains(&"Northstar is acquiring Acme Ltd.".to_string()), "{asha:?}");
+        assert!(asha.contains(&"Northstar runs TrailPoints.".to_string()));
+        assert!(!ravi.iter().any(|s| s.contains("Acme")), "{ravi:?}");
+        assert!(ravi.contains(&"Northstar runs TrailPoints.".to_string()));
+        // The Evidence graph: Ravi sees neither the fact nor the private entity.
+        let ravi_hood = neighborhood(&project, None, None, 50, false, "usr_ravi").await.unwrap();
+        assert!(!ravi_hood.nodes.iter().any(|n| n.name.contains("Acme")));
+        assert!(!ravi_hood.edges.iter().any(|e| e.statement.contains("Acme")));
+        let asha_hood = neighborhood(&project, Some("Northstar"), None, 50, false, "usr_asha").await.unwrap();
+        assert!(asha_hood.edges.iter().any(|e| e.statement.contains("Acme")));
+        // A document stating the same fact makes it shared.
+        let doc2 = Extraction { entities: vec![], facts: vec![fact("Northstar", "acquires", "Acme Ltd", "Northstar is acquiring Acme Ltd.")] };
+        store_extractions_inner(&client, &key, "raw/sources/b.md", &[(doc2, vec![chunk(1, "x")])], &["h1".into()], "m", &[]).await.unwrap();
+        let ravi = facts(graph_evidence(&client, &key, "Northstar", 30, "usr_ravi").await.unwrap().unwrap());
+        assert!(ravi.iter().any(|s| s.contains("Acme")), "{ravi:?}");
+        for table in ["llmwiki_kg_evidence", "llmwiki_kg_facts", "llmwiki_kg_entities", "llmwiki_kg_chunks_done"] {
+            client.execute(&format!("DELETE FROM {table} WHERE project_key = $1"), &[&key]).await.unwrap();
+        }
+        set_active_config(None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn graph_build_and_retrieval_end_to_end() {
@@ -1830,19 +2102,19 @@ mod tests {
         assert_eq!(outcome.facts, 2, "{outcome:?}");
         assert_eq!(build_source_graph(&project, rel, &llm, false).await.unwrap().status, "unchanged");
 
-        let evidence = graph_evidence(&client, &key, "Who did Pulakesin II defeat?", 30).await.unwrap().unwrap();
+        let evidence = graph_evidence(&client, &key, "Who did Pulakesin II defeat?", 30, "").await.unwrap().unwrap();
         assert_eq!(evidence.entities.first().map(String::as_str), Some("Pulakesin II"), "{:?}", evidence.entities);
         let fact = evidence.facts.iter().find(|f| f.predicate == "defeated").unwrap();
         assert_eq!(fact.object, "Harshavardhana");
         assert_eq!(fact.evidence[0].page, Some(302));
         assert_eq!(evidence.chunks[0].1, 1);
         // Aliases link too, and regnal numbers keep kings apart.
-        let alias = graph_evidence(&client, &key, "what did Pulakeshin II do", 30).await.unwrap().unwrap();
+        let alias = graph_evidence(&client, &key, "what did Pulakeshin II do", 30, "").await.unwrap().unwrap();
         assert_eq!(alias.entities.first().map(String::as_str), Some("Pulakesin II"));
-        let founder = graph_evidence(&client, &key, "Pulakesin I", 30).await.unwrap().unwrap();
+        let founder = graph_evidence(&client, &key, "Pulakesin I", 30, "").await.unwrap().unwrap();
         assert!(founder.facts.iter().any(|f| f.predicate == "founded"), "{:?}", founder.facts);
 
-        let refs = hybrid_search(&project, "Who did Pulakesin II defeat?", None, &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() })
+        let refs = hybrid_search(&project, "Who did Pulakesin II defeat?", None, &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() })
             .await
             .unwrap()
             .unwrap();
@@ -1858,11 +2130,11 @@ mod tests {
         assert_eq!(defeated.evidence[0].page, Some(302));
 
         // Neighbourhood for the graph view.
-        let hood = neighborhood(&project, Some("Pulakesin II"), None, 50, false).await.unwrap();
+        let hood = neighborhood(&project, Some("Pulakesin II"), None, 50, false, "").await.unwrap();
         assert!(hood.nodes.iter().any(|n| n.name == "Harshavardhana"), "{:?}", hood.nodes);
         assert!(hood.nodes.iter().any(|n| n.focus && n.name == "Pulakesin II"));
         assert!(hood.edges.iter().any(|e| e.predicate == "defeated" && e.evidence[0].page == Some(302)));
-        let overview = neighborhood(&project, None, None, 50, false).await.unwrap();
+        let overview = neighborhood(&project, None, None, 50, false, "").await.unwrap();
         assert!(overview.nodes.len() >= 2);
 
         // A figure passage is found and returned as an image reference, and
@@ -1875,7 +2147,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let figure_refs = hybrid_search(&project, "map of the Chalukya kingdom", None, &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() })
+        let figure_refs = hybrid_search(&project, "map of the Chalukya kingdom", None, &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() })
             .await
             .unwrap()
             .unwrap();

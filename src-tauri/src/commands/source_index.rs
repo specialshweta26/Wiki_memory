@@ -1753,6 +1753,9 @@ pub struct SourceSearchOptions {
     pub top_k: usize,
     pub max_chars: usize,
     pub prefer_paths: Vec<String>,
+    /// Who is asking: graph facts private to a person (learned from their
+    /// conversations) are shown only to them. Empty: shared facts only.
+    pub viewer: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2182,12 +2185,12 @@ pub async fn hybrid_search(
     // shown, never ranked: their passages are the vector leg's own top hits.
     // Both lookups run together; a graph error never fails the search.
     let (leg_graph, shown_graph) = tokio::join!(
-        crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 15),
+        crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 15, &options.viewer),
         async {
             if nearest.is_empty() {
                 Ok(None)
             } else {
-                crate::commands::knowledge_graph::graph_evidence_near(&client, &key, query, 15, &nearest).await
+                crate::commands::knowledge_graph::graph_evidence_near(&client, &key, query, 15, &nearest, &options.viewer).await
             }
         }
     );
@@ -2231,6 +2234,21 @@ pub async fn hybrid_search(
             Hit { source_path, chunk_index, score: score * boost }
         })
         .collect();
+    // Ratings of earlier answers to questions close in meaning: passages
+    // behind liked answers rise a little, those behind disliked ones sink.
+    if let Some((model, dims, literal)) = vector.as_ref() {
+        match crate::commands::feedback::passage_boosts(&client, &key, model, *dims, literal).await {
+            Ok(boosts) if !boosts.is_empty() => {
+                for hit in hits.iter_mut() {
+                    if let Some(factor) = boosts.get(&(hit.source_path.clone(), hit.chunk_index)) {
+                        hit.score *= factor;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("[SourceIndex] feedback skipped: {err}"),
+        }
+    }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     if let Some(reranker) = active_config().and_then(|c| c.reranker).filter(|r| r.usable()) {
         rerank_hits(&client, &key, query, &reranker, &mut hits).await;
@@ -2382,6 +2400,18 @@ pub async fn hybrid_search(
 
     let mut remaining = max_chars;
     let mut references = Vec::new();
+    // "What changed?" questions get a dated summary of document updates and
+    // revisions in the period they name, ahead of the passages.
+    if crate::commands::changes::is_change_question(query) {
+        match crate::commands::changes::change_reference(&client, &key, query, &versions, &links).await {
+            Ok(Some(reference)) => {
+                remaining = remaining.saturating_sub(reference.snippet.as_deref().map(|s| s.chars().count()).unwrap_or(0));
+                references.push(reference);
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("[SourceIndex] change summary skipped: {err}"),
+        }
+    }
     if let Some(reference) = fact_reference {
         remaining = remaining.saturating_sub(reference.snippet.as_deref().map(|s| s.chars().count()).unwrap_or(0));
         references.push(reference);
@@ -3003,7 +3033,7 @@ pub(crate) mod tests {
         assert!(changed.contains("Shipping Charges"), "{changed}");
         assert!(!changed.contains("Order Dispatch"), "{changed}");
 
-        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() };
+        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() };
         let past = hybrid_search(&project, "What was the shipping charge on November 20, 2026?", Some(&embedding), &options)
             .await
             .unwrap()
@@ -3070,7 +3100,7 @@ pub(crate) mod tests {
             links.iter().any(|l| l.older_section.ends_with("Shipping Charges") && l.newer_section.ends_with("Updated Shipping Charges") && l.relation == "replaces"),
             "{links:#?}"
         );
-        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() };
+        let options = SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() };
         let refs = hybrid_search(&project, "Is standard shipping free, and what about the warranty for tents?", Some(&embedding), &options)
             .await
             .unwrap()
@@ -3133,7 +3163,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         // Wording matches only the baseline's shipping passage.
-        let refs = hybrid_search(&key, "Is standard shipping free for an order?", None, &SourceSearchOptions { top_k: 3, max_chars: 8_000, prefer_paths: Vec::new() })
+        let refs = hybrid_search(&key, "Is standard shipping free for an order?", None, &SourceSearchOptions { top_k: 3, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() })
             .await
             .unwrap()
             .unwrap();
@@ -3228,7 +3258,7 @@ pub(crate) mod tests {
             &project,
             "What did Ashoka's Dhamma teach?",
             Some(&embedding),
-            &SourceSearchOptions { top_k: 5, max_chars: 12_000, prefer_paths: Vec::new() },
+            &SourceSearchOptions { top_k: 5, max_chars: 12_000, prefer_paths: Vec::new(), viewer: String::new() },
         )
         .await
         .unwrap()
@@ -3245,7 +3275,7 @@ pub(crate) mod tests {
         std::fs::remove_file(root.join("raw/sources/history.txt")).unwrap();
         let summary = index_project(&project, &embedding, false).await.unwrap();
         assert_eq!(summary.removed, 1);
-        assert!(hybrid_search(&project, "Ashoka", Some(&embedding), &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() })
+        assert!(hybrid_search(&project, "Ashoka", Some(&embedding), &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() })
             .await
             .unwrap()
             .is_none());
@@ -3296,7 +3326,7 @@ pub(crate) mod tests {
             &key,
             "What did the edicts of Ashoka say?",
             None,
-            &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new() },
+            &SourceSearchOptions { top_k: 5, max_chars: 8_000, prefer_paths: Vec::new(), viewer: String::new() },
         )
         .await
         .unwrap()
@@ -3381,7 +3411,7 @@ pub(crate) mod tests {
         set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let suite: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cases).unwrap()).unwrap();
         let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new() };
+        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new(), viewer: String::new() };
         let legs = [
             GraphLeg { weight: 1.0, require_entities: false },
             GraphLeg { weight: 0.0, require_entities: false },
@@ -3449,7 +3479,7 @@ pub(crate) mod tests {
         println!("indexed copy: {summary:?}");
         let suite: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cases).unwrap()).unwrap();
         let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new() };
+        let options = SourceSearchOptions { top_k: 10, max_chars: 24_000, prefer_paths: Vec::new(), viewer: String::new() };
         let mut ranks: Vec<Option<usize>> = Vec::new();
         for case in suite["cases"].as_array().unwrap() {
             let q = case["q"].as_str().unwrap();

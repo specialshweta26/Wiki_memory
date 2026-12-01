@@ -110,6 +110,10 @@ impl ApiHost for ServerHost<'_> {
     fn after_write(&self, project: &ProjectEntry) {
         super::after_write(Path::new(&project.path), &self.identity.user.id);
     }
+
+    fn viewer(&self) -> String {
+        self.identity.user.id.clone()
+    }
 }
 
 /// Route `/api/v1/agent/<rest>`; `None` when nothing matches.
