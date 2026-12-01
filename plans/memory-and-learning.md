@@ -78,14 +78,26 @@ Category 5 (adversarial) is skipped, as usual. Results on the first two conversa
 | Named people and absolute dates, a whole session per call | 0.256 | 0.635 | 0.462 | 0.500 | **0.489** |
 | Same, 8 messages per call (closer to the app, which learns per exchange) | 0.372 | 0.698 | 0.385 | 0.596 | **0.571** |
 | Plus the messages kept as written and searched next to memories | 0.558 | 0.921 | 0.462 | 0.833 | **0.785** |
-| **Plus the product's answer step: several searches per question, and inference** (`--product`) | 0.605 | 0.937 | 0.615 | 0.842 | **0.811** |
+| Plus the product's answer step: several searches per question, and inference (`--product`) | 0.605 | 0.937 | 0.615 | 0.842 | **0.811** |
+
+**All ten conversations (1,540 questions), the same scope as published results:**
+
+| Multi-hop (282) | Time (321) | Open-domain (96) | Single-hop (841) | **Overall** |
+|---|---|---|---|---|
+| 0.610 | 0.857 | 0.615 | 0.906 | **0.823** |
+
+- Per conversation, scores range from 0.78 (conv-42) to 0.88 (conv-41).
+- 272 answers were wrong; only 19 of them said the answer wasn't known. Most errors are now wrong or partial combinations, especially on multi-hop questions.
+- The median answer, including the planning call, takes 4.9 s.
+- Reference points (vendors' own figures): Cognee 0.91, Mem0 about 0.67.
 
 Memory search takes about 0.7 to 0.9 s (median); the full answer step about 4 s (median 4.3 s, including the planning call). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
 
-For context: Mem0 reports about 0.67 on LoCoMo, and Cognee reports 0.91; both are the vendors' own figures, on all ten conversations. This run covers two conversations, so it is indicative. Next steps that would likely raise the score:
+Next steps that would likely raise the score further:
 - run the extraction with more context (the previous session's summary);
 - link memories to the knowledge graph for multi-hop questions;
-- run all ten conversations for a figure comparable with the published ones.
+- a re-ranker over the merged memories and messages before answering;
+- run Cognee through the same script and judge, for a like-for-like comparison.
 
 Re-run:
 

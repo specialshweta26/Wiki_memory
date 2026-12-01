@@ -58,17 +58,19 @@ def api(base, token, path, body=None, method=None):
         method=method,
         headers={"authorization": f"Bearer {token}", "content-type": "application/json"},
     )
-    for attempt in range(3):
+    # Model calls behind the API can fail on a dropped connection; wait and retry.
+    attempts = 6
+    for attempt in range(attempts):
         try:
             with urllib.request.urlopen(request, timeout=600) as response:
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as err:
-            if err.code < 500 or attempt == 2:
+            if err.code < 500 or attempt == attempts - 1:
                 raise RuntimeError(f"{path}: HTTP {err.code} {err.read().decode()[:300]}") from err
         except urllib.error.URLError:
-            if attempt == 2:
+            if attempt == attempts - 1:
                 raise
-        time.sleep(2 * (attempt + 1))
+        time.sleep(min(60, 5 * 2**attempt))
 
 
 def chat(prompt, key, model):
@@ -153,6 +155,9 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--batch", type=int, default=0, help="messages per memory call (0: a whole session)")
     parser.add_argument("--skip-ingest", action="store_true")
+    parser.add_argument("--ingest-only", action="store_true", help="load the conversations, answer nothing")
+    parser.add_argument("--ingest-workers", type=int, default=1, help="conversations ingested at once")
+    parser.add_argument("--ingest-from", type=int, default=0, help="ingest only conversations from this index (earlier ones were ingested before)")
     parser.add_argument("--product", action="store_true", help="answer with the server's memory answer step (memories/answer)")
     parser.add_argument("--no-plan", action="store_true", help="with --product: one search per question")
     parser.add_argument("--out")
@@ -165,11 +170,17 @@ def main():
     data = json.load(open(args.data))[: args.convs]
 
     if not args.skip_ingest:
-        for sample in data:
+        def ingest_one(sample):
             started = time.time()
             n = ingest(sample, base, token, args.project, args.batch)
             print(f"ingested {sample['sample_id']}: {n} memory events in {time.time() - started:.0f}s", flush=True)
 
+        # Conversations in parallel; each one's sessions stay in order.
+        with concurrent.futures.ThreadPoolExecutor(args.ingest_workers) as pool:
+            list(pool.map(ingest_one, data[args.ingest_from :]))
+
+    if args.ingest_only:
+        return 0
     items = [
         {"run": f"locomo-{s['sample_id']}", "question": q["question"], "gold": str(q.get("answer", "")), "category": q["category"]}
         for s in data
