@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import Graph from "graphology"
+import Graph, { MultiDirectedGraph } from "graphology"
 import forceAtlas2 from "graphology-layout-forceatlas2"
 import { SigmaContainer, useLoadGraph, useRegisterEvents, useSigma } from "@react-sigma/core"
 import "@react-sigma/core/lib/style.css"
@@ -147,7 +147,9 @@ export function FactGraphCanvas({
   )
   return (
     <div className={`${className} overflow-hidden rounded-md border border-border/50`}>
-      <SigmaContainer key={dark ? "dark" : "light"} style={{ width: "100%", height: "100%", background: "transparent" }} settings={settings}>
+      {/* Two facts can link the same pair of entities, so the container's own
+          graph must allow several edges between two nodes, like the loaded one. */}
+      <SigmaContainer key={dark ? "dark" : "light"} graph={MultiDirectedGraph} style={{ width: "100%", height: "100%", background: "transparent" }} settings={settings}>
         <Loader nodes={nodes} edges={edges} selectedEdge={selectedEdge} />
         <Events onSelectNode={onSelectNode} onSelectEdge={onSelectEdge} />
       </SigmaContainer>
