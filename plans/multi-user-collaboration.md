@@ -74,7 +74,7 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 **Storage** (`src-tauri/src/server/storage.rs`):
 - Durable files live in an object store, content-addressed by SHA-256: Cloud Storage via `gs://bucket/prefix` or a folder via `local:/path`.
 - A Postgres manifest (`llmwiki_files`, `llmwiki_file_versions`, `llmwiki_file_roots`) records each file's current version and its full history, with authors.
-- Durable means raw sources, wiki pages, figures, `schema.md`, `purpose.md` and the project id. Derived data (`.llm-wiki/…`, `.cache`, uploads in progress) is rebuilt locally.
+- Durable means raw sources, wiki pages, figures, `schema.md`, `purpose.md` and the project id. Derived data (`.llm-wiki/…`, `.cache`, uploads in progress) is rebuilt locally. Each person's chats are durable too (see "Personal chats" below).
 
 **Sync:**
 - Before a command touches a project, the instance pulls changes since its last sequence number.
@@ -144,6 +144,15 @@ Verified with no browser open: the server built 10 wiki pages from an uploaded p
 - **Account chip:** now an initials badge next to the bell, so it does not cover page controls.
 
 **Verified in the browser:** Meera saw the unread bell and read Ravi's comment. She opened the page's comments bar and posted a comment, which reached Ravi as a notification. Through the API, a viewer was refused a restore, and the share and comment notifications reached exactly the right people.
+
+## Personal chats (2026-12-01)
+
+- Chats are each person's own. The app still saves `.llm-wiki/conversations.json`, `.llm-wiki/chat-preferences.json` and `.llm-wiki/chats/<id>.json`; the server's bridge rewrites those paths to `.llm-wiki/users/<user id>/…` for whoever is signed in (`personal_chat_path` in `server/bridge.rs`). The desktop app is unchanged.
+- Nobody can read, list or download another person's folder, or the `users` folder itself, through the bridge or the file routes; `..` tricks are normalised first.
+- Viewers can save their own chats; the rest of the project stays read-only for them.
+- The chat files are durable: synced to the object store and restored like wiki pages.
+- Chats saved before this change sat in one shared folder. The project's owner (an org admin, for org-wide workspaces) takes them over the first time they open the project's chats.
+- Fixed with it: after a write, the sync now also records files that were deleted (it used to see only files that still existed, so a restore could bring deleted pages and chats back).
 
 **Still not built in phase 4:**
 - Google sign-in (needs an OAuth client in your Google Cloud project).

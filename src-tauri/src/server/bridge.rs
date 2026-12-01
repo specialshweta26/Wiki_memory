@@ -87,10 +87,80 @@ impl<'a> Ctx<'a> {
         let Some(access) = self.workspace_for(p) else {
             return Err(format!("No access to {path}"));
         };
-        if write && access.role == "viewer" {
+        let personal = match normalize(p).map(|n| personal_area(&n.to_string_lossy(), &self.identity.user.id)) {
+            Some(Personal::Others) => return Err(format!("No access to {path}")),
+            Some(area) => area == Personal::Own,
+            None => false,
+        };
+        // Viewers can't change the project, but their own chats are theirs.
+        if write && access.role == "viewer" && !personal {
             return Err(format!("{} is read-only for you", access.workspace.name));
         }
         Ok(())
+    }
+
+    /// Point chat files at the signed-in person's own folder in every path
+    /// argument (see [`personal_chat_path`]); refuse anyone else's.
+    pub fn personalise_args(&self, args: &mut Value) -> Result<(), String> {
+        let user = self.identity.user.id.clone();
+        let mut visit = vec![args];
+        while let Some(value) = visit.pop() {
+            match value {
+                Value::String(s) if s.starts_with('/') && s.contains("/.llm-wiki/") => {
+                    if let Some(normal) = normalize(Path::new(s.as_str())) {
+                        if personal_area(&normal.to_string_lossy(), &user) == Personal::Others {
+                            return Err(format!("No access to {s}"));
+                        }
+                    }
+                    if let Some(rewritten) = personal_chat_path(s, &user) {
+                        self.adopt_shared_chats(&rewritten, &user);
+                        *s = rewritten;
+                    }
+                }
+                Value::Array(items) => visit.extend(items.iter_mut()),
+                Value::Object(map) => visit.extend(map.values_mut()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Chats saved before they became personal sat in one shared folder per
+    /// project. Its owner (an org admin, for org-wide ones) takes them over the
+    /// first time they open its chats; nobody else sees them.
+    fn adopt_shared_chats(&self, personal: &str, user: &str) {
+        let marker = format!("/.llm-wiki/users/{user}/");
+        let Some(idx) = personal.find(&marker) else { return };
+        let project = Path::new(&personal[..idx]);
+        let meta = project.join(".llm-wiki");
+        let mine = meta.join("users").join(user);
+        let legacy_index = meta.join("conversations.json");
+        if mine.exists() || !legacy_index.is_file() {
+            return;
+        }
+        let Some(access) = self.workspace_for(project) else { return };
+        let heir = match access.workspace.owner_user_id.as_deref() {
+            Some(owner) => owner == user,
+            // Org-wide workspaces have no owner: an org admin takes them.
+            None => access.role == "owner" || self.identity.user.role == "admin",
+        };
+        if !heir {
+            return;
+        }
+        if std::fs::create_dir_all(mine.join("chats")).is_err() {
+            return;
+        }
+        for name in ["conversations.json", "chat-preferences.json"] {
+            let _ = std::fs::rename(meta.join(name), mine.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(meta.join("chats")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|e| e == "json") {
+                    let _ = std::fs::rename(&path, mine.join("chats").join(entry.file_name()));
+                }
+            }
+        }
     }
 
     /// Check a command's path argument. Relative paths are allowed only for
@@ -154,6 +224,44 @@ impl<'a> Ctx<'a> {
         }
         Err(format!("Unknown project: {project_id}"))
     }
+}
+
+/// Where a path falls relative to people's private chat folders
+/// (`<project>/.llm-wiki/users/<user id>/`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Personal {
+    /// Not in anyone's private folder.
+    No,
+    /// In the signed-in person's own folder.
+    Own,
+    /// The folder of all people, or someone else's.
+    Others,
+}
+
+pub(crate) fn personal_area(path: &str, user: &str) -> Personal {
+    let Some(idx) = path.find("/.llm-wiki/users") else { return Personal::No };
+    let rest = &path[idx + "/.llm-wiki/users".len()..];
+    if rest.is_empty() || rest == "/" {
+        return Personal::Others;
+    }
+    let Some(rest) = rest.strip_prefix('/') else { return Personal::No };
+    if rest.split('/').next() == Some(user) {
+        Personal::Own
+    } else {
+        Personal::Others
+    }
+}
+
+/// Each person's chats are their own. The app saves them in the project as
+/// `.llm-wiki/conversations.json`, `.llm-wiki/chat-preferences.json` and
+/// `.llm-wiki/chats/<id>.json`; on the server those live under
+/// `.llm-wiki/users/<user id>/` instead. `None` for any other path.
+pub(crate) fn personal_chat_path(path: &str, user: &str) -> Option<String> {
+    let idx = path.find("/.llm-wiki/")?;
+    let (project, rest) = (&path[..idx], &path[idx + "/.llm-wiki/".len()..]);
+    let personal = matches!(rest.trim_end_matches('/'), "conversations.json" | "chat-preferences.json" | "chats")
+        || rest.starts_with("chats/");
+    personal.then(|| format!("{project}/.llm-wiki/users/{user}/{rest}"))
 }
 
 fn read_project_id(dir: &Path) -> Option<String> {
@@ -615,5 +723,33 @@ mod tests {
         assert!(dispatch(&ctx, "read_file", &json!({"path": "/etc/passwd"})).unwrap_err().contains("No access"));
         assert!(dispatch(&ctx, "write_file", &json!({"path": "/data/shared/company/wiki/x.md", "contents": "x"})).unwrap_err().contains("read-only"));
         assert!(dispatch(&ctx, "embedding_fetch", &json!({"text": "x", "cfg": {"endpoint": "http://evil"}})).unwrap_err().contains("no embedding model"));
+    }
+}
+
+#[cfg(test)]
+mod personal_chat_tests {
+    use super::*;
+
+    #[test]
+    fn chat_files_move_to_the_persons_folder() {
+        let p = "/data/workspaces/shared/c/Company/.llm-wiki";
+        assert_eq!(personal_chat_path(&format!("{p}/conversations.json"), "usr_a").unwrap(), format!("{p}/users/usr_a/conversations.json"));
+        assert_eq!(personal_chat_path(&format!("{p}/chat-preferences.json"), "usr_a").unwrap(), format!("{p}/users/usr_a/chat-preferences.json"));
+        assert_eq!(personal_chat_path(&format!("{p}/chats"), "usr_a").unwrap(), format!("{p}/users/usr_a/chats"));
+        assert_eq!(personal_chat_path(&format!("{p}/chats/conv_1.json"), "usr_a").unwrap(), format!("{p}/users/usr_a/chats/conv_1.json"));
+        assert!(personal_chat_path(&format!("{p}/review.json"), "usr_a").is_none());
+        assert!(personal_chat_path(&format!("{p}/users/usr_a/chats/conv_1.json"), "usr_a").is_none());
+        assert!(personal_chat_path("/data/Company/wiki/chats.md", "usr_a").is_none());
+    }
+
+    #[test]
+    fn private_folders_are_only_their_owners() {
+        let p = "/data/Company/.llm-wiki";
+        assert_eq!(personal_area(&format!("{p}/users/usr_a/chats/c.json"), "usr_a"), Personal::Own);
+        assert_eq!(personal_area(&format!("{p}/users/usr_b/chats/c.json"), "usr_a"), Personal::Others);
+        assert_eq!(personal_area(&format!("{p}/users"), "usr_a"), Personal::Others);
+        assert_eq!(personal_area(&format!("{p}/users/"), "usr_a"), Personal::Others);
+        assert_eq!(personal_area(&format!("{p}/usersettings.json"), "usr_a"), Personal::No);
+        assert_eq!(personal_area("/data/Company/wiki/a.md", "usr_a"), Personal::No);
     }
 }

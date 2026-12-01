@@ -224,6 +224,10 @@ pub fn is_durable(rel: &str) -> bool {
     if parts.iter().any(|p| p.starts_with(".tmp") || *p == ".cache" || *p == ".uploads" || *p == ".DS_Store") {
         return false;
     }
+    // Each person's chats (see server::bridge::personal_chat_path).
+    if let [".llm-wiki", "users", _user, rest @ ..] = parts.as_slice() {
+        return matches!(rest, ["conversations.json"] | ["chat-preferences.json"] | ["chats", _, ..]);
+    }
     !parts[0].starts_with('.')
 }
 
@@ -367,22 +371,19 @@ impl Storage {
                 }
             }
         }
-        rels.sort();
-        rels.dedup();
-        if rels.is_empty() {
-            return Ok(0);
-        }
         let client = client().await?;
-        // Deleted folders: everything recorded under them.
-        let mut deleted_dirs: Vec<String> = Vec::new();
+        // Folders (existing or deleted): files recorded under them that are
+        // gone locally were deleted.
+        let mut folders: Vec<String> = Vec::new();
         for path in paths {
-            if !path.exists() {
+            if !path.is_file() {
                 if let Ok(rel) = path.strip_prefix(project_root) {
-                    deleted_dirs.push(format!("{}/", rel.to_string_lossy().replace('\\', "/")));
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    folders.push(if rel.is_empty() { rel } else { format!("{rel}/") });
                 }
             }
         }
-        for prefix in deleted_dirs {
+        for prefix in folders {
             let rows = client
                 .query(
                     "SELECT path FROM llmwiki_files WHERE root = $1 AND NOT deleted AND starts_with(path, $2)",
@@ -390,7 +391,12 @@ impl Storage {
                 )
                 .await
                 .map_err(|e| format!("manifest lookup failed: {e}"))?;
-            rels.extend(rows.iter().map(|r| r.get::<_, String>(0)));
+            rels.extend(rows.iter().map(|r| r.get::<_, String>(0)).filter(|rel| !project_root.join(rel).exists()));
+        }
+        rels.sort();
+        rels.dedup();
+        if rels.is_empty() {
+            return Ok(0);
         }
         let current: HashMap<String, (Option<String>, bool)> = client
             .query("SELECT path, sha256, deleted FROM llmwiki_files WHERE root = $1 AND path = ANY($2)", &[&root, &rels])
@@ -578,6 +584,11 @@ mod tests {
         assert!(is_durable("schema.md"));
         assert!(is_durable(".llm-wiki/project.json"));
         assert!(!is_durable(".llm-wiki/ingest-queue.json"));
+        assert!(is_durable(".llm-wiki/users/usr_1/conversations.json"));
+        assert!(is_durable(".llm-wiki/users/usr_1/chat-preferences.json"));
+        assert!(is_durable(".llm-wiki/users/usr_1/chats/conv_1.json"));
+        assert!(!is_durable(".llm-wiki/users/usr_1/scratch.json"));
+        assert!(!is_durable(".llm-wiki/chats/conv_1.json"));
         assert!(!is_durable("raw/sources/.cache/a.pdf.txt"));
         assert!(!is_durable(".uploads/1/a.pdf"));
         assert!(safe_join(Path::new("/r"), "../etc/passwd").is_none());
@@ -633,6 +644,19 @@ mod tests {
         a.pull(&pa).await.unwrap();
         assert!(!pa.join("wiki/page.md").exists());
         assert!(b.versions(&pb, "wiki/page.md").await.unwrap()[0].deleted);
+
+        // A person's chat, deleted with the whole project as the synced path
+        // (what the server does after every write), stays deleted.
+        let chat = ".llm-wiki/users/usr_a/chats/c1.json";
+        std::fs::create_dir_all(pa.join(".llm-wiki/users/usr_a/chats")).unwrap();
+        std::fs::write(pa.join(chat), "[]").unwrap();
+        assert_eq!(a.sync_up(&pa, &[pa.clone()], "asha").await.unwrap(), 1);
+        b.pull(&pb).await.unwrap();
+        assert!(pb.join(chat).exists());
+        std::fs::remove_file(pa.join(chat)).unwrap();
+        assert_eq!(a.sync_up(&pa, &[pa.clone()], "asha").await.unwrap(), 1, "deletion recorded");
+        b.pull(&pb).await.unwrap();
+        assert!(!pb.join(chat).exists());
 
         let client = client().await.unwrap();
         let root = a.root_of(&pa).unwrap();

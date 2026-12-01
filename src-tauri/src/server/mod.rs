@@ -448,11 +448,14 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
                 #[serde(default)]
                 args: Value,
             }
-            let call: Call = match body_json(&body) {
+            let mut call: Call = match body_json(&body) {
                 Ok(call) => call,
                 Err(reply) => return reply,
             };
             let bctx = bridge::Ctx { identity: &identity, config: ctx.config };
+            if let Err(e) = bctx.personalise_args(&mut call.args) {
+                return json_reply(200, json!({ "ok": false, "error": e }));
+            }
             let roots = bctx.project_roots_in(&call.args);
             for root in &roots {
                 before_project(root, &identity.user.id);
