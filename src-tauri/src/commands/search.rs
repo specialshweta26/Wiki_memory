@@ -312,13 +312,53 @@ pub async fn resolve_query_embedding(
     if !cfg.enabled || cfg.endpoint.trim().is_empty() || cfg.model.trim().is_empty() {
         return Ok(None);
     }
+    let cache_key = format!("{}\u{1f}{}\u{1f}{}", cfg.endpoint.trim(), cfg.model.trim(), query);
+    if let Some(embedding) = cached_query_embedding(&cache_key) {
+        return Ok(Some(embedding));
+    }
     match fetch_embedding_with_retry(query, &cfg, 0).await {
-        Ok(embedding) => validate_query_embedding(embedding).map(Some),
+        Ok(embedding) => {
+            let embedding = validate_query_embedding(embedding)?;
+            remember_query_embedding(cache_key, embedding.clone());
+            Ok(Some(embedding))
+        }
         Err(err) => {
             eprintln!("[Search] embedding disabled for this request: {err}");
             Ok(None)
         }
     }
+}
+
+/// Recent query embeddings. One chat turn embeds the same question for the
+/// wiki search and again for the source search; reusing it saves a round
+/// trip to the embedding service.
+const QUERY_EMBEDDING_CACHE_SIZE: usize = 256;
+const QUERY_EMBEDDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+type EmbeddingCache = std::collections::HashMap<String, (std::time::Instant, Vec<f32>)>;
+
+fn query_embedding_cache() -> &'static std::sync::Mutex<EmbeddingCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<EmbeddingCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_query_embedding(key: &str) -> Option<Vec<f32>> {
+    let cache = query_embedding_cache().lock().ok()?;
+    let (at, embedding) = cache.get(key)?;
+    (at.elapsed() < QUERY_EMBEDDING_TTL).then(|| embedding.clone())
+}
+
+fn remember_query_embedding(key: String, embedding: Vec<f32>) {
+    let Ok(mut cache) = query_embedding_cache().lock() else { return };
+    if cache.len() >= QUERY_EMBEDDING_CACHE_SIZE {
+        cache.retain(|_, (at, _)| at.elapsed() < QUERY_EMBEDDING_TTL);
+        if cache.len() >= QUERY_EMBEDDING_CACHE_SIZE {
+            if let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                cache.remove(&oldest);
+            }
+        }
+    }
+    cache.insert(key, (std::time::Instant::now(), embedding));
 }
 
 fn validate_query_embedding(embedding: Vec<f32>) -> Result<Vec<f32>, String> {

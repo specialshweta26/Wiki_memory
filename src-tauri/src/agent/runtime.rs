@@ -1476,6 +1476,62 @@ impl AgentRuntime {
             observations.push(observation);
         }
 
+        // Retrieve before the first model call, as Faithful mode does, so an
+        // ordinary question costs one model round trip instead of a planning
+        // call followed by an answering call. The model still sees the tools
+        // and can search again when the prefetched evidence is not enough.
+        if request.retrieval_mode != AgentRetrievalMode::Faithful
+            && should_prefetch_retrieval(request, message, has_explicit_skills)
+        {
+            let wiki_action = AgentLoopAction {
+                action: "tool".to_string(),
+                tool: Some("wiki.search".to_string()),
+                query: Some(message.to_string()),
+                ..AgentLoopAction::default()
+            };
+            if let Ok(input) = self.agent_loop_tool_input(request, "wiki.search", &wiki_action) {
+                executed_retrievals.insert(retrieval_signature("wiki.search", &input, request.retrieval_mode));
+                retrieval_steps += 1;
+                let observation = self
+                    .execute_agent_loop_tool(
+                        request,
+                        &wiki_action,
+                        &permission_policy,
+                        &tool_registry,
+                        &skills,
+                        &mut references,
+                        &mut tool_events,
+                        &mut events,
+                        &event_sink,
+                        cancellation,
+                    )
+                    .await?;
+                let found = !observation.summary.starts_with("failed") && !observation.summary.starts_with("rejected");
+                observations.push(observation);
+                if found && self.should_pair_source_search(request, &permission_policy) {
+                    let source_action = AgentLoopAction { tool: Some("source.search".to_string()), ..wiki_action.clone() };
+                    if let Ok(input) = self.agent_loop_tool_input(request, "source.search", &source_action) {
+                        executed_retrievals.insert(retrieval_signature("source.search", &input, request.retrieval_mode));
+                        let observation = self
+                            .execute_agent_loop_tool(
+                                request,
+                                &source_action,
+                                &permission_policy,
+                                &tool_registry,
+                                &skills,
+                                &mut references,
+                                &mut tool_events,
+                                &mut events,
+                                &event_sink,
+                                cancellation,
+                            )
+                            .await?;
+                        observations.push(observation);
+                    }
+                }
+            }
+        }
+
         for iteration in 0..max_iterations {
             check_cancel(cancellation)?;
             // The last allowed step always finalizes, so a turn that gathered
@@ -3875,6 +3931,25 @@ fn require_tool_permission(
     }
 }
 
+/// Whether to search before the first model call: an ordinary question with
+/// wiki retrieval on. Not for explicit skills or shell commands (the model
+/// plans those), very short messages ("hi", "thanks"), or questions about the
+/// assistant's own skills and tools, which retrieval would only confuse.
+fn should_prefetch_retrieval(request: &AgentChatRequest, message: &str, has_explicit_skills: bool) -> bool {
+    if !request.tools.wiki || has_explicit_skills {
+        return false;
+    }
+    if request.shell_command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        return false;
+    }
+    let lower = message.to_lowercase();
+    if lower.split_whitespace().count() < 3 {
+        return false;
+    }
+    let about_assistant = ["skill", "your tools", "which tools", "what tools", "what can you do", "capabilit"];
+    !about_assistant.iter().any(|needle| lower.contains(needle))
+}
+
 fn render_skill_planner_context(skills: &[AgentSkill], skill_mode: AgentSkillMode) -> String {
     if skills.is_empty() {
         return "None".to_string();
@@ -4329,6 +4404,21 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn prefetch_applies_to_ordinary_questions_only() {
+        let request: AgentChatRequest = serde_json::from_value(serde_json::json!({
+            "message": "x", "tools": { "wiki": true, "web": false, "anytxt": false }
+        }))
+        .unwrap();
+        assert!(should_prefetch_retrieval(&request, "Who succeeded Chandragupta Maurya?", false));
+        assert!(!should_prefetch_retrieval(&request, "thanks!", false));
+        assert!(!should_prefetch_retrieval(&request, "What skills do you have?", false));
+        assert!(!should_prefetch_retrieval(&request, "Who succeeded Chandragupta Maurya?", true));
+        let mut no_wiki = request.clone();
+        no_wiki.tools.wiki = false;
+        assert!(!should_prefetch_retrieval(&no_wiki, "Who succeeded Chandragupta Maurya?", false));
+    }
     use crate::agent::types::{AgentMode, AgentToolOptions};
 
     fn temp_project(name: &str) -> PathBuf {

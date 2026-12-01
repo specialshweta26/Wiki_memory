@@ -56,6 +56,22 @@ Two changes, then the same 20 questions on the web-app project:
 
 LLM Wiki now matches Cognee on answers and finds passages better. Cognee is still about 2 seconds faster per answer; LLM Wiki's chat runs a wiki search and a source search before answering.
 
+## Latency and graph relevance (same day, later)
+
+- **One model call per question.** Standard chat used to ask the model which searches to run (about 2 to 3 s), search, then ask it again for the answer. It now runs the wiki and source searches first, as Faithful mode always did, and makes one model call. The model can still search again if it needs more. Questions about the assistant's skills or tools, very short messages, explicit skills and shell commands still let the model plan.
+- **One embedding per question.** The wiki search and the source search each embedded the same question; recent query embeddings are now reused (10 minutes, 256 entries). The source search went from about 0.9 s to 0.2 s.
+- **Graph facts that fit the question.** A vague question ("planning for tanhoe january trip") had shown history facts about Mohenjodaro: one shared word matched a fact, and the graph's own suggested passages vouched for it. Facts matched by wording alone now need two words of the question, and only passages found by the question's text or meaning can back a fact. Facts are also matched by meaning: facts extracted from the passages closest to the question are shown, when those passages are close (cosine distance at most 0.70).
+
+| | LLM Wiki web app now | Cognee (best mode) |
+|---|---|---|
+| Correct answers of 20 | **19** | 19 |
+| Median answer time | 3.8 s (was 5.6 s) | 2.6 s (hybrid) / 3.3 s (graph) |
+| Slowest answer | 5.8 s | not measured |
+| Right passage first | **80%** (MRR 0.863) | 75% (BM25), 60% (vector) |
+| Time to make a document searchable | 55 s for 1.2 MB (embeddings only); full wiki and graph 31 min | 2 to 4 min (graph extraction) |
+
+The remaining time is mostly the one model call: about 3 s on a prompt of about 50,000 characters. Standard mode sends up to 40,000 characters of source passages.
+
 ## What this means
 
 - LLM Wiki's passage search is as good as Cognee's or better. Cognee doesn't need to replace it.
