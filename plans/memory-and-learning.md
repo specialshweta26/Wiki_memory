@@ -4,6 +4,8 @@ What LLM Wiki now learns from use, how it is kept private, and how it is measure
 
 ## 1. Conversations become knowledge
 
+- **The messages as written.** Every message given to the memory API, and everything a person writes in the app's chat, is kept word for word with its speaker, date and the message before it (`commands/conversation.rs`). It's searched by meaning and keywords next to memories: the memory search API returns `messages` beside `memories`, and chat includes relevant messages from earlier conversations. Memories hold the gist; the messages hold details the summary dropped.
+
 - **Memories.** After each chat answer in the app, a background task extracts lasting facts from the exchange into the person's memories. The answer never waits for it.
   - The extractor writes facts about named people ("Caroline joined a support group"), not only about "the user".
   - Events get absolute dates: each message carries the day it was said, and "yesterday" or "next month" is resolved against it.
@@ -67,8 +69,9 @@ Category 5 (adversarial) is skipped, as usual. Results on the first two conversa
 | Before: facts about "the user" only, no dates | 0.163 | 0.048 | 0.308 | 0.289 | **0.202** |
 | Named people and absolute dates, a whole session per call | 0.256 | 0.635 | 0.462 | 0.500 | **0.489** |
 | Same, 8 messages per call (closer to the app, which learns per exchange) | 0.372 | 0.698 | 0.385 | 0.596 | **0.571** |
+| **Plus the messages kept as written and searched next to memories** | 0.558 | 0.921 | 0.462 | 0.833 | **0.785** |
 
-Memory search takes about 0.7 s (median). Giving each answer 40 memories instead of 20 made no difference (0.571).
+Memory search takes about 0.7 to 0.9 s (median). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
 
 For context: Mem0 reports about 0.67 on LoCoMo, and Cognee reports 0.91; both are the vendors' own figures, on all ten conversations. This run covers two conversations, so it is indicative. Next steps that would likely raise the score:
 - run the extraction with more context (the previous session's summary);

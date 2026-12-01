@@ -1384,9 +1384,10 @@ impl AgentRuntime {
             }
         }
         let session_id = request.session_id.clone().unwrap_or_default();
-        let (relevant, session) = tokio::join!(
+        let (relevant, session, earlier) = tokio::join!(
             memory::context_memories(&self.project_path, message, &scope, self.embedding_config.as_ref()),
-            memory::session_memories(&self.project_path, &scope, &session_id, 12)
+            memory::session_memories(&self.project_path, &scope, &session_id, 12),
+            crate::commands::conversation::search(&self.project_path, message, &scope, 6, self.embedding_config.as_ref(), Some(&session_id))
         );
         match relevant {
             Ok(mut memories) => {
@@ -1396,6 +1397,14 @@ impl AgentRuntime {
                     }
                 }
                 project.memory = memory::memory_prompt_block_for_session(&memories, &session_id);
+                // What was said in earlier conversations, verbatim, for details
+                // the memories did not keep.
+                if let Some(block) = crate::commands::conversation::prompt_block(&earlier.unwrap_or_default()) {
+                    project.memory = Some(match project.memory.take() {
+                        Some(existing) => format!("{existing}\n{block}"),
+                        None => block,
+                    });
+                }
             }
             Err(err) => eprintln!("[Memory] recall skipped: {err}"),
         }

@@ -231,7 +231,7 @@ fn canonical(text: &str) -> String {
 }
 
 /// Scope filter appended to a WHERE clause; parameters start at `$first`.
-fn scope_filter(scope: &MemoryScope, first: usize, params: &mut Vec<String>) -> String {
+pub(crate) fn scope_filter(scope: &MemoryScope, first: usize, params: &mut Vec<String>) -> String {
     let mut sql = String::new();
     for (column, value) in [("user_id", &scope.user_id), ("agent_id", &scope.agent_id), ("run_id", &scope.run_id)] {
         if !value.trim().is_empty() {
@@ -487,6 +487,10 @@ pub async fn add_from_messages(
     if messages.is_empty() {
         return Ok(Vec::new());
     }
+    // The messages as written stay searchable next to what is extracted.
+    if let Err(err) = crate::commands::conversation::record(project_path, messages, scope, session_id, embedding).await {
+        eprintln!("[Memory] keeping the conversation failed: {err}");
+    }
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
@@ -725,6 +729,7 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
 
 /// Delete every memory in scope (all of the project when the scope is empty).
 pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, String> {
+    crate::commands::conversation::delete_all(project_path, scope).await?;
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);

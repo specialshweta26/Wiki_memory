@@ -3,6 +3,7 @@ pub mod claude_cli;
 mod cli_resolver;
 pub mod codex_cli;
 pub mod changes;
+pub mod conversation;
 pub mod doc_versions;
 pub mod feedback;
 pub mod ebook;

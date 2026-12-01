@@ -1,0 +1,312 @@
+//! Raw conversation messages, searchable next to memories.
+//!
+//! Extracted memories are a summary and lose details ("Oliver hid his bone
+//! in Melanie's slipper"). Every message given to the memory API, or said
+//! by a person in the app's chat, is also kept as written, with its
+//! speaker and the message before it, and searched by meaning and keywords.
+//! Questions are then answered from memories (the gist) and messages (the
+//! details) together. Scoped exactly like memories (user, agent, run).
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Serialize;
+use tokio_postgres::Client;
+
+use crate::commands::memory::{scope_filter, ChatMessage, MemoryScope};
+use crate::commands::search::SearchEmbeddingConfig;
+use crate::commands::source_index::{active_client, build_tsquery, embed_texts, embedding_usable, md5_hex, project_key, vector_literal};
+
+const SCHEMA_SQL: &str = r#"
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS llmwiki_conversation_messages (
+    id              bigserial   PRIMARY KEY,
+    project_key     text        NOT NULL,
+    user_id         text        NOT NULL DEFAULT '',
+    agent_id        text        NOT NULL DEFAULT '',
+    run_id          text        NOT NULL DEFAULT '',
+    session_id      text        NOT NULL DEFAULT '',
+    position        integer     NOT NULL DEFAULT 0,
+    speaker         text        NOT NULL DEFAULT '',
+    content         text        NOT NULL,
+    context         text        NOT NULL DEFAULT '',
+    content_hash    text        NOT NULL,
+    embedding_model text,
+    dims            integer,
+    embedding       vector,
+    -- A message's own words count fully; the message before it only weakly.
+    tsv             tsvector GENERATED ALWAYS AS (setweight(to_tsvector('simple', speaker || ' ' || content), 'A') || setweight(to_tsvector('simple', context), 'D')) STORED,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (project_key, user_id, agent_id, run_id, session_id, content_hash)
+);
+CREATE INDEX IF NOT EXISTS llmwiki_conversation_messages_scope ON llmwiki_conversation_messages (project_key, user_id, agent_id, run_id);
+CREATE INDEX IF NOT EXISTS llmwiki_conversation_messages_tsv ON llmwiki_conversation_messages USING gin (tsv);
+"#;
+
+const RRF_K: f64 = 60.0;
+/// Messages below this cosine similarity are not matches by meaning.
+const MIN_SIMILARITY: f64 = 0.2;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMessage {
+    pub id: i64,
+    pub session_id: String,
+    pub speaker: String,
+    pub content: String,
+    /// The message before it ("speaker: text"), for understanding replies.
+    pub context: String,
+    pub score: f64,
+}
+
+async fn ensure_schema(client: &Client) -> Result<(), String> {
+    use std::sync::{Mutex, OnceLock};
+    static READY: OnceLock<Mutex<std::collections::BTreeSet<usize>>> = OnceLock::new();
+    let id = client as *const Client as usize;
+    if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
+        return Ok(());
+    }
+    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("conversation schema: {err}"))?;
+    if let Ok(mut set) = READY.get_or_init(Default::default).lock() {
+        set.insert(id);
+    }
+    Ok(())
+}
+
+/// Keep the messages people wrote (not the assistant's replies, which come
+/// from documents). Returns how many were new.
+pub async fn record(
+    project_path: &str,
+    messages: &[ChatMessage],
+    scope: &MemoryScope,
+    session_id: &str,
+    embedding: Option<&SearchEmbeddingConfig>,
+) -> Result<usize, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let start: i32 = client
+        .query_one(
+            "SELECT COALESCE(max(position), 0) FROM llmwiki_conversation_messages WHERE project_key = $1 AND user_id = $2 \
+             AND agent_id = $3 AND run_id = $4 AND session_id = $5",
+            &[&key, &scope.user_id, &scope.agent_id, &scope.run_id, &session_id],
+        )
+        .await
+        .map_err(|err| format!("conversation lookup failed: {err}"))?
+        .get(0);
+    let mut rows: Vec<(i32, String, String, String)> = Vec::new();
+    let mut previous = String::new();
+    for (i, message) in messages.iter().enumerate() {
+        let content: String = message.content.trim().chars().take(4_000).collect();
+        let line = format!("{}: {}", message.role, content.chars().take(500).collect::<String>());
+        if !content.is_empty() && message.role != "assistant" && message.role != "system" {
+            rows.push((start + i as i32 + 1, message.role.clone(), content, previous.clone()));
+        }
+        previous = line;
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let vectors: Option<(String, Vec<Vec<f32>>)> = match embedding.filter(|cfg| embedding_usable(cfg)) {
+        Some(cfg) => {
+            let texts: Vec<String> = rows.iter().map(|(_, speaker, content, context)| format!("{context}\n{speaker}: {content}")).collect();
+            match embed_texts(&texts, cfg).await {
+                Ok(v) if v.len() == texts.len() => Some((cfg.model.trim().to_string(), v)),
+                Ok(_) => None,
+                Err(err) => {
+                    eprintln!("[Conversation] embedding skipped: {err}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let mut added = 0;
+    for (i, (position, speaker, content, context)) in rows.iter().enumerate() {
+        let (model, dims, literal) = match &vectors {
+            Some((model, v)) if !v[i].is_empty() => (Some(model.clone()), Some(v[i].len() as i32), Some(vector_literal(&v[i]))),
+            _ => (None, None, None),
+        };
+        let n = client
+            .execute(
+                "INSERT INTO llmwiki_conversation_messages (project_key, user_id, agent_id, run_id, session_id, position, speaker, content, context, \
+                 content_hash, embedding_model, dims, embedding) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::vector) \
+                 ON CONFLICT (project_key, user_id, agent_id, run_id, session_id, content_hash) DO NOTHING",
+                &[
+                    &key, &scope.user_id, &scope.agent_id, &scope.run_id, &session_id, position, speaker, content, context,
+                    &md5_hex(&format!("{speaker}\u{1f}{content}")), &model, &dims, &literal,
+                ],
+            )
+            .await
+            .map_err(|err| format!("conversation save failed: {err}"))?;
+        added += n as usize;
+    }
+    Ok(added)
+}
+
+/// Messages in scope that match a question, by meaning and keywords (RRF),
+/// best first. `exclude_session` leaves out the current conversation (its
+/// recent turns are already in the chat history).
+pub async fn search(
+    project_path: &str,
+    query: &str,
+    scope: &MemoryScope,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    exclude_session: Option<&str>,
+) -> Result<Vec<ConversationMessage>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let limit = limit.clamp(1, 100);
+    let mut params: Vec<String> = Vec::new();
+    let mut filter = scope_filter(scope, 2, &mut params);
+    if let Some(session) = exclude_session.filter(|s| !s.is_empty()) {
+        params.push(session.to_string());
+        filter.push_str(&format!(" AND session_id <> ${}", params.len() + 1));
+    }
+    let base = format!("project_key = $1{filter}");
+    let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
+    if let Some(cfg) = embedding.filter(|cfg| embedding_usable(cfg)) {
+        if let Ok(Some(vector)) = crate::commands::search::resolve_query_embedding(query, None, Some(cfg.clone())).await {
+            let model = cfg.model.trim().to_string();
+            let dims = vector.len() as i32;
+            let literal = vector_literal(&vector);
+            let n = params.len();
+            let sql = format!(
+                "SELECT id FROM llmwiki_conversation_messages WHERE {base} AND embedding_model = ${} AND dims = ${} \
+                 AND 1 - (embedding <=> ${n4}::text::vector) >= {MIN_SIMILARITY} \
+                 ORDER BY embedding <=> ${n4}::text::vector LIMIT 60",
+                n + 2,
+                n + 3,
+                n4 = n + 4
+            );
+            let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+            for p in &params {
+                refs.push(p);
+            }
+            refs.push(&model);
+            refs.push(&dims);
+            refs.push(&literal);
+            let rows = client.query(sql.as_str(), &refs).await.map_err(|err| format!("conversation vector search failed: {err}"))?;
+            for (rank, row) in rows.iter().enumerate() {
+                *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            }
+        }
+    }
+    if let Some(tsquery) = build_tsquery(query) {
+        let n = params.len();
+        let sql = format!(
+            "SELECT id FROM llmwiki_conversation_messages, to_tsquery('simple', ${}) q WHERE {base} AND tsv @@ q \
+             ORDER BY ts_rank_cd(tsv, q) DESC LIMIT 60",
+            n + 2
+        );
+        let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+        for p in &params {
+            refs.push(p);
+        }
+        refs.push(&tsquery);
+        let rows = client.query(sql.as_str(), &refs).await.map_err(|err| format!("conversation keyword search failed: {err}"))?;
+        for (rank, row) in rows.iter().enumerate() {
+            *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    if fused.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ranked: Vec<(i64, f64)> = fused.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(limit as usize);
+    let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
+    let scores: HashMap<i64, f64> = ranked.into_iter().collect();
+    let rows = client
+        .query(
+            "SELECT id, session_id, speaker, content, context FROM llmwiki_conversation_messages WHERE id = ANY($1)",
+            &[&ids],
+        )
+        .await
+        .map_err(|err| format!("conversation fetch failed: {err}"))?;
+    let mut out: Vec<ConversationMessage> = rows
+        .iter()
+        .map(|row| {
+            let id: i64 = row.get(0);
+            ConversationMessage {
+                id,
+                session_id: row.get(1),
+                speaker: row.get(2),
+                content: row.get(3),
+                context: row.get(4),
+                score: scores.get(&id).copied().unwrap_or(0.0),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
+}
+
+/// Delete a scope's messages (with the memories of the same scope).
+pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 2, &mut params);
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in &params {
+        refs.push(p);
+    }
+    client
+        .execute(format!("DELETE FROM llmwiki_conversation_messages WHERE project_key = $1{filter}").as_str(), &refs)
+        .await
+        .map_err(|err| format!("conversation delete failed: {err}"))
+}
+
+/// Prompt block for messages from earlier conversations.
+pub fn prompt_block(messages: &[ConversationMessage]) -> Option<String> {
+    if messages.is_empty() {
+        return None;
+    }
+    let mut block = String::from("From earlier conversations (what was said, verbatim; fallible, not evidence):\n");
+    for m in messages {
+        if !m.context.is_empty() {
+            block.push_str(&format!("  (after {})\n", m.context.chars().take(200).collect::<String>()));
+        }
+        block.push_str(&format!("- {}: {}\n", m.speaker, m.content.chars().take(600).collect::<String>()));
+    }
+    Some(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn keeps_and_finds_messages_per_person() {
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let project = format!("/tmp/llm-wiki-conv-{}", uuid::Uuid::new_v4());
+        let msg = |role: &str, text: &str| ChatMessage { role: role.into(), content: text.into() };
+        let asha = MemoryScope { user_id: "usr_asha".into(), ..Default::default() };
+        let ravi = MemoryScope { user_id: "usr_ravi".into(), ..Default::default() };
+        let said = [
+            msg("Melanie", "Oliver is such a funny dog."),
+            msg("Caroline", "What did he do this time?"),
+            msg("Melanie", "He hid his bone in my slipper!"),
+            msg("assistant", "Assistant replies are not kept."),
+        ];
+        assert_eq!(record(&project, &said, &asha, "s1", None).await.unwrap(), 3);
+        assert_eq!(record(&project, &said, &asha, "s1", None).await.unwrap(), 0, "the same messages are kept once");
+        let found = search(&project, "Where was the bone hidden? slipper", &asha, 5, None, None).await.unwrap();
+        let top = &found[0];
+        assert!(top.content.contains("slipper"), "{found:?}");
+        assert!(top.context.contains("What did he do"), "the message before travels with it");
+        assert!(search(&project, "assistant replies", &asha, 5, None, None).await.unwrap().is_empty());
+        assert!(search(&project, "bone slipper", &ravi, 5, None, None).await.unwrap().is_empty(), "other people never see them");
+        assert!(search(&project, "bone slipper", &asha, 5, None, Some("s1")).await.unwrap().is_empty(), "the current conversation can be left out");
+        assert_eq!(delete_all(&project, &asha).await.unwrap(), 3);
+        crate::commands::source_index::set_active_config(None);
+    }
+}

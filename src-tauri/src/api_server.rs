@@ -3622,14 +3622,21 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     }
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
     let embedding = host.embedding();
-    match tauri::async_runtime::block_on(commands::memory::search_memories(
-        &project.path,
-        &req.query,
-        &req.scope,
-        req.limit.unwrap_or(10),
-        embedding.as_ref(),
-    )) {
-        Ok(memories) => ok(json!({ "ok": true, "projectId": project.id, "memories": memories })),
+    let limit = req.limit.unwrap_or(10);
+    // Memories (the gist) and the messages as written (the details).
+    let (memories, messages) = tauri::async_runtime::block_on(async {
+        tokio::join!(
+            commands::memory::search_memories(&project.path, &req.query, &req.scope, limit, embedding.as_ref()),
+            commands::conversation::search(&project.path, &req.query, &req.scope, limit, embedding.as_ref(), None)
+        )
+    });
+    match memories {
+        Ok(memories) => ok(json!({
+            "ok": true,
+            "projectId": project.id,
+            "memories": memories,
+            "messages": messages.unwrap_or_default(),
+        })),
         Err(e) => err(500, e),
     }
 }

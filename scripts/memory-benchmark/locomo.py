@@ -2,7 +2,8 @@
 """LoCoMo memory benchmark for LLM Wiki's memory API.
 
 Feeds each LoCoMo conversation session to `POST .../memories` (the model
-extracts memories), then answers every question from `POST .../memories/search`
+extracts memories; the messages are also kept as written), then answers every
+question from `POST .../memories/search` (memories and matching messages)
 and has a model judge each answer against the reference, as Mem0 and Cognee
 report it (the "J" score). Category 5 (adversarial) is skipped, as usual.
 
@@ -26,12 +27,16 @@ import urllib.request
 
 CATEGORIES = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-hop"}
 
-ANSWER_PROMPT = """You answer questions about a long conversation between two people, using only the memories below.
-Memories may carry the date of the conversation they come from. Resolve relative dates ("last week") against that date.
-Give a short answer (a few words). If the memories do not contain the answer, say so.
+ANSWER_PROMPT = """You answer questions about a long conversation between two people, using only the memories and
+conversation excerpts below. Memories summarise what was said; excerpts are messages as written, each with the date it was
+said in brackets and the message before it. Resolve relative dates ("last week") against the message date.
+Give a short answer (a few words). If neither contains the answer, say so.
 
 Memories:
 {memories}
+
+Conversation excerpts:
+{messages}
 
 Question: {question}
 Answer:"""
@@ -108,11 +113,20 @@ def answer_one(item, base, token, project, key, model, limit):
     started = time.time()
     found = api(base, token, f"/projects/{project}/memories/search", {"query": item["question"], "runId": run, "limit": limit})
     memories = [m.get("content", "") for m in found.get("memories") or []]
+    messages = [
+        (f"  (after {m['context'][:200]})\n" if m.get("context") else "") + f"- {m.get('speaker', '')}: {m.get('content', '')}"
+        for m in found.get("messages") or []
+    ]
     search_ms = int((time.time() - started) * 1000)
-    answer = chat(ANSWER_PROMPT.format(memories="\n".join(f"- {m}" for m in memories) or "(none)", question=item["question"]), key, model)
+    prompt = ANSWER_PROMPT.format(
+        memories="\n".join(f"- {m}" for m in memories) or "(none)",
+        messages="\n".join(messages) or "(none)",
+        question=item["question"],
+    )
+    answer = chat(prompt, key, model)
     raw = chat(JUDGE_PROMPT.format(question=item["question"], gold=item["gold"], answer=answer), key, model)
     correct = '"CORRECT"' in raw.upper().replace("'", '"') or raw.strip().upper().startswith("CORRECT")
-    return {**item, "answer": answer, "correct": correct, "memories": len(memories), "search_ms": search_ms}
+    return {**item, "answer": answer, "correct": correct, "memories": len(memories), "messages": len(messages), "search_ms": search_ms}
 
 
 def main():
