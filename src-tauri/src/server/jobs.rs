@@ -292,6 +292,22 @@ pub async fn act(project_path: &str, action: &str, ids: &[String], sources: &[St
 /// job already running (one at a time per project, like the desktop app).
 pub async fn claim(worker_id: &str) -> Result<Option<Claimed>, String> {
     let client = client().await?;
+    // A stalled job goes back to the queue, unless the same file was queued
+    // again meanwhile: then the newer job does the work, and the stalled one
+    // is closed (one pending job per file).
+    client
+        .execute(
+            &format!(
+                "UPDATE llmwiki_ingest_jobs j SET status = 'cancelled', worker_id = NULL, finished_at = now(), \
+                   error = 'Replaced by a newer import of the same file' \
+                 WHERE j.status = 'processing' AND j.heartbeat_at < now() - interval '{STALE_AFTER}' \
+                   AND EXISTS (SELECT 1 FROM llmwiki_ingest_jobs p WHERE p.status = 'pending' \
+                     AND p.project_path = j.project_path AND p.source_path = j.source_path)"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|e| db("close replaced stale jobs", e))?;
     client
         .execute(
             &format!(

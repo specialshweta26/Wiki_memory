@@ -1818,6 +1818,38 @@ fn build_spans(hits: &[Hit], radius: i32, max_spans: usize) -> Vec<Span> {
 
 /// Like `build_spans`; hits from `exact_sources` are not widened, so their
 /// version/section labels describe exactly one passage.
+/// The chunks of a span `[start, end]` to show within `budget` characters:
+/// the seed (best match) always, then the chunk after it (where a heading's
+/// text continues), then the one before, and so on outward while they fit.
+/// `len` gives a chunk's length, or `None` when it is missing.
+fn seed_window(start: i32, end: i32, seed: i32, budget: usize, len: impl Fn(i32) -> Option<usize>) -> (i32, i32) {
+    let seed = seed.clamp(start, end);
+    let (mut first, mut last) = (seed, seed);
+    let mut used = len(seed).unwrap_or(0);
+    let (mut grow_after, mut grow_before) = (true, true);
+    while grow_after || grow_before {
+        if grow_after {
+            match (last < end).then(|| len(last + 1)).flatten() {
+                Some(n) if used + n <= budget => {
+                    used += n;
+                    last += 1;
+                }
+                _ => grow_after = false,
+            }
+        }
+        if grow_before {
+            match (first > start).then(|| len(first - 1)).flatten() {
+                Some(n) if used + n <= budget => {
+                    used += n;
+                    first -= 1;
+                }
+                _ => grow_before = false,
+            }
+        }
+    }
+    (first, last)
+}
+
 fn build_spans_with_exact(hits: &[Hit], radius: i32, max_spans: usize, exact_sources: &BTreeSet<String>) -> Vec<Span> {
     let mut by_source: BTreeMap<&str, Vec<(i32, i32, i32, f64)>> = BTreeMap::new();
     for hit in hits {
@@ -2316,7 +2348,13 @@ pub async fn hybrid_search(
         let mut heading = String::new();
         let mut page_start = None;
         let mut page_end = None;
-        for index in span.start..=span.end {
+        // Keep the best-matching chunk whole and grow around it, so a long
+        // span is never cut before the text that matched.
+        let budget = MAX_SPAN_CHARS.min(remaining);
+        let (first, last) = seed_window(span.start, span.end, span.seed, budget, |index| {
+            texts.get(&(span.source_path.clone(), index)).map(|(_, _, _, content)| content.chars().count() + 2)
+        });
+        for index in first..=last {
             let Some((chunk_heading, start, end, content)) = texts.get(&(span.source_path.clone(), index)) else {
                 continue;
             };
@@ -2333,7 +2371,7 @@ pub async fn hybrid_search(
         if body.trim().is_empty() {
             continue;
         }
-        let body = trim_text(body.trim(), MAX_SPAN_CHARS.min(remaining));
+        let body = trim_text(body.trim(), budget);
         remaining = remaining.saturating_sub(body.chars().count());
         let file_name = Path::new(&span.source_path)
             .file_name()
@@ -2374,7 +2412,7 @@ pub async fn hybrid_search(
             });
             continue;
         }
-        title.push_str(&format!(" #{}", span.start));
+        title.push_str(&format!(" #{first}"));
         references.push(AgentReference {
             title,
             path: span.source_path.clone(),
@@ -2674,6 +2712,24 @@ pub async fn source_index_remove(project_path: String, source_path: String) -> R
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn seed_window_keeps_the_match_and_grows_after_it_first() {
+        let len = |_: i32| Some(100);
+        // Room for three: seed, the chunk after, the chunk before.
+        assert_eq!(seed_window(10, 14, 12, 300, len), (11, 13));
+        // Room for two: the chunk after wins (a heading's text follows it).
+        assert_eq!(seed_window(10, 14, 12, 250, len), (12, 13));
+        // A seed at the end of the span grows backwards.
+        assert_eq!(seed_window(10, 14, 14, 300, len), (12, 14));
+        // Too small even for the seed: the seed alone (trimmed later).
+        assert_eq!(seed_window(10, 14, 12, 50, len), (12, 12));
+        // Everything fits.
+        assert_eq!(seed_window(10, 14, 12, 10_000, len), (10, 14));
+        // A missing neighbour stops growth on that side only.
+        let gap = |i: i32| if i == 13 { None } else { Some(100) };
+        assert_eq!(seed_window(10, 14, 12, 10_000, gap), (10, 12));
+    }
 
     #[test]
     fn chunker_tracks_headings_and_pages() {
