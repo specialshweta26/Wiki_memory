@@ -183,15 +183,46 @@ fn sql_phonetic(column: &str) -> String {
 
 /// OR full-text query from the question's content words, excluding words in
 /// `exclude` (linked entity names), short words and roman numerals.
-fn graph_tsquery(query: &str, exclude: &BTreeSet<String>) -> Option<String> {
-    let words: Vec<String> = crate::agent::tools::source_query_term_list(&query.to_lowercase())
+fn graph_words(query: &str, exclude: &BTreeSet<String>) -> Vec<String> {
+    crate::agent::tools::source_query_term_list(&query.to_lowercase())
         .into_iter()
         .map(|term| term.literal)
         .filter(|word| word.chars().count() >= 3)
         .filter(|word| !is_roman_numeral(word))
         .filter(|word| !exclude.contains(word) && !exclude.contains(&canonical_key(word)))
-        .collect();
-    build_tsquery(&words.join(" "))
+        .collect()
+}
+
+fn graph_tsquery(query: &str, exclude: &BTreeSet<String>) -> Option<String> {
+    build_tsquery(&graph_words(query, exclude).join(" "))
+}
+
+/// Facts matched by wording alone (no entity of the question recognised)
+/// must share at least two different words with it, so one everyday word
+/// ("planning", "trip") cannot pull in facts from an unrelated document.
+fn graph_pair_tsquery(query: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for word in graph_words(query, &BTreeSet::new()) {
+        if let Some(term) = build_tsquery(&word) {
+            let term = format!("({term})");
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        if terms.len() == 8 {
+            break;
+        }
+    }
+    if terms.len() < 2 {
+        return terms.pop();
+    }
+    let mut pairs = Vec::new();
+    for (i, a) in terms.iter().enumerate() {
+        for b in &terms[i + 1..] {
+            pairs.push(format!("({a} & {b})"));
+        }
+    }
+    Some(pairs.join(" | "))
 }
 
 /// Strict roman numeral check (up to 3999): the word must re-encode to
@@ -1136,6 +1167,19 @@ pub async fn graph_evidence(
     query: &str,
     max_facts: i64,
 ) -> Result<Option<GraphEvidence>, String> {
+    graph_evidence_near(client, key, query, max_facts, &[]).await
+}
+
+/// Like [`graph_evidence`], and also matching by meaning: `near` lists the
+/// passages closest to the question by embedding (best first), and facts
+/// extracted from them are candidates whatever their wording.
+pub async fn graph_evidence_near(
+    client: &Client,
+    key: &str,
+    query: &str,
+    max_facts: i64,
+    near: &[(String, i32)],
+) -> Result<Option<GraphEvidence>, String> {
     ensure_schema(client).await?;
     let has_graph = client
         .query_one("SELECT EXISTS (SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1)", &[&key])
@@ -1146,10 +1190,12 @@ pub async fn graph_evidence(
         return Ok(None);
     }
     let linked = link_entities(client, key, query).await?;
-    let full_tsquery = graph_tsquery(query, &BTreeSet::new());
-    if linked.is_empty() && full_tsquery.is_none() {
+    let full_tsquery = if linked.is_empty() { graph_pair_tsquery(query) } else { graph_tsquery(query, &BTreeSet::new()) };
+    if linked.is_empty() && full_tsquery.is_none() && near.is_empty() {
         return Ok(Some(GraphEvidence::default()));
     }
+    let near_paths: Vec<String> = near.iter().map(|(p, _)| p.clone()).collect();
+    let near_chunks: Vec<i32> = near.iter().map(|(_, i)| *i).collect();
     // Words of the question that are not part of a linked name ("defeat",
     // "owns") decide which of an entity's facts answer it.
     let name_words: BTreeSet<String> = linked
@@ -1174,18 +1220,24 @@ pub async fn graph_evidence(
                     s.entity_type, o.entity_type \
              FROM llmwiki_kg_facts f JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
              LEFT JOIN llmwiki_kg_entities o ON o.id = f.object_id \
+             LEFT JOIN LATERAL ( \
+               SELECT min(t.r) AS near_rank FROM llmwiki_kg_evidence e \
+               JOIN unnest($8::text[], $9::int[]) WITH ORDINALITY AS t(p, i, r) ON e.source_path = t.p AND e.chunk_index = t.i \
+               WHERE e.fact_id = f.id AND e.project_key = $1) n ON true \
              WHERE f.project_key = $1 AND f.invalid_at IS NULL AND ( \
-               f.subject_id = ANY($2) OR f.object_id = ANY($2) OR \
+               f.subject_id = ANY($2) OR f.object_id = ANY($2) OR n.near_rank IS NOT NULL OR \
                ($6 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $6) \
                 AND ($7 = '' OR to_tsvector('simple', f.statement) @@ to_tsquery('simple', $7)))) \
              ORDER BY ( \
+               CASE WHEN n.near_rank IS NOT NULL THEN 2.0 / n.near_rank::float8 ELSE 0.0 END \
+             + 
                CASE WHEN f.subject_id = $4 OR f.object_id = $4 THEN 2.0 ELSE 0.0 END \
              + CASE WHEN f.subject_id = ANY($2) AND f.object_id = ANY($2) THEN 1.0 ELSE 0.0 END \
              + CASE WHEN $5 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $5) THEN 3.0 ELSE 0.0 END \
              + CASE WHEN $6 <> '' THEN 5.0 * ts_rank(to_tsvector('simple', f.statement), to_tsquery('simple', $6)) ELSE 0.0 END \
              + f.confidence) DESC, f.id \
              LIMIT $3",
-            &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery],
+            &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery, &near_paths, &near_chunks],
         )
         .await
         .map_err(|err| db_error("fact lookup failed", err))?;
@@ -1566,6 +1618,18 @@ pub async fn kg_remove_source(project_path: String, source_path: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wording_only_fact_matches_need_two_words() {
+        // Several words: every pair, never a single word on its own.
+        let q = graph_pair_tsquery("planning for tahoe january trip").unwrap();
+        assert!(q.contains(" & "), "{q}");
+        assert!(!q.split(" | ").any(|part| !part.contains(" & ")), "{q}");
+        // One usable word stays a single-word query.
+        let one = graph_pair_tsquery("Ashoka").unwrap();
+        assert!(!one.contains('&'), "{one}");
+        assert!(graph_pair_tsquery("a an").is_none());
+    }
 
     /// Fake OpenAI-compatible chat server: returns an extraction for the
     /// chunks in the prompt, based on simple phrase matches.

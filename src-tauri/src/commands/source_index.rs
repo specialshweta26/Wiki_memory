@@ -1988,6 +1988,16 @@ pub(crate) fn set_graph_leg(leg: GraphLeg) {
     }
 }
 
+/// Passages matched by meaning for graph facts: at most this many, close in
+/// absolute terms (cosine distance), and within `NEAR_MARGIN` of the closest
+/// one, so a vague question does not pull facts from passages that are
+/// merely the least unrelated. Measured on the Tutor project with
+/// text-embedding-3-large: clear questions find passages at 0.40–0.55, an
+/// unrelated one ("planning for tahoe january trip") nothing under 0.80.
+const NEAR_MAX: usize = 8;
+const NEAR_MAX_DISTANCE: f64 = 0.70;
+const NEAR_MARGIN: f64 = 0.05;
+
 /// Spans per document before other documents get a turn.
 const MAX_SPANS_PER_SOURCE_FIRST: usize = 4;
 
@@ -2126,10 +2136,16 @@ pub async fn hybrid_search(
     }
 
     let mut fused: BTreeMap<(String, i32), f64> = BTreeMap::new();
+    // Passages found by the question's text (vector or keyword), as opposed
+    // to ones only the graph leg suggested.
+    let mut text_found: BTreeSet<(String, i32)> = BTreeSet::new();
+    // The passages closest to the question by meaning, best first; graph
+    // facts extracted from them are matched semantically.
+    let mut nearest: Vec<(String, i32)> = Vec::new();
     if let Some((model, dims, literal)) = vector.as_ref() {
         let (expr, cast) = vector_cast(*dims);
         let sql = format!(
-            "SELECT source_path, chunk_index FROM llmwiki_source_chunks \
+            "SELECT source_path, chunk_index, ({expr} <=> $4::text::{cast})::float8 FROM llmwiki_source_chunks \
              WHERE project_key = $1 AND document_type = 'source' AND embedding_model = $2 AND dims = $3 \
              ORDER BY {expr} <=> $4::text::{cast} LIMIT $5"
         );
@@ -2137,8 +2153,14 @@ pub async fn hybrid_search(
             .query(sql.as_str(), &[&key, model, dims, literal, &candidate_limit])
             .await
             .map_err(|err| format!("vector search failed: {err}"))?;
+        let best = rows.first().map(|row| row.get::<_, f64>(2)).unwrap_or(0.0);
         for (rank, row) in rows.iter().enumerate() {
             *fused.entry((row.get(0), row.get(1))).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            text_found.insert((row.get(0), row.get(1)));
+            let distance: f64 = row.get(2);
+            if rank < NEAR_MAX && distance <= NEAR_MAX_DISTANCE && distance <= best + NEAR_MARGIN {
+                nearest.push((row.get(0), row.get(1)));
+            }
         }
     }
     if let Some(tsquery) = tsquery.as_ref() {
@@ -2152,15 +2174,36 @@ pub async fn hybrid_search(
             .map_err(|err| format!("keyword search failed: {err}"))?;
         for (rank, row) in rows.iter().enumerate() {
             *fused.entry((row.get(0), row.get(1))).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            text_found.insert((row.get(0), row.get(1)));
         }
     }
     // Graph leg: chunks cited as evidence by facts about entities named in
-    // the query. A graph error never fails the search.
-    let graph = match crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 15).await {
+    // the query (or matching its wording). Facts matched by meaning are only
+    // shown, never ranked: their passages are the vector leg's own top hits.
+    // Both lookups run together; a graph error never fails the search.
+    let (leg_graph, shown_graph) = tokio::join!(
+        crate::commands::knowledge_graph::graph_evidence(&client, &key, query, 15),
+        async {
+            if nearest.is_empty() {
+                Ok(None)
+            } else {
+                crate::commands::knowledge_graph::graph_evidence_near(&client, &key, query, 15, &nearest).await
+            }
+        }
+    );
+    let graph = match leg_graph {
         Ok(graph) => graph,
         Err(err) => {
             eprintln!("[SourceIndex] knowledge graph leg skipped: {err}");
             None
+        }
+    };
+    let shown_graph = match shown_graph {
+        Ok(Some(shown)) => Some(shown),
+        Ok(None) => graph.clone(),
+        Err(err) => {
+            eprintln!("[SourceIndex] semantic graph facts skipped: {err}");
+            graph.clone()
         }
     };
     if let Some(graph) = graph.as_ref() {
@@ -2287,11 +2330,14 @@ pub async fn hybrid_search(
     let spans = build_spans_with_exact(&hits, radius, hits.len().max(seeds), &exact);
     // Show only graph facts whose evidence lies in the passages retrieved for
     // this answer, so loosely linked entities cannot pull in unrelated facts.
+    // Only spans the question's own text found count: a span the graph leg
+    // alone added would vouch for the very facts that suggested it.
     let covered: BTreeSet<(String, i32)> = spans
         .iter()
+        .filter(|span| (span.start..=span.end).any(|i| text_found.contains(&(span.source_path.clone(), i))))
         .flat_map(|span| (span.start..=span.end).map(move |i| (span.source_path.clone(), i)))
         .collect();
-    let fact_reference = graph.map(|mut graph| {
+    let fact_reference = shown_graph.map(|mut graph| {
         graph.facts.retain(|fact| {
             fact.evidence.iter().any(|e| covered.contains(&(e.source_path.clone(), e.chunk_index)))
         });
