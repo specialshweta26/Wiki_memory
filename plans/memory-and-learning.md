@@ -91,13 +91,23 @@ Category 5 (adversarial) is skipped, as usual. Results on the first two conversa
 - The median answer, including the planning call, takes 4.9 s.
 - Reference points (vendors' own figures): Cognee 0.91, Mem0 about 0.67.
 
+**Cognee on the same benchmark, same models, same judge** (`scripts/memory-benchmark/locomo_cognee.py`). Each conversation was loaded as a Cognee dataset (one document per session, dates on every message) and built with Cognee's defaults (`add` and `cognify`, version 1.6.11). Answers came from `cognee.search` on that dataset. Hybrid completion was Cognee's better mode on the first two conversations (0.837 against 0.682 for graph completion), so it ran on all ten.
+
+| | Multi-hop (282) | Time (321) | Open-domain (96) | Single-hop (841) | **Overall** | Median answer |
+|---|---|---|---|---|---|---|
+| **LLM Wiki** | 0.610 | **0.857** | **0.615** | **0.906** | **0.823** | 4.9 s |
+| Cognee, hybrid completion | **0.613** | 0.819 | 0.521 | 0.886 | 0.799 | **2.3 s** |
+
+Of the questions both systems answered, 1,143 were right in both, 114 only in LLM Wiki, 78 only in Cognee, and 194 in neither. LLM Wiki is ahead on time, inference and single-fact questions; Cognee is level on multi-hop and twice as fast. On these settings Cognee scores 0.80, not its published 0.91, which comes from its own setup and judge.
+
 Memory search takes about 0.7 to 0.9 s (median); the full answer step about 4 s (median 4.3 s, including the planning call). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
 
 Next steps that would likely raise the score further:
 - run the extraction with more context (the previous session's summary);
 - link memories to the knowledge graph for multi-hop questions;
 - a re-ranker over the merged memories and messages before answering;
-- run Cognee through the same script and judge, for a like-for-like comparison.
+- for list-style questions ("what activities has she done?"), retrieve more and include the messages around each hit: Cognee's wins are mostly these;
+- answer faster: Cognee answers in 2.3 s against 4.9 s.
 
 Re-run:
 
