@@ -1,0 +1,12 @@
+
+[crewai]
+crewai
+
+[langchain]
+langchain-core
+
+[langgraph]
+langgraph
+
+[openai-agents]
+openai-agents
