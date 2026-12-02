@@ -48,6 +48,39 @@ interface Neighborhood {
   edges: NeighborhoodEdge[]
 }
 
+type MapLevel = "fields" | "clusters" | "categories" | "entities"
+
+interface AtlasExample {
+  id: number
+  name: string
+}
+
+interface AtlasCategory {
+  name: string
+  count: number
+  examples: AtlasExample[]
+}
+
+interface AtlasCluster {
+  id: number
+  name: string
+  summary: string
+  categories: AtlasCategory[]
+}
+
+interface AtlasField {
+  id: number
+  name: string
+  summary: string
+  role: string
+  clusters: AtlasCluster[]
+}
+
+interface Atlas {
+  named: boolean
+  fields: AtlasField[]
+}
+
 type Selection = { kind: "edge"; id: number } | { kind: "node"; id: number } | null
 
 function fileName(path: string): string {
@@ -70,6 +103,11 @@ export function EvidenceGraphView() {
   const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set())
   const [showHistory, setShowHistory] = useState(false)
   const [lastArgs, setLastArgs] = useState<{ query?: string; entityId?: number }>({})
+  const [level, setLevel] = useState<MapLevel>("entities")
+  const [atlas, setAtlas] = useState<Atlas | null>(null)
+  const [fieldId, setFieldId] = useState<number | null>(null)
+  const [clusterId, setClusterId] = useState<number | null>(null)
+  const [naming, setNaming] = useState(false)
 
   const load = useCallback(
     async (args: { query?: string; entityId?: number }, history = showHistory) => {
@@ -99,6 +137,44 @@ export function EvidenceGraphView() {
   useEffect(() => {
     void load({})
   }, [load])
+
+  useEffect(() => {
+    if (!project) return
+    let cancelled = false
+    invoke<Atlas>("kg_atlas", { projectPath: project.path })
+      .then((result) => {
+        if (cancelled) return
+        setAtlas(result)
+        if (result.fields.length > 0) setLevel("fields")
+      })
+      .catch(() => {
+        if (!cancelled) setAtlas(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [project])
+
+  const nameMap = async () => {
+    if (!project) return
+    setNaming(true)
+    setError(null)
+    try {
+      const result = await invoke<Atlas>("kg_arrange", { projectId: project.id, projectPath: project.path })
+      setAtlas(result)
+      setFieldId(null)
+      setClusterId(null)
+      setLevel("fields")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setNaming(false)
+    }
+  }
+
+  const activeField = atlas?.fields.find((field) => field.id === fieldId) ?? null
+  const activeCluster = activeField?.clusters.find((cluster) => cluster.id === clusterId) ?? null
+  const mapReady = Boolean(atlas && atlas.fields.length > 0)
 
   const nodeById = useMemo(() => new Map((graph?.nodes ?? []).map((n) => [n.id, n])), [graph])
   const visibleTypes = (type: string) => !hiddenTypes.has(type)
@@ -181,10 +257,96 @@ export function EvidenceGraphView() {
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col gap-2 p-3">
+        {mapReady && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(["fields", "clusters", "categories", "entities"] as MapLevel[]).map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={`rounded-full border px-2.5 py-1 ${level === item ? "border-primary bg-primary/10 font-medium" : "text-muted-foreground"}`}
+                onClick={() => setLevel(item)}
+              >
+                {t(item === "fields" ? "graph.mapFields" : item === "clusters" ? "graph.mapClusters" : item === "categories" ? "graph.mapCategories" : "graph.mapEntities")}
+              </button>
+            ))}
+            <button type="button" className="ml-auto rounded border px-2 py-1 disabled:opacity-50" disabled={naming} onClick={() => void nameMap()}>
+              {naming ? t("graph.mapNaming") : t("graph.mapName")}
+            </button>
+          </div>
+        )}
+        {mapReady && level !== "entities" && (
+          <div className="text-[11px] text-muted-foreground">
+            <button type="button" className="hover:underline" onClick={() => { setFieldId(null); setClusterId(null); setLevel("fields") }}>{t("graph.mapFields")}</button>
+            {activeField && (
+              <>
+                {" / "}
+                <button type="button" className="hover:underline" onClick={() => { setClusterId(null); setLevel("clusters") }}>{activeField.name}</button>
+              </>
+            )}
+            {activeCluster && <>{" / "}{activeCluster.name}</>}
+            {atlas && !atlas.named && <span className="ml-2">{t("graph.mapProvisional")}</span>}
+          </div>
+        )}
+        {error && <div className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">{error}</div>}
+        {level !== "entities" && atlas ? (
+          <div className="min-h-0 flex-1 overflow-auto">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-2">
+              {level === "fields" && atlas.fields.map((field) => (
+                <button
+                  key={field.id}
+                  type="button"
+                  className="rounded-lg border p-3 text-left hover:bg-accent"
+                  onClick={() => { setFieldId(field.id); setClusterId(null); setLevel("clusters") }}
+                >
+                  <div className="font-medium">{field.name}</div>
+                  <div className="mt-1 line-clamp-3 text-[11px] text-muted-foreground">{field.summary}</div>
+                  <div className="mt-2 text-[11px] text-muted-foreground">{field.clusters.length}</div>
+                </button>
+              ))}
+              {level === "clusters" && (activeField ? [{ field: activeField, clusters: activeField.clusters }] : atlas.fields.map((field) => ({ field, clusters: field.clusters }))).flatMap(({ field, clusters }) =>
+                clusters.map((cluster) => (
+                  <button
+                    key={cluster.id}
+                    type="button"
+                    className="rounded-lg border p-3 text-left hover:bg-accent"
+                    onClick={() => { setFieldId(field.id); setClusterId(cluster.id); setLevel("categories") }}
+                  >
+                    <div className="text-[11px] text-muted-foreground">{field.name}</div>
+                    <div className="font-medium">{cluster.name}</div>
+                    <div className="mt-1 line-clamp-3 text-[11px] text-muted-foreground">{cluster.summary}</div>
+                    <div className="mt-2 text-[11px] text-muted-foreground">{cluster.categories.length}</div>
+                  </button>
+                )),
+              )}
+              {level === "categories" && (activeCluster
+                ? activeCluster.categories
+                : (activeField ? activeField.clusters : atlas.fields.flatMap((field) => field.clusters)).flatMap((cluster) => cluster.categories)
+              ).map((category) => (
+                <button
+                  key={category.name}
+                  type="button"
+                  className="rounded-lg border p-3 text-left hover:bg-accent"
+                  onClick={() => {
+                    const example = category.examples[0]
+                    if (!example) return
+                    setLevel("entities")
+                    void load({ entityId: example.id })
+                  }}
+                >
+                  <div className="font-medium">{category.name}</div>
+                  <div className="mt-1 text-[11px] text-muted-foreground">{category.count}</div>
+                  <div className="mt-2 text-[11px]">{category.examples.map((example) => example.name).join(" · ")}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+        <>
         <form
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault()
+            setLevel("entities")
             void load({ query: query.trim() })
           }}
         >
@@ -236,7 +398,6 @@ export function EvidenceGraphView() {
             {t("graph.evidenceCounts", { entities: graph?.nodes.length ?? 0, facts: graph?.edges.length ?? 0 })}
           </span>
         </div>
-        {error && <div className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">{error}</div>}
         {graph && graph.nodes.length === 0 && !loading ? (
           <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">{t("graph.evidenceEmpty")}</div>
         ) : (
@@ -252,9 +413,17 @@ export function EvidenceGraphView() {
           />
         )}
         <EntityTypeLegend types={nodes.map((n) => n.type)} />
+        </>
+        )}
       </div>
       <div className="w-[340px] shrink-0 overflow-auto border-l p-3 text-sm">
-        {selectedEdge ? (
+        {level !== "entities" ? (
+          <div className="space-y-2 text-xs text-muted-foreground">
+            <p>{t("graph.mapHint")}</p>
+            {activeField && <p className="text-foreground">{activeField.summary}</p>}
+            {activeCluster && <p>{activeCluster.summary}</p>}
+          </div>
+        ) : selectedEdge ? (
           <div className="space-y-2">
             <div className="text-xs text-muted-foreground">
               {nodeById.get(selectedEdge.source)?.name} → {selectedEdge.predicate.replace(/_/g, " ")} →{" "}

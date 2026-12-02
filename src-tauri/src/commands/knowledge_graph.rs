@@ -131,6 +131,35 @@ SELECT c.project_key, c.source_path, c.content_hash, s.model FROM llmwiki_source
 JOIN llmwiki_kg_sources s ON s.project_key = c.project_key AND s.source_path = c.source_path
 WHERE NOT EXISTS (SELECT 1 FROM llmwiki_kg_chunks_done d WHERE d.project_key = c.project_key AND d.source_path = c.source_path)
 ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS llmwiki_kg_fields (
+    id          bigserial PRIMARY KEY,
+    project_key text        NOT NULL,
+    name        text        NOT NULL,
+    summary     text        NOT NULL DEFAULT '',
+    role        text        NOT NULL DEFAULT 'subject',
+    position    integer     NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS llmwiki_kg_fields_name ON llmwiki_kg_fields (project_key, name);
+CREATE TABLE IF NOT EXISTS llmwiki_kg_clusters (
+    id          bigserial PRIMARY KEY,
+    project_key text        NOT NULL,
+    field_id    bigint      NOT NULL REFERENCES llmwiki_kg_fields(id) ON DELETE CASCADE,
+    name        text        NOT NULL,
+    summary     text        NOT NULL DEFAULT '',
+    position    integer     NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS llmwiki_kg_clusters_field ON llmwiki_kg_clusters (field_id);
+CREATE TABLE IF NOT EXISTS llmwiki_kg_category_place (
+    project_key  text   NOT NULL,
+    entity_type  text   NOT NULL,
+    cluster_id   bigint NOT NULL REFERENCES llmwiki_kg_clusters(id) ON DELETE CASCADE,
+    PRIMARY KEY (project_key, entity_type)
+);
+CREATE TABLE IF NOT EXISTS llmwiki_kg_atlas (
+    project_key text        PRIMARY KEY,
+    named       boolean     NOT NULL DEFAULT false,
+    arranged_at timestamptz NOT NULL DEFAULT now()
+);
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -1753,6 +1782,531 @@ pub async fn neighborhood(
     Ok(Neighborhood { nodes, edges })
 }
 
+// ── Evidence map: fields, clusters, categories ──────────────────────────
+//
+// The entity/fact graph stays the evidence. This map only groups entity
+// types so a large project can be read from broad subject matter down to
+// one entity. Names come from the documents, not from a fixed taxonomy.
+
+#[derive(Debug, Clone)]
+struct CategoryStat {
+    name: String,
+    count: i64,
+    examples: Vec<(i64, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct DraftCluster {
+    name: String,
+    summary: String,
+    categories: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DraftField {
+    name: String,
+    summary: String,
+    role: &'static str,
+    clusters: Vec<DraftCluster>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasExample {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasCategory {
+    pub name: String,
+    pub count: i64,
+    pub examples: Vec<AtlasExample>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasCluster {
+    pub id: i64,
+    pub name: String,
+    pub summary: String,
+    pub categories: Vec<AtlasCategory>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtlasField {
+    pub id: i64,
+    pub name: String,
+    pub summary: String,
+    pub role: String,
+    pub clusters: Vec<AtlasCluster>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Atlas {
+    pub named: bool,
+    pub fields: Vec<AtlasField>,
+}
+
+fn phrase_from_examples(examples: &[String], fallback: &str) -> String {
+    let picks: Vec<&str> = examples.iter().map(String::as_str).filter(|name| !name.trim().is_empty() && name.chars().count() <= 32).take(2).collect();
+    match picks.as_slice() {
+        [a, b] => format!("{a} · {b}"),
+        [a] => (*a).to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Group categories that share facts. Highly connected categories land in
+/// Crosslinks. Categories with no facts land in Loose ends. Titles are a
+/// stand-in until the project model names them from the example entities.
+fn fold_categories(cats: &[CategoryStat], links: &[(String, String, i64)]) -> Vec<DraftField> {
+    if cats.is_empty() {
+        return Vec::new();
+    }
+    let mut adj: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for (left, right, w) in links {
+        if left == right || *w <= 0 {
+            continue;
+        }
+        adj.entry(left.clone()).or_default().push((right.clone(), *w));
+        adj.entry(right.clone()).or_default().push((left.clone(), *w));
+    }
+    let mut neighbors_of: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (left, right, _) in links {
+        if left != right {
+            neighbors_of.entry(left.clone()).or_default().insert(right.clone());
+            neighbors_of.entry(right.clone()).or_default().insert(left.clone());
+        }
+    }
+    let connectors: BTreeSet<String> = cats
+        .iter()
+        .filter(|cat| neighbors_of.get(&cat.name).map(|names| names.len() >= 3).unwrap_or(false))
+        .map(|cat| cat.name.clone())
+        .collect();
+    let mut label: HashMap<String, String> = cats.iter().filter(|cat| !connectors.contains(&cat.name)).map(|cat| (cat.name.clone(), cat.name.clone())).collect();
+    for _ in 0..6 {
+        let snapshot = label.clone();
+        for cat in cats {
+            if connectors.contains(&cat.name) {
+                continue;
+            }
+            let mut scores: HashMap<String, i64> = HashMap::new();
+            if let Some(neighbors) = adj.get(&cat.name) {
+                for (neighbor, w) in neighbors {
+                    if connectors.contains(neighbor) {
+                        continue;
+                    }
+                    if let Some(lab) = snapshot.get(neighbor) {
+                        *scores.entry(lab.clone()).or_default() += w;
+                    }
+                }
+            }
+            if let Some((best, _)) = scores.into_iter().max_by_key(|(_, score)| *score) {
+                label.insert(cat.name.clone(), best);
+            }
+        }
+    }
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    for cat in cats {
+        let isolated = neighbors_of.get(&cat.name).map(|names| names.is_empty()).unwrap_or(true);
+        let key = if connectors.contains(&cat.name) {
+            "crosslinks".to_string()
+        } else if isolated {
+            format!("loose:{}", cat.name)
+        } else {
+            label.get(&cat.name).cloned().unwrap_or_else(|| cat.name.clone())
+        };
+        members.entry(key).or_default().push(cat.name.clone());
+    }
+    let mut communities: Vec<Vec<String>> = members.into_values().collect();
+    for group in &mut communities {
+        group.sort();
+    }
+    communities.sort_by_key(|group| (group.len(), group.first().cloned().unwrap_or_default()));
+
+    let by_name: HashMap<&str, &CategoryStat> = cats.iter().map(|cat| (cat.name.as_str(), cat)).collect();
+    let cluster_for = |group: &[String]| -> DraftCluster {
+        let lead = group.iter().max_by_key(|name| by_name.get(name.as_str()).map(|cat| cat.count).unwrap_or(0)).cloned().unwrap_or_default();
+        let examples: Vec<String> = by_name.get(lead.as_str()).map(|cat| cat.examples.iter().map(|(_, name)| name.clone()).collect()).unwrap_or_default();
+        let name = phrase_from_examples(&examples, &lead);
+        let listed = group.join(", ");
+        DraftCluster { summary: format!("Categories: {listed}."), name, categories: group.to_vec() }
+    };
+
+    let mut fields: Vec<DraftField> = Vec::new();
+    let mut loose: Vec<String> = Vec::new();
+    let mut rest: Vec<Vec<String>> = Vec::new();
+    for group in communities {
+        let is_loose = group.iter().all(|name| neighbors_of.get(name).map(|names| names.is_empty()).unwrap_or(true));
+        let is_cross = group.iter().all(|name| connectors.contains(name));
+        if is_loose {
+            loose.extend(group);
+        } else if is_cross {
+            fields.push(DraftField {
+                name: "Crosslinks".into(),
+                summary: "Categories that tie several parts of the evidence together.".into(),
+                role: "crosslinks",
+                clusters: vec![cluster_for(&group)],
+            });
+        } else {
+            rest.push(group);
+        }
+    }
+    while rest.len() > 6 {
+        rest.sort_by_key(|group| std::cmp::Reverse(group.len()));
+        let extra = rest.pop().unwrap_or_default();
+        if let Some(host) = rest.first_mut() {
+            host.extend(extra);
+        }
+    }
+    for group in rest {
+        let cluster = cluster_for(&group);
+        fields.push(DraftField {
+            name: cluster.name.clone(),
+            summary: cluster.summary.clone(),
+            role: "subject",
+            clusters: vec![cluster],
+        });
+    }
+    if !loose.is_empty() {
+        loose.sort();
+        fields.push(DraftField {
+            name: "Loose ends".into(),
+            summary: "Categories that do not yet share facts with the rest of the graph.".into(),
+            role: "loose",
+            clusters: vec![cluster_for(&loose)],
+        });
+    }
+    disambiguate_field_names(&mut fields);
+    fields
+}
+
+fn disambiguate_field_names(fields: &mut [DraftField]) {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for field in fields {
+        let base = field.name.clone();
+        let mut name = base.clone();
+        let mut n = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{base} {n}");
+            n += 1;
+        }
+        field.name = name;
+    }
+}
+
+async fn category_stats(client: &Client, key: &str, viewer: &str) -> Result<Vec<CategoryStat>, String> {
+    let rows = client
+        .query(
+            "SELECT id, entity_type, name, mention_count FROM llmwiki_kg_entities \
+             WHERE project_key = $1 AND (cardinality(acl) = 0 OR $2 = ANY(acl)) \
+             ORDER BY mention_count DESC, id",
+            &[&key, &viewer],
+        )
+        .await
+        .map_err(|err| db_error("evidence map categories failed", err))?;
+    let mut stats: BTreeMap<String, CategoryStat> = BTreeMap::new();
+    for row in rows {
+        let id: i64 = row.get(0);
+        let entity_type: String = row.get(1);
+        let name: String = row.get(2);
+        let entry = stats.entry(entity_type.clone()).or_insert_with(|| CategoryStat { name: entity_type, count: 0, examples: Vec::new() });
+        entry.count += 1;
+        if entry.examples.len() < 4 {
+            entry.examples.push((id, name));
+        }
+    }
+    let mut cats: Vec<CategoryStat> = stats.into_values().collect();
+    cats.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    Ok(cats)
+}
+
+async fn category_links(client: &Client, key: &str, viewer: &str) -> Result<Vec<(String, String, i64)>, String> {
+    let rows = client
+        .query(
+            "SELECT s.entity_type, o.entity_type, count(*)::bigint \
+             FROM llmwiki_kg_facts f \
+             JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
+             JOIN llmwiki_kg_entities o ON o.id = f.object_id \
+             WHERE f.project_key = $1 AND f.invalid_at IS NULL \
+               AND (cardinality(f.acl) = 0 OR $2 = ANY(f.acl)) \
+               AND (cardinality(s.acl) = 0 OR $2 = ANY(s.acl)) \
+               AND (cardinality(o.acl) = 0 OR $2 = ANY(o.acl)) \
+             GROUP BY s.entity_type, o.entity_type",
+            &[&key, &viewer],
+        )
+        .await
+        .map_err(|err| db_error("evidence map links failed", err))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let count: i64 = row.get(2);
+            (row.get(0), row.get(1), count)
+        })
+        .collect())
+}
+
+async fn replace_atlas(client: &Client, key: &str, fields: &[DraftField], named: bool) -> Result<(), String> {
+    client
+        .execute("DELETE FROM llmwiki_kg_category_place WHERE project_key = $1", &[&key])
+        .await
+        .map_err(|err| db_error("evidence map reset failed", err))?;
+    client
+        .execute("DELETE FROM llmwiki_kg_clusters WHERE project_key = $1", &[&key])
+        .await
+        .map_err(|err| db_error("evidence map reset failed", err))?;
+    client
+        .execute("DELETE FROM llmwiki_kg_fields WHERE project_key = $1", &[&key])
+        .await
+        .map_err(|err| db_error("evidence map reset failed", err))?;
+    for (fi, field) in fields.iter().enumerate() {
+        let field_id: i64 = client
+            .query_one(
+                "INSERT INTO llmwiki_kg_fields (project_key, name, summary, role, position) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                &[&key, &field.name, &field.summary, &field.role, &(fi as i32)],
+            )
+            .await
+            .map_err(|err| db_error("evidence map field failed", err))?
+            .get(0);
+        for (ci, cluster) in field.clusters.iter().enumerate() {
+            let cluster_id: i64 = client
+                .query_one(
+                    "INSERT INTO llmwiki_kg_clusters (project_key, field_id, name, summary, position) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                    &[&key, &field_id, &cluster.name, &cluster.summary, &(ci as i32)],
+                )
+                .await
+                .map_err(|err| db_error("evidence map cluster failed", err))?
+                .get(0);
+            for category in &cluster.categories {
+                client
+                    .execute(
+                        "INSERT INTO llmwiki_kg_category_place (project_key, entity_type, cluster_id) VALUES ($1, $2, $3) \
+                         ON CONFLICT (project_key, entity_type) DO UPDATE SET cluster_id = EXCLUDED.cluster_id",
+                        &[&key, category, &cluster_id],
+                    )
+                    .await
+                    .map_err(|err| db_error("evidence map placement failed", err))?;
+            }
+        }
+    }
+    client
+        .execute(
+            "INSERT INTO llmwiki_kg_atlas (project_key, named, arranged_at) VALUES ($1, $2, now()) \
+             ON CONFLICT (project_key) DO UPDATE SET named = EXCLUDED.named, arranged_at = now()",
+            &[&key, &named],
+        )
+        .await
+        .map_err(|err| db_error("evidence map flag failed", err))?;
+    Ok(())
+}
+
+async fn read_atlas(client: &Client, key: &str, cats: &[CategoryStat]) -> Result<Option<Atlas>, String> {
+    let named: bool = match client.query_opt("SELECT named FROM llmwiki_kg_atlas WHERE project_key = $1", &[&key]).await {
+        Ok(Some(row)) => row.get(0),
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(db_error("evidence map flag failed", err)),
+    };
+    let field_rows = client
+        .query(
+            "SELECT id, name, summary, role FROM llmwiki_kg_fields WHERE project_key = $1 ORDER BY position, id",
+            &[&key],
+        )
+        .await
+        .map_err(|err| db_error("evidence map fields failed", err))?;
+    if field_rows.is_empty() {
+        return Ok(None);
+    }
+    let cluster_rows = client
+        .query(
+            "SELECT id, field_id, name, summary FROM llmwiki_kg_clusters WHERE project_key = $1 ORDER BY position, id",
+            &[&key],
+        )
+        .await
+        .map_err(|err| db_error("evidence map clusters failed", err))?;
+    let place_rows = client
+        .query("SELECT entity_type, cluster_id FROM llmwiki_kg_category_place WHERE project_key = $1", &[&key])
+        .await
+        .map_err(|err| db_error("evidence map placements failed", err))?;
+    let by_name: HashMap<&str, &CategoryStat> = cats.iter().map(|cat| (cat.name.as_str(), cat)).collect();
+    let mut placed: HashMap<i64, Vec<AtlasCategory>> = HashMap::new();
+    for row in place_rows {
+        let entity_type: String = row.get(0);
+        let cluster_id: i64 = row.get(1);
+        let Some(stat) = by_name.get(entity_type.as_str()) else { continue };
+        placed.entry(cluster_id).or_default().push(AtlasCategory {
+            name: stat.name.clone(),
+            count: stat.count,
+            examples: stat.examples.iter().cloned().map(|(id, name)| AtlasExample { id, name }).collect(),
+        });
+    }
+    let mut clusters_by_field: HashMap<i64, Vec<AtlasCluster>> = HashMap::new();
+    for row in cluster_rows {
+        let id: i64 = row.get(0);
+        let field_id: i64 = row.get(1);
+        let mut categories = placed.remove(&id).unwrap_or_default();
+        categories.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        clusters_by_field.entry(field_id).or_default().push(AtlasCluster {
+            id,
+            name: row.get(2),
+            summary: row.get(3),
+            categories,
+        });
+    }
+    let fields = field_rows
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.get(0);
+            AtlasField {
+                id,
+                name: row.get(1),
+                summary: row.get(2),
+                role: row.get(3),
+                clusters: clusters_by_field.remove(&id).unwrap_or_default(),
+            }
+        })
+        .filter(|field| field.clusters.iter().any(|cluster| !cluster.categories.is_empty()))
+        .collect();
+    Ok(Some(Atlas { named, fields }))
+}
+
+pub async fn load_atlas(project_path: &str, viewer: &str) -> Result<Atlas, String> {
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let cats = category_stats(&client, &key, viewer).await?;
+    if cats.is_empty() {
+        return Ok(Atlas::default());
+    }
+    if let Some(atlas) = read_atlas(&client, &key, &cats).await? {
+        let placed: BTreeSet<&str> = atlas.fields.iter().flat_map(|field| field.clusters.iter().flat_map(|cluster| cluster.categories.iter().map(|cat| cat.name.as_str()))).collect();
+        if cats.iter().all(|cat| placed.contains(cat.name.as_str())) {
+            return Ok(atlas);
+        }
+    }
+    let links = category_links(&client, &key, viewer).await?;
+    let fields = fold_categories(&cats, &links);
+    replace_atlas(&client, &key, &fields, false).await?;
+    read_atlas(&client, &key, &cats).await?.ok_or_else(|| "evidence map was not stored".to_string())
+}
+
+fn atlas_prompt(cats: &[CategoryStat], links: &[(String, String, i64)]) -> String {
+    let mut out = String::from("Arrange these evidence-graph categories into fields and clusters.\n\n");
+    for cat in cats {
+        let examples = cat.examples.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("- {} ({} entities) examples: {}\n", cat.name, cat.count, examples));
+    }
+    out.push_str("\nFacts between categories:\n");
+    for (left, right, count) in links.iter().take(40) {
+        if left != right {
+            out.push_str(&format!("- {left} — {right} ({count})\n"));
+        }
+    }
+    out.push_str(
+        "\nReturn JSON only: {\"fields\":[{\"name\":\"\",\"summary\":\"\",\"role\":\"subject\",\"clusters\":[{\"name\":\"\",\"summary\":\"\",\"categories\":[\"person\"]}]}]}\n\
+         Use 3 to 7 fields. role is subject, crosslinks, or loose.\n\
+         Names are 2 to 4 words taken from the examples. Do not use the words domain, subdomain, sub-domain, ontology, or type.\n\
+         Put categories that connect many others in one crosslinks field. Put categories with no facts in one loose field named Loose ends.\n\
+         Every category name above appears exactly once.",
+    );
+    out
+}
+
+fn drafts_from_model(raw: &str, cats: &[CategoryStat]) -> Result<Vec<DraftField>, String> {
+    let start = raw.find('{').ok_or("map naming returned no JSON object")?;
+    let end = raw.rfind('}').ok_or("map naming returned no JSON object")?;
+    let value: Value = serde_json::from_str(&raw[start..=end]).map_err(|err| format!("map naming JSON invalid: {err}"))?;
+    let known: BTreeSet<&str> = cats.iter().map(|cat| cat.name.as_str()).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut fields = Vec::new();
+    for field in value.get("fields").and_then(Value::as_array).ok_or("map naming is missing fields")? {
+        let name = field.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let role = match field.get("role").and_then(Value::as_str).unwrap_or("subject") {
+            "crosslinks" => "crosslinks",
+            "loose" => "loose",
+            _ => "subject",
+        };
+        let mut clusters = Vec::new();
+        for cluster in field.get("clusters").and_then(Value::as_array).into_iter().flatten() {
+            let mut categories = Vec::new();
+            for item in cluster.get("categories").and_then(Value::as_array).into_iter().flatten() {
+                let Some(category) = item.as_str() else { continue };
+                if known.contains(category) && seen.insert(category.to_string()) {
+                    categories.push(category.to_string());
+                }
+            }
+            if categories.is_empty() {
+                continue;
+            }
+            let cname = cluster.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            clusters.push(DraftCluster {
+                name: if cname.is_empty() { name.to_string() } else { cname.to_string() },
+                summary: cluster.get("summary").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                categories,
+            });
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        fields.push(DraftField {
+            name: name.to_string(),
+            summary: field.get("summary").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            role,
+            clusters,
+        });
+    }
+    let missing: Vec<String> = cats.iter().filter(|cat| !seen.contains(&cat.name)).map(|cat| cat.name.clone()).collect();
+    if !missing.is_empty() {
+        fields.push(DraftField {
+            name: "Loose ends".into(),
+            summary: "Categories the naming pass did not place.".into(),
+            role: "loose",
+            clusters: vec![DraftCluster { name: "Still unplaced".into(), summary: String::new(), categories: missing }],
+        });
+    }
+    if fields.is_empty() {
+        return Err("map naming produced no fields".into());
+    }
+    let mut borrowed = fields.iter().flat_map(|field| std::iter::once(field.name.as_str()).chain(field.clusters.iter().map(|cluster| cluster.name.as_str())));
+    if borrowed.any(looks_like_a_copied_level) {
+        return Err("map naming reused a stock level name".into());
+    }
+    disambiguate_field_names(&mut fields);
+    Ok(fields)
+}
+
+fn looks_like_a_copied_level(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    matches!(name.as_str(), "domain" | "domains" | "sub-domain" | "subdomain" | "subdomains" | "core" | "general" | "ontology" | "type" | "types")
+        || name.contains("sub-domain")
+        || name.contains("subdomain")
+}
+
+pub async fn arrange_atlas(project_path: &str, llm: &LlmClient, viewer: &str) -> Result<Atlas, String> {
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let cats = category_stats(&client, &key, viewer).await?;
+    if cats.is_empty() {
+        return Ok(Atlas::default());
+    }
+    let links = category_links(&client, &key, viewer).await?;
+    let prompt = atlas_prompt(&cats, &links);
+    let system = "You name groups in an evidence graph. Use only the categories you are given. Return JSON.";
+    let raw = llm.generate_text(system, &prompt, &[]).await?;
+    let parsed = drafts_from_model(&raw, &cats);
+    let named = parsed.is_ok();
+    let fields = parsed.unwrap_or_else(|_| fold_categories(&cats, &links));
+    replace_atlas(&client, &key, &fields, named).await?;
+    read_atlas(&client, &key, &cats).await?.ok_or_else(|| "evidence map was not stored".to_string())
+}
+
 // ── Tauri commands ──────────────────────────────────────────────────────
 
 use crate::panic_guard::run_guarded_async;
@@ -1801,6 +2355,22 @@ pub async fn kg_neighborhood(
 }
 
 #[tauri::command]
+pub async fn kg_atlas(project_path: String) -> Result<Atlas, String> {
+    run_guarded_async("kg_atlas", async move { load_atlas(&project_path, "").await }).await
+}
+
+#[tauri::command]
+pub async fn kg_arrange(app: tauri::AppHandle, project_id: String, project_path: String) -> Result<Atlas, String> {
+    run_guarded_async("kg_arrange", async move {
+        let llm = crate::api_server::llm_config_for_project(&app, &project_id)
+            .ok_or_else(|| "Configure a chat model to name the evidence map".to_string())?;
+        let client = LlmClient::new(llm)?;
+        arrange_atlas(&project_path, &client, "").await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn kg_status(project_path: String) -> Result<GraphStatus, String> {
     run_guarded_async("kg_status", async move { Ok(graph_status(&project_path).await) }).await
 }
@@ -1819,6 +2389,36 @@ pub async fn kg_remove_source(project_path: String, source_path: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_map_groups_connected_categories() {
+        let cats = vec![
+            CategoryStat { name: "person".into(), count: 4, examples: vec![(1, "Ashoka".into()), (2, "Chanakya".into())] },
+            CategoryStat { name: "organization".into(), count: 3, examples: vec![(3, "Maurya court".into())] },
+            CategoryStat { name: "place".into(), count: 5, examples: vec![(4, "Taxila".into()), (5, "Pataliputra".into())] },
+            CategoryStat { name: "event".into(), count: 2, examples: vec![(6, "Kalinga".into())] },
+            CategoryStat { name: "concept".into(), count: 6, examples: vec![(7, "Dharma".into())] },
+            CategoryStat { name: "document".into(), count: 1, examples: vec![(8, "Edicts".into())] },
+        ];
+        let links = vec![
+            ("person".into(), "organization".into(), 8),
+            ("place".into(), "event".into(), 7),
+            ("concept".into(), "person".into(), 3),
+            ("concept".into(), "organization".into(), 3),
+            ("concept".into(), "place".into(), 3),
+            ("concept".into(), "event".into(), 3),
+        ];
+        let fields = fold_categories(&cats, &links);
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert!(names.iter().any(|name| *name == "Crosslinks"), "{names:?}");
+        assert!(names.iter().all(|name| !name.eq_ignore_ascii_case("domain") && !name.to_lowercase().contains("sub-domain")), "{names:?}");
+        let placed: BTreeSet<&str> = fields
+            .iter()
+            .flat_map(|field| field.clusters.iter().flat_map(|cluster| cluster.categories.iter().map(String::as_str)))
+            .collect();
+        assert_eq!(placed.len(), cats.len());
+        assert!(placed.contains("document"));
+    }
 
     #[test]
     fn project_ontology_shapes_extraction() {

@@ -720,6 +720,8 @@ pub fn run() {
             commands::knowledge_graph::kg_build_source,
             commands::knowledge_graph::kg_status,
             commands::knowledge_graph::kg_neighborhood,
+            commands::knowledge_graph::kg_atlas,
+            commands::knowledge_graph::kg_arrange,
             commands::knowledge_graph::kg_remove_source,
             commands::search::get_page_links,
             commands::external_search::web_search,

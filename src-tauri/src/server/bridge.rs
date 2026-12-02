@@ -502,6 +502,15 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 Ok(Value::Bool(super::agents().cancels.cancel(&project_id, &a.session_id, a.run_id.as_deref())))
             }
 
+            "kg_atlas" => {
+                let path = project_path(false)?;
+                to_json(block_on(crate::commands::knowledge_graph::load_atlas(&path, &ctx.identity.user.id))?)
+            }
+            "kg_arrange" => {
+                let (_, path) = resolve_project(false)?;
+                let client = crate::agent::provider::LlmClient::new(ctx.llm()?)?;
+                to_json(block_on(crate::commands::knowledge_graph::arrange_atlas(&path, &client, &ctx.identity.user.id))?)
+            }
             "kg_build" => {
                 #[derive(Deserialize)]
                 struct A {
