@@ -1191,7 +1191,7 @@
     "mapName": "Dai un nome alla mappa",
     "mapNaming": "Assegnazione nomi…",
     "mapProvisional": "Questi nomi vengono dalle entità stesse.",
-    "mapHint": "Apri un campo, poi un grappolo, poi una categoria, poi le entità e i loro fatti.",
+    "mapHint": "Ogni campo è un documento sorgente. Aprilo, poi un grappolo, una categoria e le entità con i fatti.",
     "openProject": "Apri un progetto per vedere il grafo",
     "buildingGraph": "Costruzione del grafo...",
     "retry": "Riprova",

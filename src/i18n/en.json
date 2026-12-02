@@ -1191,7 +1191,7 @@
     "mapName": "Name the map",
     "mapNaming": "Naming…",
     "mapProvisional": "These names are taken from the entities themselves.",
-    "mapHint": "Open a field, then a cluster, then a category, then the entities and their facts.",
+    "mapHint": "Each area is one source document. Open it, then a group inside it, then a kind of entity, then the entities and their facts.",
     "openProject": "Open a project to view the graph",
     "buildingGraph": "Building graph...",
     "retry": "Retry",
