@@ -7,7 +7,7 @@ from typing import Any
 
 from llmwiki.client import MemoryClient
 from llmwiki.prompt import evidence_prompt, format_memory_prompt
-from llmwiki.types import ChatTurn, MemoryEvent
+from llmwiki.types import ChatTurn, Memory, MemoryEvent
 
 
 def message_text(message: Any) -> str:
@@ -51,8 +51,8 @@ def chat_turn(
     text = user_input.strip()
     if not text:
         raise ValueError("user_input is required")
-    found = client.search(text, user_id=user_id, agent_id=agent_id, run_id=run_id, project_id=project_id)
-    system = format_memory_prompt(found.memories)
+    memories = recall_memories(client, text, user_id=user_id, agent_id=agent_id, run_id=run_id, project_id=project_id)
+    system = format_memory_prompt(memories)
     reply = generate(text, system)
     events: list[MemoryEvent] = []
     if capture:
@@ -67,7 +67,32 @@ def chat_turn(
             project_id=project_id,
         )
         events = saved.results
-    return ChatTurn(reply=reply, system=system, memories=found.memories, events=events)
+    return ChatTurn(reply=reply, system=system, memories=memories, events=events)
+
+
+STANDING_KINDS = frozenset({"preference", "correction", "procedure"})
+
+
+def recall_memories(
+    client: MemoryClient,
+    query: str,
+    *,
+    user_id: str = "",
+    agent_id: str = "",
+    run_id: str = "",
+    project_id: str | None = None,
+    standing_limit: int = 10,
+    top_k: int | None = None,
+) -> list[Memory]:
+    """Standing preferences and corrections, then memories related to ``query``.
+
+    A preference such as "answer in three bullets" rarely matches the words of
+    the next question, so search alone drops it.
+    """
+    scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id, "project_id": project_id}
+    standing = [memory for memory in client.list(limit=50, **scope) if memory.kind in STANDING_KINDS][:standing_limit]
+    related = client.search(query, top_k=top_k, **scope).memories if query.strip() else []
+    return list({memory.id: memory for memory in standing + related}.values())
 
 
 def gather_evidence(

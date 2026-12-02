@@ -4,9 +4,34 @@ from __future__ import annotations
 
 from typing import Any
 
+from llmwiki.agent import AgentMemory
 from llmwiki.client import MemoryClient
 from llmwiki.integrations.langchain import retrieve_context, save_interaction
 from llmwiki.tools import save_memory_text, search_graph_text, search_memory_text, search_sources_text
+
+
+def crewai_agent_tools(agent: AgentMemory) -> list[Any]:
+    """CrewAI tools for ``AgentMemory``. Put ``agent.recall_prompt(task)`` in the task description."""
+    try:
+        from crewai.tools import BaseTool
+    except ImportError as exc:
+        raise ImportError("Install crewai to use llmwiki CrewAI tools") from exc
+    from pydantic import PrivateAttr
+
+    from llmwiki.integrations._schema import args_model, runner
+
+    class AgentMemoryTool(BaseTool):
+        _call: Any = PrivateAttr()
+
+        def _run(self, **kwargs: Any) -> str:
+            return self._call(**kwargs)
+
+    tools = []
+    for spec in agent.tools():
+        tool = AgentMemoryTool(name=spec.name, description=spec.description, args_schema=args_model(spec))
+        tool._call = runner(spec)
+        tools.append(tool)
+    return tools
 
 
 def user_context(client: MemoryClient, user_id: str, query: str, *, agent_id: str = "", run_id: str = "", project_id: str | None = None) -> str:

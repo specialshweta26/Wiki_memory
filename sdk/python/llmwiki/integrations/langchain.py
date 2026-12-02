@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from llmwiki.agent import AgentMemory
 from llmwiki.client import MemoryClient
 from llmwiki.tools import save_memory_text, search_graph_text, search_memory_text, search_sources_text, search_wiki_text
 from llmwiki.types import AddResult
@@ -85,6 +86,21 @@ def langchain_memory_tools(
         return search_graph_text(client, query, scope)
 
     return [search_memory, save_memory, search_sources, search_wiki, search_knowledge_graph]
+
+
+def langchain_agent_tools(agent: AgentMemory) -> list[Any]:
+    """LangChain tools for ``AgentMemory``: memory search/save/correct/forget, plus document,
+    knowledge-graph, and wiki search when the agent has organizational knowledge."""
+    try:
+        from langchain_core.tools import StructuredTool
+    except ImportError as exc:
+        raise ImportError("Install langchain-core to use llmwiki LangChain tools") from exc
+    from llmwiki.integrations._schema import args_model, runner
+
+    return [
+        StructuredTool.from_function(func=runner(spec), name=spec.name, description=spec.description, args_schema=args_model(spec))
+        for spec in agent.tools()
+    ]
 
 
 def _scope(user_id: str, agent_id: str, run_id: str, project_id: str | None) -> dict[str, str]:

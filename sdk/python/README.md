@@ -29,6 +29,38 @@ reply = chat_turn(client, "How should I cite sources?", generate, user_id="asha"
 
 A hosted key stores memories for the account that owns the key. `user_id` is honored on the desktop and on a self-hosted server.
 
+## Any agent: `AgentMemory`
+
+One object gives an agent both memories: what this user told it (`memory`), and an organization project it may cite (`knowledge`, optional). They can be different projects.
+
+```python
+from llmwiki import AgentMemory, MemoryClient
+
+agent = AgentMemory(
+    MemoryClient(project_id="prj_personal"),       # the user's memory
+    MemoryClient(project_id="prj_company_docs"),   # organizational knowledge, or None
+    user_id="asha", agent_id="support-bot",
+    knowledge_name="the policy manuals",           # used in tool descriptions
+    descriptions={"search_sources": "Search the HR policy manuals."},  # optional overrides
+)
+
+system = agent.instructions() + "\n\n" + agent.recall_prompt(user_input)  # before the model
+...
+agent.capture(user_input, reply)                                         # after the final reply
+```
+
+Tools: `search_memory`, `ask_memory` (multi-session and date questions, the same answer step LoCoMo was measured on), `save_memory` (with a kind), `correct_memory`, `forget_memory`, and with knowledge `search_sources`, `search_knowledge_graph`, `search_wiki`. Recall always includes standing preferences and corrections, not only memories that match the question. Tool errors come back as text, and correct/forget refuse ids that belong to another user or agent.
+
+| Framework | Tools |
+|---|---|
+| LangChain / LangGraph | `langchain_agent_tools(agent)`; LangGraph also `recall_node(agent)` and `capture_node(agent)` |
+| OpenAI Agents SDK | `openai_agent_tools(agent)` |
+| CrewAI | `crewai_agent_tools(agent)` |
+| Raw OpenAI / Anthropic clients | `agent.openai_functions()` or `agent.anthropic_tools()`, then `agent.call_tool(name, arguments)` |
+| No tool calling | `agent.turn(user_input, generate)` |
+
+[`examples/tutor_agent_langgraph.py`](examples/tutor_agent_langgraph.py) is a complete LangGraph agent built this way.
+
 ## LangChain
 
 ```python
@@ -53,6 +85,14 @@ def chatbot(state):
 ```
 
 `llm(system, messages)` returns a string or any object with `content`. State carries `messages` and `user_id` (or `mem0_user_id`), plus optional `agent_id`, `run_id`, and `project_id`.
+
+To run the tutor example:
+
+```bash
+pip install -e "sdk/python[langgraph]" langchain-openai
+OPENAI_API_KEY=... LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080 LLM_WIKI_API_TOKEN=lwk_... \
+LLM_WIKI_ORG_PROJECT_ID=prj_... python sdk/python/examples/tutor_agent_langgraph.py --user asha
+```
 
 ## CrewAI
 

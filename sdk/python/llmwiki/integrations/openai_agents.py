@@ -8,8 +8,34 @@ from __future__ import annotations
 
 from typing import Any
 
+from llmwiki.agent import AgentMemory
 from llmwiki.client import MemoryClient
 from llmwiki.tools import save_memory_text, search_graph_text, search_memory_text, search_sources_text, search_wiki_text
+
+
+def openai_agent_tools(agent: AgentMemory) -> list[Any]:
+    """OpenAI Agents SDK function tools for ``AgentMemory``."""
+    try:
+        from agents import FunctionTool
+    except ImportError as exc:
+        raise ImportError("Install openai-agents to use llmwiki OpenAI Agents tools") from exc
+
+    def make(name: str):
+        async def invoke(_ctx: Any, arguments: str) -> str:
+            return agent.call_tool(name, arguments)
+
+        return invoke
+
+    return [
+        FunctionTool(
+            name=spec.name,
+            description=spec.description,
+            params_json_schema=spec.parameters,
+            on_invoke_tool=make(spec.name),
+            strict_json_schema=False,
+        )
+        for spec in agent.tools()
+    ]
 
 
 def openai_memory_tools(

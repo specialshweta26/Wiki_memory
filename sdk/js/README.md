@@ -29,6 +29,29 @@ const { reply, system } = await chatTurn(
 
 A token starting with `lwk_` calls `/api/v1/agent`. Any other token calls `/api/v1`. A hosted key stores memories for the key owner. `userId` is honored on the desktop and on a self-hosted server.
 
+## Any agent: `AgentMemory`
+
+One object gives an agent both memories: what this user told it (`memory`), and an organization project it may cite (`knowledge`, optional).
+
+```ts
+import { AgentMemory, MemoryClient } from "llm-wiki-client"
+
+const agent = new AgentMemory({
+  memory: new MemoryClient({ projectId: "prj_personal" }),
+  knowledge: new MemoryClient({ projectId: "prj_company_docs" }),
+  userId: "asha",
+  agentId: "support-bot",
+  knowledgeName: "the policy manuals",
+})
+
+const system = `${agent.instructions()}\n\n${await agent.recallPrompt(userInput)}`
+// OpenAI: tools: agent.openaiFunctions()   Anthropic: tools: agent.anthropicTools()
+const output = await agent.callTool(call.name, call.arguments) // raw JSON string is fine
+await agent.capture(userInput, reply)
+```
+
+The tools are `search_memory`, `ask_memory`, `save_memory`, `correct_memory`, `forget_memory`, and with knowledge `search_sources`, `search_knowledge_graph`, `search_wiki`. Recall always includes standing preferences and corrections. For Mastra, `createMastraAgentTools(agent)` from `llm-wiki-client/mastra` returns the same tools keyed by name.
+
 ## Standalone retrieve and add
 
 ```ts

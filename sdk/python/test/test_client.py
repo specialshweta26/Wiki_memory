@@ -192,17 +192,22 @@ class ClientTests(unittest.TestCase):
     def test_chat_turn_searches_then_saves_and_skips_save_when_generate_fails(self):
         script = Script(
             [
+                (200, {"ok": True, "memories": [memory(id=8, content="Answer in three bullets")]}),
                 (200, {"ok": True, "projectId": "p", "memories": [memory()], "messages": []}),
                 (200, {"ok": True, "projectId": "p", "results": [{"id": 9, "memory": "kept", "event": "ADD"}]}),
+                (200, {"ok": True, "memories": []}),
                 (200, {"ok": True, "projectId": "p", "memories": [], "messages": []}),
             ]
         )
         client = MemoryClient(transport=script)
         turn = chat_turn(client, "how should I cite?", lambda text, system: f"answer:{text}", user_id="asha")
         self.assertIn("fallible context", turn.system)
+        self.assertIn("three bullets", turn.system, "a standing preference is recalled even when the question does not match it")
+        self.assertEqual([m.id for m in turn.memories], [8, 7])
         self.assertEqual(turn.reply, "answer:how should I cite?")
         self.assertEqual(turn.events[0].id, 9)
-        saved = json.loads(script.calls[1].body)
+        self.assertEqual(script.calls[0].method, "GET")
+        saved = json.loads(script.calls[2].body)
         self.assertEqual(saved["messages"][1]["content"], turn.reply)
 
         def fail(_text, _system):
@@ -210,7 +215,7 @@ class ClientTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             chat_turn(client, "again", fail, user_id="asha")
-        self.assertEqual(len(script.calls), 3)
+        self.assertEqual(len(script.calls), 5)
 
     def test_prompt_tools_and_langgraph_node(self):
         self.assertEqual(format_memory_prompt([]), "")
@@ -225,6 +230,7 @@ class ClientTests(unittest.TestCase):
                 (200, {"ok": True, "results": [{"title": "Atlas", "path": "raw/a.pdf", "snippet": "quoted"}]}),
                 (200, {"ok": True, "results": []}),
                 (200, {"ok": True, "entities": [], "facts": [], "note": "This project has no knowledge graph yet. Build it first."}),
+                (200, {"ok": True, "memories": []}),
                 (200, {"ok": True, "memories": [memory()], "messages": []}),
                 (200, {"ok": True, "projectId": "p", "results": [{"id": 2, "memory": "trip", "event": "ADD"}]}),
             ]

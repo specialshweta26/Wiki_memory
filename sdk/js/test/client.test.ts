@@ -169,20 +169,24 @@ test("api errors preserve status and a non-JSON body fails", async () => {
 
 test("chatTurn searches, generates, then saves, and does not save when generate fails", async () => {
   const transport = script([
+    { status: 200, body: { ok: true, memories: [{ ...memory("Answer in three bullets"), id: 8 }] } },
     { status: 200, body: { ok: true, projectId: "p", memories: [memory()], messages: [] } },
     { status: 200, body: { ok: true, projectId: "p", results: [{ id: 9, memory: "kept", event: "ADD" }] } },
+    { status: 200, body: { ok: true, memories: [] } },
     { status: 200, body: { ok: true, projectId: "p", memories: [], messages: [] } },
   ])
   const client = new MemoryClient({ fetch: transport.fetchImpl })
   const turn = await chatTurn(client, "how should I cite?", ({ prompt }) => `answer:${prompt}`, { userId: "asha" })
   assert.match(turn.system, /fallible context/)
+  assert.match(turn.system, /three bullets/, "a standing preference is recalled even when the question does not match it")
+  assert.deepEqual(turn.memories.map((m) => m.id), [8, 7])
   assert.equal(turn.reply, "answer:how should I cite?")
   assert.equal(turn.events[0].id, 9)
   await assert.rejects(
     () => chatTurn(client, "again", () => { throw new Error("model down") }, { userId: "asha" }),
     /model down/,
   )
-  assert.equal(transport.calls.length, 3)
+  assert.equal(transport.calls.length, 5)
 })
 
 test("tool text and evidence gathering", async () => {
