@@ -1348,29 +1348,90 @@ pub struct GraphEvidence {
     pub chunks: Vec<(String, i32, f64)>,
 }
 
-/// Entities named in a query: whole-name matches on a spelling-tolerant
-/// key (longest first), else a word search over names.
-pub(crate) async fn link_entities(client: &Client, key: &str, query: &str, viewer: &str) -> Result<Vec<(i64, String)>, String> {
-    // Whole-name matching on a spelling-tolerant key (see `phonetic_key`),
-    // longest names first.
+/// Everyday words that a short name or alias must never link through
+/// ("Off" is a brake setting, "US" a country, "can" in a question is not Canada).
+const LINK_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "of", "off", "in", "on", "to", "at", "by", "as", "or", "and", "for", "is", "it", "its", "be", "we", "he",
+    "she", "do", "so", "no", "up", "if", "me", "my", "us", "am", "are", "was", "his", "her", "him", "one", "two", "not", "but",
+    "can", "had", "has", "who", "how", "why", "new", "low", "high", "see", "use", "set", "may", "all", "any", "our", "out",
+    "get", "got", "did", "per", "via", "own", "men", "man", "air", "car", "map", "fee", "pin", "jan", "key", "age", "war",
+];
+
+/// Names this short are acronyms or codes; they link only when the question
+/// writes them in capitals ("USA", "MSA", "GA4"), never through spelling tolerance.
+const SHORT_LINK_KEY: usize = 3;
+
+/// One entity found by the whole-name query, with every key it can match on.
+struct LinkCandidate {
+    id: i64,
+    name: String,
+    keys: Vec<String>,
+    mentions: i32,
+}
+
+/// Keep the candidates whose matching name or alias is specific enough, and
+/// rank them by the length of the text that actually matched, so a short
+/// alias cannot inherit the weight of a long canonical name.
+fn pick_linked(query: &str, candidates: Vec<LinkCandidate>) -> Vec<(i64, String)> {
     let padded = format!(" {} ", phonetic_key(&canonical_key(query)));
-    let mut linked: Vec<(i64, String)> = client
+    let capitals: BTreeSet<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase))
+        .map(|word| word.to_lowercase())
+        .collect();
+    let mut scored: Vec<(usize, i32, i64, String)> = Vec::new();
+    for candidate in candidates {
+        let best = candidate
+            .keys
+            .iter()
+            .filter(|key| {
+                let phonetic = phonetic_key(key);
+                if !padded.contains(&format!(" {phonetic} ")) {
+                    return false;
+                }
+                if LINK_STOPWORDS.contains(&key.as_str()) || LINK_STOPWORDS.contains(&phonetic.as_str()) {
+                    return false;
+                }
+                let letters = key.chars().filter(|c| !c.is_whitespace()).count();
+                letters > SHORT_LINK_KEY || (letters >= 2 && capitals.contains(key.as_str()))
+            })
+            .map(|key| key.chars().count())
+            .max();
+        if let Some(length) = best {
+            scored.push((length, candidate.mentions, candidate.id, candidate.name));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().take(MAX_LINKED_ENTITIES as usize).map(|(_, _, id, name)| (id, name)).collect()
+}
+
+/// Entities named in a query: whole-name matches on a spelling-tolerant
+/// key (see `pick_linked` for which matches count), else a word search over names.
+pub(crate) async fn link_entities(client: &Client, key: &str, query: &str, viewer: &str) -> Result<Vec<(i64, String)>, String> {
+    let padded = format!(" {} ", phonetic_key(&canonical_key(query)));
+    let candidates: Vec<LinkCandidate> = client
         .query(
             &format!(
-                "SELECT id, name FROM llmwiki_kg_entities WHERE project_key = $1 AND (cardinality(acl) = 0 OR $4 = ANY(acl)) AND ( \
+                "SELECT id, name, canonical_key, alias_keys, mention_count FROM llmwiki_kg_entities \
+                 WHERE project_key = $1 AND (cardinality(acl) = 0 OR $3 = ANY(acl)) AND ( \
                    position(' ' || {} || ' ' IN $2) > 0 OR \
                    EXISTS (SELECT 1 FROM unnest(alias_keys) a WHERE position(' ' || {} || ' ' IN $2) > 0)) \
-                 ORDER BY length(canonical_key) DESC, mention_count DESC LIMIT $3",
+                 ORDER BY mention_count DESC LIMIT 64",
                 sql_phonetic("canonical_key"),
                 sql_phonetic("a")
             ),
-            &[&key, &padded, &MAX_LINKED_ENTITIES, &viewer],
+            &[&key, &padded, &viewer],
         )
         .await
         .map_err(|err| format!("entity linking failed: {err}"))?
         .into_iter()
-        .map(|row| (row.get(0), row.get(1)))
+        .map(|row| {
+            let mut keys: Vec<String> = row.get(3);
+            keys.push(row.get(2));
+            LinkCandidate { id: row.get(0), name: row.get(1), keys, mentions: row.get(4) }
+        })
         .collect();
+    let mut linked = pick_linked(query, candidates);
     let full_tsquery = graph_tsquery(query, &BTreeSet::new());
     // Word search over entity names only when no whole name matched, so a
     // numeral such as "II" cannot pull in every king with that number.
@@ -2750,6 +2811,38 @@ mod tests {
         assert!(!graph_tsquery("Who did Pulakesin II defeat?", &none).unwrap().contains("ii"));
         assert!(is_roman_numeral("iii") && is_roman_numeral("xiv") && is_roman_numeral("ii"));
         assert!(!is_roman_numeral("mild") && !is_roman_numeral("civil") && !is_roman_numeral("iiii") && !is_roman_numeral("lid"));
+    }
+
+    #[test]
+    fn everyday_words_and_short_aliases_do_not_link_entities() {
+        let candidate = |id: i64, name: &str, aliases: &[&str], mentions: i32| LinkCandidate {
+            id,
+            name: name.to_string(),
+            keys: aliases.iter().map(|alias| canonical_key(alias)).chain([canonical_key(name)]).collect(),
+            mentions,
+        };
+        let candidates = || {
+            vec![
+                candidate(2255, "Off regenerative brake setting", &["OFF setting", "Off"], 2),
+                candidate(237, "Ashoka", &[], 22),
+                candidate(567, "dharma", &[], 3),
+                candidate(674, "Dhamma", &[], 1),
+                candidate(9, "Canada", &["CAN"], 5),
+                candidate(10, "USA", &["US"], 9),
+                candidate(11, "Master Service Agreement", &["MSA"], 9),
+                candidate(12, "P (Park)", &["P"], 4),
+                candidate(13, "Pulakesin II", &["Pulakeshin II"], 30),
+            ]
+        };
+        let names = |query: &str| pick_linked(query, candidates()).into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+
+        // "of" must not reach the brake setting through its alias "Off", and
+        // the longest canonical name must not take the first (boosted) place.
+        assert_eq!(names("Ashoka conquest of dharma meaning dhamma-vijaya"), ["Ashoka", "dharma", "Dhamma"]);
+        assert!(names("Can you tell us about the king, p. 141?").is_empty());
+        // Acronyms still link when written as acronyms.
+        assert_eq!(names("What does the MSA say about fees in the USA?"), ["USA", "Master Service Agreement"]);
+        assert_eq!(names("Who did Pulakeshin II defeat?"), ["Pulakesin II"]);
     }
 
     #[test]
