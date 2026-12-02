@@ -1,0 +1,668 @@
+diff --git a/benchmarks/common/backends.py b/benchmarks/common/backends.py
+new file mode 100644
+index 0000000..51c01ad
+--- /dev/null
++++ b/benchmarks/common/backends.py
+@@ -0,0 +1,335 @@
++"""
++Extra memory backends for the benchmark harness
++================================================
++
++Each client exposes the same async interface as ``Mem0Client`` so the
++LOCOMO runner can drive any of them unchanged:
++
++    await client.add(messages, user_id, timestamp=...)
++    await client.search(query, user_id, top_k=...)
++    await client.finalize(user_id)      # after a conversation is ingested
++    await client.delete_user(user_id)
++
++Search results are dicts with ``memory``, ``score``, ``id`` and ``created_at``
++(ISO date of the session the item came from), matching what
++``format_search_results`` and the answer prompt expect.
++
++Backends
++--------
++Every backend receives exactly the harness's add calls (``--chunk-size``
++messages each); nothing is re-batched here.
++
++- ``wiki``:   LLM Wiki (Wiki_memory) web app server, agent API
++              (``/api/v1/agent/projects/{id}/memories``). Search returns
++              extracted memories and the stored messages, merged by score.
++- ``cognee``: Cognee library, in process. Each add call becomes one
++              document; ``finalize`` runs ``cognify`` once per conversation.
++              Search returns Cognee's GRAPH_COMPLETION context (only_context)
++              followed by the top CHUNKS, so the harness's answerer writes the
++              answer for every system.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import re
++from collections import defaultdict
++from datetime import datetime, timezone
++from typing import Any
++
++import aiohttp
++
++logger = logging.getLogger(__name__)
++
++
++def _iso(epoch: int | None) -> str:
++    if epoch is None:
++        return ""
++    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
++
++
++class _Base:
++    async def close(self) -> None:  # pragma: no cover - trivial
++        pass
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *exc: Any) -> None:
++        await self.close()
++
++    async def get_user_profile(self, user_id: str) -> dict | None:
++        return None
++
++
++# =============================================================================
++# LLM Wiki (web app server)
++# =============================================================================
++
++
++class WikiMemoryClient(_Base):
++    """LLM Wiki web app server through its agent API (``lwk_`` key)."""
++
++    def __init__(
++        self,
++        host: str | None = None,
++        token: str | None = None,
++        project_id: str | None = None,
++        batch: int | None = None,
++        max_retries: int = 6,
++        timeout: float = 600.0,
++    ):
++        self.host = (host or os.getenv("LLM_WIKI_API_BASE_URL", "http://127.0.0.1:8080")).rstrip("/")
++        self.token = token or os.environ["LLM_WIKI_API_TOKEN"]
++        self.project = project_id or os.getenv("LLM_WIKI_PROJECT_ID", "current")
++        self.max_retries = max_retries
++        self.timeout = aiohttp.ClientTimeout(total=timeout)
++        self._session: aiohttp.ClientSession | None = None
++        # user_id -> (timestamp, pending messages); session id -> epoch
++        self._pending: dict[str, tuple[int | None, list[dict]]] = {}
++        self._session_epoch: dict[str, int | None] = {}
++
++    @property
++    def _base(self) -> str:
++        return f"{self.host}/api/v1/agent/projects/{self.project}"
++
++    async def _http(self) -> aiohttp.ClientSession:
++        if self._session is None or self._session.closed:
++            self._session = aiohttp.ClientSession(
++                headers={"authorization": f"Bearer {self.token}", "content-type": "application/json"},
++                timeout=self.timeout,
++                connector=aiohttp.TCPConnector(limit=0),
++            )
++        return self._session
++
++    async def close(self) -> None:
++        if self._session and not self._session.closed:
++            await self._session.close()
++
++    async def _call(self, method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict | None:
++        session = await self._http()
++        for attempt in range(self.max_retries):
++            try:
++                async with session.request(method, self._base + path, json=body, params=params) as resp:
++                    if resp.status >= 500:
++                        text = await resp.text()
++                        raise RuntimeError(f"HTTP {resp.status}: {text[:200]}")
++                    if resp.status >= 400:
++                        logger.error("WIKI %s %s -> %d %s", method, path, resp.status, (await resp.text())[:300])
++                        return None
++                    return await resp.json()
++            except Exception as exc:  # noqa: BLE001 - retry dropped model calls
++                logger.warning("WIKI %s %s attempt %d/%d failed: %s", method, path, attempt + 1, self.max_retries, str(exc)[:200])
++                if attempt < self.max_retries - 1:
++                    await asyncio.sleep(min(60, 5 * 2**attempt))
++        return None
++
++    @staticmethod
++    def _session_id(user_id: str, timestamp: int | None) -> str:
++        return f"{user_id}-s{timestamp or 0}"
++
++    async def _flush(self, user_id: str) -> dict | None:
++        timestamp, messages = self._pending.pop(user_id, (None, []))
++        if not messages:
++            return {"results": []}
++        session_id = self._session_id(user_id, timestamp)
++        self._session_epoch[session_id] = timestamp
++        # LOCOMO turns carry "Speaker: text"; the app stores the speaker as role.
++        wire = []
++        for m in messages:
++            content = m["content"]
++            speaker = m.get("role", "user")
++            match = re.match(r"^(?:\[[^\]]*\]\s*)?([^:\[\]]{1,40}):\s", content)
++            if match:
++                speaker = match.group(1).strip()
++            wire.append({"role": speaker, "content": content})
++        data = await self._call(
++            "POST", "/memories",
++            {"messages": wire, "infer": True, "runId": user_id, "sessionId": session_id},
++        )
++        return None if data is None else {"results": data.get("results") or []}
++
++    async def add(self, messages: list[dict], user_id: str, observation_date: str | None = None,
++                  timestamp: int | None = None, **_: Any) -> dict | None:
++        """One harness add call is one memory call, as for every backend."""
++        self._pending[user_id] = (timestamp, list(messages))
++        return await self._flush(user_id)
++
++    async def finalize(self, user_id: str) -> bool:
++        return True
++
++    async def search(self, query: str, user_id: str, top_k: int = 20, **_: Any) -> list[dict]:
++        data = await self._call(
++            "POST", "/memories/search",
++            {"query": query, "runId": user_id, "limit": max(1, min(top_k, 100))},
++        )
++        if not data:
++            return []
++        out: list[dict] = []
++        for m in data.get("memories") or []:
++            out.append({
++                "memory": m.get("content", ""),
++                "score": m.get("score") or 0.0,
++                "id": f"mem-{m.get('id')}",
++                "created_at": _iso(self._session_epoch.get(m.get("sessionId", ""))) or m.get("createdAt", ""),
++            })
++        for m in data.get("messages") or []:
++            text = m.get("content", "")
++            if m.get("context"):
++                text = f"{text}\n  (in reply to: {m['context'][:200]})"
++            out.append({
++                "memory": text,
++                "score": m.get("score") or 0.0,
++                "id": f"msg-{m.get('id')}",
++                "created_at": _iso(self._session_epoch.get(m.get("sessionId", ""))),
++            })
++        out.sort(key=lambda r: r["score"], reverse=True)
++        return out[:top_k]
++
++    async def delete_user(self, user_id: str) -> bool:
++        return (await self._call("DELETE", "/memories", params={"runId": user_id})) is not None
++
++
++# =============================================================================
++# Cognee (library, in process)
++# =============================================================================
++
++
++_LOCOMO_DATE = re.compile(r"\[(\d{1,2}:\d{2} [ap]m on \d{1,2} \w+, \d{4})\]")
++
++
++def _date_in(text: str) -> str:
++    match = _LOCOMO_DATE.search(text or "")
++    if not match:
++        return ""
++    for fmt in ("%I:%M %p on %d %B, %Y", "%I:%M %p on %d %b, %Y"):
++        try:
++            return datetime.strptime(match.group(1), fmt).replace(tzinfo=timezone.utc).isoformat()
++        except ValueError:
++            continue
++    return ""
++
++
++def _text(obj: Any) -> str:
++    if obj is None:
++        return ""
++    if isinstance(obj, str):
++        return obj
++    if isinstance(obj, dict):
++        for key in ("text", "content", "search_result", "context"):
++            if obj.get(key):
++                return _text(obj[key])
++        return str(obj)
++    if isinstance(obj, list):
++        return "\n".join(_text(x) for x in obj)
++    for attr in ("search_result", "text", "content"):
++        value = getattr(obj, attr, None)
++        if value is not None:
++            return _text(value)
++    return str(obj)
++
++
++class CogneeClient(_Base):
++    """Cognee: one dataset per conversation, one document per session."""
++
++    def __init__(self, cognify_parallel: int | None = None, mode: str | None = None):
++        import cognee  # noqa: F401 - fail early if missing
++        from cognee import SearchType
++
++        self._cognee = cognee
++        self._mode = getattr(SearchType, mode or os.getenv("COGNEE_CONTEXT_MODE", "GRAPH_COMPLETION"))
++        self._chunks = SearchType.CHUNKS
++        self._docs: dict[str, dict[int, tuple[int | None, list[str]]]] = defaultdict(dict)
++        self._cognify_sem = asyncio.Semaphore(cognify_parallel or int(os.getenv("COGNEE_PARALLEL", "3")))
++        self._setup_lock = asyncio.Lock()
++        self._ready = False
++
++    @staticmethod
++    def _dataset(user_id: str) -> str:
++        return re.sub(r"[^A-Za-z0-9_]", "_", user_id)
++
++    async def add(self, messages: list[dict], user_id: str, observation_date: str | None = None,
++                  timestamp: int | None = None, **_: Any) -> dict | None:
++        # One harness add call becomes one document, so Cognee receives the
++        # same units as the other backends; cognify runs once at finalize.
++        self._docs[user_id][len(self._docs[user_id])] = (timestamp, [m["content"] for m in messages])
++        return {"results": []}
++
++    async def finalize(self, user_id: str) -> bool:
++        sessions = self._docs.pop(user_id, {})
++        docs = ["\n".join(lines) for _, (_, lines) in sorted(sessions.items()) if lines]
++        if not docs:
++            return True
++        name = self._dataset(user_id)
++        # The first load creates Cognee's default user and stores; serialise it.
++        async with self._setup_lock:
++            first = not self._ready
++            if first:
++                await self._ingest(name, docs)
++                self._ready = True
++                return True
++        await self._ingest(name, docs)
++        return True
++
++    async def _ingest(self, name: str, docs: list[str]) -> None:
++        async with self._cognify_sem:
++            for attempt in range(3):
++                try:
++                    await self._cognee.add(docs, dataset_name=name)
++                    await self._cognee.cognify(datasets=[name])
++                    logger.info("Cognee: cognified %s (%d sessions)", name, len(docs))
++                    return
++                except Exception as exc:  # noqa: BLE001
++                    logger.warning("Cognee ingest %s attempt %d failed: %s", name, attempt + 1, str(exc)[:300])
++                    if attempt == 2:
++                        raise
++                    await asyncio.sleep(10 * (attempt + 1))
++
++    async def _search(self, query: str, name: str, query_type, **kw) -> list:
++        for attempt in range(4):
++            try:
++                return await self._cognee.search(query, query_type=query_type, datasets=[name], **kw)
++            except Exception as exc:  # noqa: BLE001
++                logger.warning("Cognee search attempt %d failed: %s", attempt + 1, str(exc)[:200])
++                await asyncio.sleep(5 * (attempt + 1))
++        return []
++
++    async def search(self, query: str, user_id: str, top_k: int = 20, **_: Any) -> list[dict]:
++        name = self._dataset(user_id)
++        context, chunks = await asyncio.gather(
++            self._search(query, name, self._mode, only_context=True,
++                         top_k=int(os.getenv("COGNEE_GRAPH_TOP_K", "10"))),
++            self._search(query, name, self._chunks, top_k=top_k),
++        )
++        out: list[dict] = []
++        ctx_text = _text(context).strip()
++        if ctx_text:
++            out.append({"memory": ctx_text, "score": 2.0, "id": "graph-context", "created_at": ""})
++        chunk_items = chunks if isinstance(chunks, list) else [chunks]
++        flat: list[Any] = []
++        for item in chunk_items:
++            inner = getattr(item, "search_result", None)
++            if inner is None and isinstance(item, dict):
++                inner = item.get("search_result")
++            flat.extend(inner if isinstance(inner, list) else [inner if inner is not None else item])
++        for rank, chunk in enumerate(flat):
++            text = _text(chunk).strip()
++            if not text:
++                continue
++            out.append({
++                "memory": text,
++                "score": 1.0 - rank / max(1, len(flat)),
++                "id": f"chunk-{rank}",
++                "created_at": _date_in(text),
++            })
++        return out[:top_k]
++
++    async def delete_user(self, user_id: str) -> bool:
++        try:
++            await self._cognee.datasets.delete_dataset(self._dataset(user_id))  # type: ignore[attr-defined]
++            return True
++        except Exception as exc:  # noqa: BLE001
++            logger.warning("Cognee delete %s failed: %s", user_id, exc)
++            return False
+diff --git a/benchmarks/common/mem0_client.py b/benchmarks/common/mem0_client.py
+index 05be44c..c3dc1e7 100644
+--- a/benchmarks/common/mem0_client.py
++++ b/benchmarks/common/mem0_client.py
+@@ -152,6 +152,10 @@ class Mem0Client:
+             payload["custom_instructions"] = custom_instructions
+         if metadata:
+             payload["metadata"] = metadata
++        # Mem0 OSS rejects a timestamp; keep the session time in metadata so
++        # search can report when a memory was said (as the cloud API does).
++        if "timestamp" in payload:
++            payload["metadata"] = {**payload.get("metadata", {}), "session_ts": payload["timestamp"]}
+ 
+         for attempt in range(self.max_retries):
+             try:
+@@ -290,6 +294,9 @@ class Mem0Client:
+                         entry["created_at"] = r["created_at"]
+                     if r.get("updated_at"):
+                         entry["updated_at"] = r["updated_at"]
++                    session_ts = (r.get("metadata") or {}).get("session_ts")
++                    if session_ts is not None:
++                        entry["created_at"] = datetime.fromtimestamp(int(session_ts), tz=timezone.utc).isoformat()
+                     # Map score_breakdown → score_debug for consistency
+                     breakdown = r.get("score_breakdown") or r.get("score_debug")
+                     if breakdown:
+diff --git a/benchmarks/locomo/run.py b/benchmarks/locomo/run.py
+index 8e4bdb9..d0c1224 100644
+--- a/benchmarks/locomo/run.py
++++ b/benchmarks/locomo/run.py
+@@ -85,7 +85,28 @@ load_dotenv(override=True)
+ DATASET_URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
+ DEFAULT_DATASET_DIR = "datasets/locomo"
+ DEFAULT_DATASET_FILE = "locomo10.json"
+-CHUNK_SIZE = 1  # turns per ingestion chunk
++CHUNK_SIZE = 1  # turns per ingestion chunk (--chunk-size)
++CONTEXT_CHAR_BUDGET: int | None = None  # answerer context budget (--context-char-budget)
++
++
++def apply_context_budget(items: list[dict]) -> list[dict]:
++    """Keep a system's best-ranked items until the shared character budget is
++    used; the item that crosses the budget is cut to fit. Every backend then
++    gives the answerer the same amount of text."""
++    if not CONTEXT_CHAR_BUDGET:
++        return items
++    out: list[dict] = []
++    left = CONTEXT_CHAR_BUDGET
++    for item in items:
++        text = item.get("memory", "") or ""
++        if left <= 0:
++            break
++        if len(text) > left:
++            out.append({**item, "memory": text[:left]})
++            break
++        out.append(item)
++        left -= len(text)
++    return out
+ 
+ 
+ # ===============================================================================
+@@ -162,8 +183,12 @@ def get_sorted_sessions(conversation: dict) -> list[tuple[str, str, list[dict]]]
+     return paired
+ 
+ 
+-def session_to_chunks(turns: list[dict], speaker_a: str, speaker_b: str) -> list[list[dict]]:
+-    """Convert turns to message chunks for ingestion."""
++def session_to_chunks(turns: list[dict], speaker_a: str, speaker_b: str, date_str: str = "") -> list[list[dict]]:
++    """Convert turns to message chunks for ingestion.
++
++    With ``date_str`` each message is prefixed with its session date, so a
++    backend that cannot take a timestamp (Mem0 OSS) still sees when it was said.
++    """
+     messages = []
+     for turn in turns:
+         speaker = turn.get("speaker", "")
+@@ -183,7 +208,8 @@ def session_to_chunks(turns: list[dict], speaker_a: str, speaker_b: str) -> list
+         if not text:
+             continue
+         role = "user" if speaker == speaker_a else "assistant"
+-        messages.append({"role": role, "content": f"{speaker}: {text}"})
++        prefix = f"[{date_str}] " if date_str else ""
++        messages.append({"role": role, "content": f"{prefix}{speaker}: {text}"})
+ 
+     chunks = []
+     for i in range(0, len(messages), CHUNK_SIZE):
+@@ -245,6 +271,7 @@ async def ingest_conversation(
+     output_dir: str,
+     shutdown: GracefulShutdown,
+     debug: bool = True,
++    date_in_content: bool = False,
+ ) -> tuple[bool, str, int]:
+     """Ingest all sessions of a LOCOMO conversation into Mem0.
+ 
+@@ -273,7 +300,10 @@ async def ingest_conversation(
+         logger.info("Resuming conversation %d from %d completed chunks", conv_idx, len(chunks_already_done))
+ 
+     sorted_sessions = get_sorted_sessions(conversation)
+-    total_chunks = sum(len(session_to_chunks(s, speaker_a, speaker_b)) for _, _, s in sorted_sessions)
++    total_chunks = sum(
++        len(session_to_chunks(s, speaker_a, speaker_b, d if date_in_content else ""))
++        for _, d, s in sorted_sessions
++    )
+ 
+     logger.info(
+         "Ingesting conversation %d: %s & %s, %d sessions, %d chunks",
+@@ -300,7 +330,7 @@ async def ingest_conversation(
+     total_failed = 0
+ 
+     for session_key, date_str, turns in sorted_sessions:
+-        chunks = session_to_chunks(turns, speaker_a, speaker_b)
++        chunks = session_to_chunks(turns, speaker_a, speaker_b, date_str if date_in_content else "")
+         if not chunks:
+             continue
+ 
+@@ -365,6 +395,13 @@ async def ingest_conversation(
+             pbar.update(1)
+ 
+     pbar.close()
++    # Backends that batch (Wiki) or build a graph per conversation (Cognee)
++    # finish ingestion here.
++    finalize = getattr(mem0, "finalize", None)
++    if finalize is not None:
++        if not await finalize(user_id):
++            total_failed += 1
++            logger.warning("Finalize failed: conv %d", conv_idx)
+     if debug_file:
+         debug_file.write(f"\nSUMMARY: {total_processed}/{total_chunks} OK, {total_failed} failed\n")
+         debug_file.close()
+@@ -458,7 +495,7 @@ async def process_question(
+         ev_ctx = ev_ctx.strip()
+ 
+     for c in cutoffs:
+-        sliced = formatted[:c]
++        sliced = apply_context_budget(formatted[:c])
+         label = cutoff_label(c)
+ 
+         # Generate answer
+@@ -491,6 +528,7 @@ async def process_question(
+             "score": score,
+             "generated_answer": generated_answer,
+             "memories_evaluated": len(sliced),
++            "context_chars": sum(len(x.get("memory", "") or "") for x in sliced),
+             "reason": raw.get("reasoning", "") if isinstance(raw, dict) else "",
+         }
+ 
+@@ -527,7 +565,7 @@ async def apply_locomo_judge_to_saved_result(
+         ev_ctx = ev_ctx.strip()
+ 
+     for c in cutoffs:
+-        sliced = formatted[:c]
++        sliced = apply_context_budget(formatted[:c])
+         label = cutoff_label(c)
+ 
+         gen_prompt = get_answer_generation_prompt(
+@@ -562,6 +600,7 @@ async def apply_locomo_judge_to_saved_result(
+             "score": score,
+             "generated_answer": generated_answer,
+             "memories_evaluated": len(sliced),
++            "context_chars": sum(len(x.get("memory", "") or "") for x in sliced),
+             "reason": raw.get("reasoning", "") if isinstance(raw, dict) else "",
+         }
+ 
+@@ -709,8 +748,15 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--user-profile", action="store_true", help="Fetch user profiles")
+     parser.add_argument("--max-questions", type=int, default=None, help="Max questions to process (for quick testing)")
+     parser.add_argument("--rpm", type=int, default=200, help="Requests per minute for LLM")
+-    parser.add_argument("--backend", default="oss", choices=["oss", "cloud"],
+-                        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai")
++    parser.add_argument("--backend", default="oss", choices=["oss", "cloud", "wiki", "cognee"],
++                        help="Memory backend: 'oss' Mem0 self-hosted (default), 'cloud' api.mem0.ai, "
++                             "'wiki' LLM Wiki web app server, 'cognee' Cognee library")
++    parser.add_argument("--chunk-size", type=int, default=1,
++                        help="Messages per memory add call (same for every backend)")
++    parser.add_argument("--context-char-budget", type=int, default=None,
++                        help="Characters of retrieved text the answerer sees (same for every backend)")
++    parser.add_argument("--date-in-content", action="store_true",
++                        help="Prefix every ingested message with its session date")
+     parser.add_argument("--mem0-host", default=None,
+                         help="Mem0 server URL (default: http://localhost:8888 for oss, https://api.mem0.ai for cloud)")
+     parser.add_argument("--mem0-api-key", default=None,
+@@ -725,6 +771,9 @@ def parse_args() -> argparse.Namespace:
+ 
+ async def async_main() -> None:
+     args = parse_args()
++    global CHUNK_SIZE, CONTEXT_CHAR_BUDGET
++    CHUNK_SIZE = args.chunk_size
++    CONTEXT_CHAR_BUDGET = args.context_char_budget
+     logger = setup_logging("locomo", debug=args.debug)
+ 
+     cutoffs = parse_cutoffs(args.top_k_cutoffs)
+@@ -740,6 +789,7 @@ async def async_main() -> None:
+     print(f"  Judge: {args.judge_model} ({args.judge_provider or args.provider})")
+     print(f"  Conversations: {args.conversations}")
+     print(f"  Cutoffs: {args.top_k_cutoffs}")
++    print(f"  Messages per add: {CHUNK_SIZE}  Context budget: {CONTEXT_CHAR_BUDGET or 'none'} chars")
+ 
+     # Load dataset
+     if args.dataset_path:
+@@ -815,6 +865,10 @@ async def async_main() -> None:
+                 "judge_model": args.judge_model,
+                 "provider": args.provider,
+                 "top_k": args.top_k,
++                "backend": args.backend,
++                "chunk_size": CHUNK_SIZE,
++                "context_char_budget": CONTEXT_CHAR_BUDGET,
++                "date_in_content": args.date_in_content,
+                 "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
+                 "total_questions": len(all_evaluations),
+                 "categories": categories,
+@@ -828,13 +882,21 @@ async def async_main() -> None:
+         return
+ 
+     # Init Mem0 (not used for --evaluate-only)
+-    backend = os.getenv("MEM0_BACKEND", args.backend)
+-    mem0 = Mem0Client(
+-        mode=backend,
+-        host=args.mem0_host,
+-        api_key=args.mem0_api_key if backend == "cloud" else None,
+-        rpm=args.rpm,
+-    )
++    backend = args.backend
++    if backend == "wiki":
++        from benchmarks.common.backends import WikiMemoryClient
++        mem0 = WikiMemoryClient()
++    elif backend == "cognee":
++        from benchmarks.common.backends import CogneeClient
++        mem0 = CogneeClient()
++    else:
++        mem0 = Mem0Client(
++            mode=backend,
++            host=args.mem0_host,
++            api_key=args.mem0_api_key if backend == "cloud" else None,
++            rpm=args.rpm,
++        )
++    print(f"  Backend: {backend}")
+     shutdown = GracefulShutdown()
+     checkpoint = Checkpoint(output_dir)
+ 
+@@ -872,6 +934,7 @@ async def async_main() -> None:
+             success, user_id, chunks = await ingest_conversation(
+                 conv_idx, entry, mem0, logger, run_id, args.project_name,
+                 output_dir, shutdown, debug=args.debug,
++                date_in_content=args.date_in_content,
+             )
+             if not success:
+                 logger.error("Ingestion failed for conversation %d", conv_idx)
+@@ -961,6 +1024,10 @@ async def async_main() -> None:
+                     "judge_model": args.judge_model,
+                     "provider": args.provider,
+                     "top_k": args.top_k,
++                "backend": args.backend,
++                "chunk_size": CHUNK_SIZE,
++                "context_char_budget": CONTEXT_CHAR_BUDGET,
++                "date_in_content": args.date_in_content,
+                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
+                     "total_questions": len(all_evaluations),
+                     "categories": categories,
+diff --git a/docker/cognee-runner/Dockerfile b/docker/cognee-runner/Dockerfile
+new file mode 100644
+index 0000000..a7a3e4a
+--- /dev/null
++++ b/docker/cognee-runner/Dockerfile
+@@ -0,0 +1,8 @@
++# Runs the LOCOMO harness with the Cognee backend on Linux, where Cognee's
++# default graph store (ladybug) loads. Mount the repo at /work.
++FROM python:3.12-slim
++RUN apt-get update && apt-get install -y --no-install-recommends build-essential libssl3 && rm -rf /var/lib/apt/lists/*
++COPY requirements.txt /tmp/requirements.txt
++RUN pip install --no-cache-dir -r /tmp/requirements.txt cognee==1.6.11
++WORKDIR /work
++ENV PYTHONUNBUFFERED=1
+diff --git a/docker/mem0/main.py b/docker/mem0/main.py
+index 56e3ec1..5a61d14 100644
+--- a/docker/mem0/main.py
++++ b/docker/mem0/main.py
+@@ -178,6 +178,7 @@ class AddRequest(BaseModel):
+     run_id: str | None = None
+     metadata: dict[str, Any] | None = None
+     observation_date: str | None = None
++    timestamp: int | None = None
+     custom_instructions: str | None = None
+ 
+ 
+@@ -217,6 +218,7 @@ def add_memories(req: AddRequest):
+     # the installed mem0ai version supports them
+     if req.custom_instructions:
+         params["prompt"] = req.custom_instructions
++    # req.timestamp is accepted but not forwarded: mem0ai OSS rejects it.
+ 
+     try:
+         result = mem.add(req.messages, **params)
+@@ -230,15 +232,18 @@ def add_memories(req: AddRequest):
+ def search_memories(req: SearchRequest):
+     """Search memories by semantic similarity + BM25 + entity boost."""
+     mem = _get_memory()
+-    params: dict[str, Any] = {"limit": req.limit}
++    # mem0ai>=2: search takes top_k and entity ids inside filters.
++    filters: dict[str, Any] = dict(req.filters or {})
+     if req.user_id:
+-        params["user_id"] = req.user_id
++        filters["user_id"] = req.user_id
+     if req.agent_id:
+-        params["agent_id"] = req.agent_id
++        filters["agent_id"] = req.agent_id
+     if req.run_id:
+-        params["run_id"] = req.run_id
+-    if req.filters:
+-        params["filters"] = req.filters
++        filters["run_id"] = req.run_id
++    params: dict[str, Any] = {"top_k": req.limit, "filters": filters}
++    # Benchmark: no similarity floor, so Mem0 can fill the same top-k /
++    # context budget as the other systems (mem0ai's default is 0.1).
++    params["threshold"] = float(os.getenv("MEM0_SEARCH_THRESHOLD", "0"))
+     if req.rerank:
+         params["rerank"] = True
+ 
+diff --git a/docker/mem0/requirements.txt b/docker/mem0/requirements.txt
+index 6905e88..7548caf 100644
+--- a/docker/mem0/requirements.txt
++++ b/docker/mem0/requirements.txt
+@@ -1,6 +1,6 @@
+ fastapi>=0.115.0
+ uvicorn>=0.34.0
+-mem0ai @ git+https://github.com/mem0ai/mem0.git@feat/v3-pipeline
++mem0ai==2.2.1
+ spacy>=3.7.0
+ pydantic>=2.10.0
+ pyyaml>=6.0

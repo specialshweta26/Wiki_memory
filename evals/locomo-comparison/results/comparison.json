@@ -1,0 +1,104 @@
+{
+  "Mem0": {
+    "questions": 1540,
+    "categories": {
+      "single_hop": {
+        "n": 841,
+        "j": 92.39001189060642
+      },
+      "multi_hop": {
+        "n": 282,
+        "j": 93.26241134751773
+      },
+      "open_domain": {
+        "n": 96,
+        "j": 81.25
+      },
+      "temporal": {
+        "n": 321,
+        "j": 72.89719626168224
+      }
+    },
+    "overall": 87.79220779220779,
+    "latency_ms_median": 603.6,
+    "latency_ms_p95": 7904.3,
+    "context_chars_avg": 8000,
+    "settings": {
+      "answerer_model": "gpt-4o-mini",
+      "judge_model": "gpt-4o-mini",
+      "top_k": 100,
+      "chunk_size": 2,
+      "context_char_budget": 8000,
+      "date_in_content": true,
+      "backend": "oss"
+    }
+  },
+  "Wiki_memory": {
+    "questions": 1540,
+    "categories": {
+      "single_hop": {
+        "n": 841,
+        "j": 94.53032104637336
+      },
+      "multi_hop": {
+        "n": 282,
+        "j": 90.0709219858156
+      },
+      "open_domain": {
+        "n": 96,
+        "j": 83.33333333333333
+      },
+      "temporal": {
+        "n": 321,
+        "j": 88.47352024922118
+      }
+    },
+    "overall": 91.75324675324676,
+    "latency_ms_median": 613.6,
+    "latency_ms_p95": 884.1,
+    "context_chars_avg": 7994.951298701299,
+    "settings": {
+      "answerer_model": "gpt-4o-mini",
+      "judge_model": "gpt-4o-mini",
+      "top_k": 100,
+      "chunk_size": 2,
+      "context_char_budget": 8000,
+      "date_in_content": true,
+      "backend": "wiki"
+    }
+  },
+  "Cognee": {
+    "questions": 1540,
+    "categories": {
+      "single_hop": {
+        "n": 841,
+        "j": 89.89298454221165
+      },
+      "multi_hop": {
+        "n": 282,
+        "j": 83.33333333333333
+      },
+      "open_domain": {
+        "n": 96,
+        "j": 76.04166666666667
+      },
+      "temporal": {
+        "n": 321,
+        "j": 83.48909657320873
+      }
+    },
+    "overall": 86.49350649350649,
+    "latency_ms_median": 1286.1,
+    "latency_ms_p95": 4706.6,
+    "context_chars_avg": 8000,
+    "settings": {
+      "answerer_model": "gpt-4o-mini",
+      "judge_model": "gpt-4o-mini",
+      "top_k": 100,
+      "chunk_size": 2,
+      "context_char_budget": 8000,
+      "date_in_content": true,
+      "backend": "cognee"
+    }
+  }
+}
