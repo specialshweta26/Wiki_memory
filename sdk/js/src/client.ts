@@ -1,0 +1,410 @@
+import { LlmWikiError } from "./errors.js"
+import type {
+  AddInput,
+  AddResult,
+  ChatMessage,
+  GraphFact,
+  GraphSearch,
+  HistoryEntry,
+  Memory,
+  MemoryAnswer,
+  MemoryEvent,
+  MemorySearch,
+  PastMessage,
+  ScopeInput,
+  SearchInput,
+  SourcePassage,
+  WikiHit,
+} from "./types.js"
+
+export const DEFAULT_BASE_URL = "http://127.0.0.1:19828"
+export const DESKTOP_PREFIX = "/api/v1"
+export const SERVER_PREFIX = "/api/v1/agent"
+
+export interface MemoryClientOptions {
+  apiKey?: string
+  baseUrl?: string
+  projectId?: string
+  prefix?: string
+  fetch?: typeof fetch
+}
+
+interface ResolvedScope {
+  projectId: string
+  userId?: string
+  agentId?: string
+  runId?: string
+}
+
+export class MemoryClient {
+  readonly baseUrl: string
+  readonly apiKey: string
+  readonly prefix: string
+  readonly projectId: string
+  private readonly fetchImpl: typeof fetch
+
+  constructor(options: MemoryClientOptions = {}) {
+    const token = first(options.apiKey, readEnv("LLM_WIKI_API_TOKEN")) ?? ""
+    this.apiKey = token.trim()
+    const split = splitBase(first(options.baseUrl, readEnv("LLM_WIKI_API_BASE_URL"), DEFAULT_BASE_URL) ?? DEFAULT_BASE_URL)
+    this.baseUrl = split.baseUrl
+    const forced = first(options.prefix, readEnv("LLM_WIKI_API_PREFIX"))
+    if (forced?.trim()) this.prefix = `/${forced.trim().replace(/^\/+|\/+$/g, "")}`
+    else if (split.suffix) this.prefix = split.suffix
+    else if (this.apiKey.startsWith("lwk_")) this.prefix = SERVER_PREFIX
+    else this.prefix = DESKTOP_PREFIX
+    this.projectId = (first(options.projectId, readEnv("LLM_WIKI_PROJECT_ID"), "current") ?? "current").trim() || "current"
+    this.fetchImpl = options.fetch ?? fetch
+  }
+
+  get hosted(): boolean {
+    return this.prefix === SERVER_PREFIX
+  }
+
+  async add(input: AddInput | string | ChatMessage[] = {}): Promise<AddResult> {
+    const options: AddInput = typeof input === "string" ? { content: input } : Array.isArray(input) ? { messages: input } : input
+    const scope = resolveScope(options, this.projectId)
+    const content = options.content?.trim() ?? ""
+    const messages = normalizeMessages(options.messages)
+    if (!content && messages.length === 0) throw new Error("add requires content or messages")
+    const body: Record<string, unknown> = { ...scopeBody(scope) }
+    if (content) body.content = content
+    if (messages.length > 0) {
+      body.messages = messages
+      body.infer = options.infer ?? true
+    }
+    if (options.kind) body.kind = options.kind
+    const expiresAt = options.expiresAt ?? options.expires_at
+    if (expiresAt) body.expiresAt = expiresAt
+    if (options.metadata) body.metadata = options.metadata
+    const sessionId = options.sessionId ?? options.session_id
+    if (sessionId) body.sessionId = sessionId
+    const payload = await this.request("POST", projectPath(scope.projectId, "/memories"), { body })
+    return { projectId: text(payload, "projectId"), results: events(payload.results) }
+  }
+
+  async search(query: string, options: SearchInput = {}): Promise<MemorySearch> {
+    const trimmed = query.trim()
+    if (!trimmed) throw new Error("query is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { query: trimmed, ...scopeBody(scope) }
+    const limit = options.limit ?? options.topK ?? options.top_k
+    if (limit !== undefined) body.limit = limit
+    const payload = await this.request("POST", projectPath(scope.projectId, "/memories/search"), { body })
+    return {
+      projectId: text(payload, "projectId"),
+      memories: memories(payload.memories),
+      messages: pastMessages(payload.messages),
+    }
+  }
+
+  async answer(question: string, options: SearchInput & { plan?: boolean } = {}): Promise<MemoryAnswer> {
+    const trimmed = question.trim()
+    if (!trimmed) throw new Error("question is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { question: trimmed, ...scopeBody(scope) }
+    if (options.limit !== undefined) body.limit = options.limit
+    if (options.plan !== undefined) body.plan = options.plan
+    const payload = await this.request("POST", projectPath(scope.projectId, "/memories/answer"), { body })
+    const result = record(payload.result, "memory answer result")
+    const queries = Array.isArray(result.queries) ? result.queries.filter((item): item is string => typeof item === "string") : []
+    return {
+      projectId: text(payload, "projectId"),
+      answer: text(result, "answer"),
+      queries,
+      memories: memories(result.memories),
+      messages: pastMessages(result.messages),
+    }
+  }
+
+  async list(options: SearchInput & { includeReplaced?: boolean } = {}): Promise<Memory[]> {
+    const scope = resolveScope(options, this.projectId)
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(scopeBody(scope))) params.set(key, value)
+    if (options.limit !== undefined) params.set("limit", String(options.limit))
+    if (options.includeReplaced) params.set("includeReplaced", "true")
+    const query = params.toString()
+    const payload = await this.request("GET", `${projectPath(scope.projectId, "/memories")}${query ? `?${query}` : ""}`)
+    return memories(payload.memories)
+  }
+
+  async get(memoryId: number, options: ScopeInput = {}): Promise<Memory> {
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}`))
+    return parseMemory(record(payload.memory, "memory"))
+  }
+
+  async update(memoryId: number, content: string, options: ScopeInput = {}): Promise<Memory> {
+    const trimmed = content.trim()
+    if (!trimmed) throw new Error("content is required")
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("PATCH", projectPath(scope.projectId, `/memories/${memoryId}`), { body: { content: trimmed } })
+    return parseMemory(record(payload.memory, "memory"))
+  }
+
+  async delete(memoryId: number, options: ScopeInput = {}): Promise<number> {
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("DELETE", projectPath(scope.projectId, `/memories/${memoryId}`))
+    return deletedCount(payload.deleted)
+  }
+
+  async deleteAll(options: ScopeInput & { all?: boolean } = {}): Promise<number> {
+    const scope = resolveScope(options, this.projectId)
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(scopeBody(scope))) params.set(key, value)
+    if (options.all) params.set("all", "true")
+    const query = params.toString()
+    const payload = await this.request("DELETE", `${projectPath(scope.projectId, "/memories")}${query ? `?${query}` : ""}`)
+    return deletedCount(payload.deleted)
+  }
+
+  async history(memoryId: number, options: ScopeInput = {}): Promise<HistoryEntry[]> {
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}/history`))
+    if (!Array.isArray(payload.history)) throw new LlmWikiError("memory history response is missing history")
+    return payload.history.filter(isRecord).map((item) => ({
+      event: text(item, "event"),
+      actor: text(item, "actor"),
+      at: text(item, "at"),
+      oldContent: optionalText(item, "oldContent"),
+      newContent: optionalText(item, "newContent"),
+    }))
+  }
+
+  async searchWiki(query: string, options: ScopeInput & { topK?: number; includeContent?: boolean } = {}): Promise<WikiHit[]> {
+    const trimmed = query.trim()
+    if (!trimmed) throw new Error("query is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { query: trimmed }
+    if (options.topK !== undefined) body.topK = options.topK
+    if (options.includeContent !== undefined) body.includeContent = options.includeContent
+    const payload = await this.request("POST", projectPath(scope.projectId, "/search"), { body })
+    return Array.isArray(payload.results) ? payload.results.filter(isRecord).map(parseWiki) : []
+  }
+
+  async searchSources(
+    query: string,
+    options: ScopeInput & { topK?: number; preferPaths?: string[]; maxChars?: number } = {},
+  ): Promise<SourcePassage[]> {
+    const trimmed = query.trim()
+    if (!trimmed) throw new Error("query is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { query: trimmed }
+    if (options.topK !== undefined) body.topK = options.topK
+    if (options.preferPaths?.length) body.preferPaths = options.preferPaths
+    if (options.maxChars !== undefined) body.maxChars = options.maxChars
+    const payload = await this.request("POST", projectPath(scope.projectId, "/sources/search"), { body })
+    return Array.isArray(payload.results) ? payload.results.filter(isRecord).map(parsePassage) : []
+  }
+
+  async searchGraph(query: string, options: ScopeInput & { maxFacts?: number } = {}): Promise<GraphSearch> {
+    const trimmed = query.trim()
+    if (!trimmed) throw new Error("query is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { query: trimmed }
+    if (options.maxFacts !== undefined) body.maxFacts = options.maxFacts
+    const payload = await this.request("POST", projectPath(scope.projectId, "/kg/search"), { body })
+    const entities = Array.isArray(payload.entities) ? payload.entities.filter((item): item is string => typeof item === "string") : []
+    const facts = Array.isArray(payload.facts) ? payload.facts.filter(isRecord).map(parseFact) : []
+    return { projectId: text(payload, "projectId"), entities, facts, note: optionalText(payload, "note") }
+  }
+
+  private async request(method: string, path: string, options: { body?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
+    const headers: Record<string, string> = { Accept: "application/json" }
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`
+    if (options.body !== undefined) headers["Content-Type"] = "application/json"
+    const url = `${this.baseUrl}${this.prefix}${path}`
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      })
+    } catch (err) {
+      const where = this.hosted ? `llm-wiki-server at ${this.baseUrl}` : "the desktop app"
+      throw new LlmWikiError(`LLM Wiki API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
+    }
+    const raw = await response.text()
+    let payload: Record<string, unknown>
+    try {
+      const parsed: unknown = raw ? JSON.parse(raw) : {}
+      payload = record(parsed, "LLM Wiki API response")
+    } catch (err) {
+      throw new LlmWikiError(
+        `LLM Wiki API returned non-JSON response (${response.status}): ${raw.slice(0, 300)}`,
+        response.status,
+      )
+    }
+    if (!response.ok || payload.ok === false) {
+      const message = typeof payload.error === "string" && payload.error ? payload.error : `HTTP ${response.status}`
+      throw new LlmWikiError(`LLM Wiki API ${response.status}: ${message}`, response.status)
+    }
+    return payload
+  }
+}
+
+export function resolveScope(input: ScopeInput, fallbackProject: string): ResolvedScope {
+  const filters = input.filters ?? {}
+  return {
+    projectId: pick(input.projectId, input.project_id, filters.projectId, filters.project_id) ?? fallbackProject,
+    userId: pick(input.userId, input.user_id, filters.userId, filters.user_id),
+    agentId: pick(input.agentId, input.agent_id, filters.agentId, filters.agent_id),
+    runId: pick(input.runId, input.run_id, filters.runId, filters.run_id),
+  }
+}
+
+function scopeBody(scope: ResolvedScope): Record<string, string> {
+  const body: Record<string, string> = {}
+  if (scope.userId) body.userId = scope.userId
+  if (scope.agentId) body.agentId = scope.agentId
+  if (scope.runId) body.runId = scope.runId
+  return body
+}
+
+function projectPath(projectId: string, suffix: string): string {
+  return `/projects/${encodeURIComponent(projectId)}${suffix}`
+}
+
+function normalizeMessages(messages: ChatMessage[] | undefined): ChatMessage[] {
+  if (!messages?.length) return []
+  return messages.map((message) => {
+    if (!message.role?.trim() || !message.content?.trim()) throw new Error("each message needs a role and content")
+    return { role: message.role.trim(), content: message.content.trim() }
+  })
+}
+
+function parseMemory(data: Record<string, unknown>): Memory {
+  const metadata = isRecord(data.metadata) ? data.metadata : {}
+  return {
+    id: number(data, "id"),
+    content: text(data, "content"),
+    kind: text(data, "kind") || "fact",
+    origin: text(data, "origin"),
+    userId: text(data, "userId"),
+    agentId: text(data, "agentId"),
+    runId: text(data, "runId"),
+    quote: text(data, "quote"),
+    sessionId: text(data, "sessionId"),
+    confidence: typeof data.confidence === "number" ? data.confidence : 0,
+    metadata,
+    createdAt: text(data, "createdAt"),
+    updatedAt: text(data, "updatedAt"),
+    validTo: optionalText(data, "validTo"),
+    expiresAt: optionalText(data, "expiresAt"),
+    replacedBy: typeof data.replacedBy === "number" ? data.replacedBy : undefined,
+    score: typeof data.score === "number" ? data.score : undefined,
+  }
+}
+
+function parsePassage(data: Record<string, unknown>): SourcePassage {
+  return {
+    title: text(data, "title"),
+    path: text(data, "path"),
+    snippet: text(data, "snippet"),
+    score: typeof data.score === "number" ? data.score : undefined,
+  }
+}
+
+function parseWiki(data: Record<string, unknown>): WikiHit {
+  return {
+    path: text(data, "path"),
+    title: text(data, "title"),
+    snippet: text(data, "snippet"),
+    score: typeof data.score === "number" ? data.score : undefined,
+    content: optionalText(data, "content"),
+  }
+}
+
+function parseFact(data: Record<string, unknown>): GraphFact {
+  const evidence = Array.isArray(data.evidence) ? data.evidence.filter(isRecord) : []
+  return {
+    subject: text(data, "subject"),
+    predicate: text(data, "predicate"),
+    object: text(data, "object"),
+    statement: text(data, "statement"),
+    date: optionalText(data, "date"),
+    confidence: typeof data.confidence === "number" ? data.confidence : 0,
+    evidence: evidence.map((item) => ({
+      sourcePath: text(item, "sourcePath"),
+      page: typeof item.page === "number" ? item.page : undefined,
+      quote: text(item, "quote"),
+    })),
+  }
+}
+
+function memories(raw: unknown): Memory[] {
+  return Array.isArray(raw) ? raw.filter(isRecord).map(parseMemory) : []
+}
+
+function pastMessages(raw: unknown): PastMessage[] {
+  if (!Array.isArray(raw)) return []
+  return raw.filter(isRecord).map((item) => ({
+    id: number(item, "id"),
+    sessionId: text(item, "sessionId"),
+    speaker: text(item, "speaker"),
+    content: text(item, "content"),
+    context: text(item, "context"),
+    score: typeof item.score === "number" ? item.score : 0,
+  }))
+}
+
+function events(raw: unknown): MemoryEvent[] {
+  if (!Array.isArray(raw)) throw new LlmWikiError("memory add response is missing results")
+  return raw.filter(isRecord).map((item) => ({
+    id: number(item, "id"),
+    memory: text(item, "memory"),
+    event: text(item, "event"),
+    previous: optionalText(item, "previous"),
+  }))
+}
+
+function deletedCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new LlmWikiError("memory delete response is missing deleted")
+  return value
+}
+
+function number(data: Record<string, unknown>, key: string): number {
+  const value = data[key]
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new LlmWikiError(`${key} must be a number`)
+  return value
+}
+
+function text(data: Record<string, unknown>, key: string): string {
+  const value = data[key]
+  return typeof value === "string" ? value : ""
+}
+
+function optionalText(data: Record<string, unknown>, key: string): string | undefined {
+  const value = data[key]
+  return typeof value === "string" ? value : undefined
+}
+
+function record(value: unknown, context: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new LlmWikiError(`${context}: expected JSON object`)
+  return value as Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+function pick(...values: Array<string | undefined>): string | undefined {
+  return values.find((value) => typeof value === "string" && value.trim() !== "")?.trim()
+}
+
+function first(...values: Array<string | undefined>): string | undefined {
+  return values.find((value) => typeof value === "string" && value.trim() !== "")
+}
+
+function readEnv(name: string): string | undefined {
+  return typeof process === "undefined" ? undefined : process.env[name]
+}
+
+function splitBase(baseUrl: string): { baseUrl: string; suffix?: string } {
+  const raw = (baseUrl.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "")
+  for (const suffix of [SERVER_PREFIX, DESKTOP_PREFIX]) {
+    if (raw.endsWith(suffix)) return { baseUrl: raw.slice(0, -suffix.length), suffix }
+  }
+  return { baseUrl: raw }
+}

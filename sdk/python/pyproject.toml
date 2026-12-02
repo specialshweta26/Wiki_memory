@@ -1,0 +1,24 @@
+[project]
+name = "llmwiki"
+version = "0.1.0"
+description = "Python client for LLM Wiki memory, source search, and knowledge graph."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+dependencies = []
+
+[project.optional-dependencies]
+langchain = ["langchain-core"]
+langgraph = ["langgraph"]
+crewai = ["crewai"]
+openai-agents = ["openai-agents"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["llmwiki*"]
+
+[tool.setuptools.package-data]
+llmwiki = ["py.typed"]

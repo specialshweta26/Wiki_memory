@@ -1,0 +1,477 @@
+"""HTTP client for the LLM Wiki project API.
+
+Desktop and self-hosted servers live at ``/api/v1``. A hosted key that starts
+with ``lwk_`` uses ``/api/v1/agent``. ``LLM_WIKI_API_PREFIX`` overrides that.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from llmwiki.errors import LlmWikiError
+from llmwiki.types import (
+    AddResult,
+    GraphFact,
+    GraphSearch,
+    HistoryEntry,
+    Memory,
+    MemoryAnswer,
+    MemoryEvent,
+    MemorySearch,
+    PastMessage,
+    SourcePassage,
+    WikiHit,
+)
+
+DEFAULT_BASE_URL = "http://127.0.0.1:19828"
+DESKTOP_PREFIX = "/api/v1"
+SERVER_PREFIX = "/api/v1/agent"
+
+Transport = Callable[["HttpRequest"], "HttpResponse"]
+
+
+@dataclass
+class HttpRequest:
+    method: str
+    url: str
+    headers: dict[str, str]
+    body: str | None
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    body: str
+
+
+class MemoryClient:
+    """Mem0-shaped memory client, plus wiki, source, and knowledge-graph search.
+
+    ``user_id``, ``agent_id``, and ``run_id`` match the server scope fields.
+    On a hosted ``lwk_`` key the server stores memories for the key owner and
+    ignores a caller-supplied ``user_id``.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        project_id: str | None = None,
+        prefix: str | None = None,
+        timeout: float = 60,
+        transport: Transport | None = None,
+    ):
+        token = _first(api_key, os.environ.get("LLM_WIKI_API_TOKEN"))
+        self.api_key = token.strip() if isinstance(token, str) else ""
+        raw_base = _first(base_url, os.environ.get("LLM_WIKI_API_BASE_URL"), DEFAULT_BASE_URL) or DEFAULT_BASE_URL
+        self.base_url, suffix = _split_base(raw_base)
+        forced = _first(prefix, os.environ.get("LLM_WIKI_API_PREFIX"))
+        if isinstance(forced, str) and forced.strip():
+            self.prefix = "/" + forced.strip().strip("/")
+        elif suffix:
+            self.prefix = suffix
+        elif self.api_key.startswith("lwk_"):
+            self.prefix = SERVER_PREFIX
+        else:
+            self.prefix = DESKTOP_PREFIX
+        self.project_id = (_first(project_id, os.environ.get("LLM_WIKI_PROJECT_ID"), "current") or "current").strip() or "current"
+        self.timeout = timeout
+        self._transport = transport
+
+    @property
+    def hosted(self) -> bool:
+        return self.prefix == SERVER_PREFIX
+
+    def health(self) -> dict[str, Any]:
+        return self._request("GET", "/health", auth=False, prefix=DESKTOP_PREFIX)
+
+    def add(
+        self,
+        messages: list[Mapping[str, str]] | str | None = None,
+        *,
+        content: str | None = None,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        infer: bool | None = None,
+        kind: str | None = None,
+        expires_at: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> AddResult:
+        """Store a statement, or extract memories from a conversation.
+
+        Passing a string stores it as written. Passing messages extracts
+        memories when ``infer`` is true (the default).
+        """
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        if isinstance(messages, str) and content is None:
+            content = messages
+            messages = None
+        turns = _messages(messages)
+        text = content.strip() if isinstance(content, str) else ""
+        if not text and not turns:
+            raise ValueError("add requires content or messages")
+        body: dict[str, Any] = {**_scope_body(scope)}
+        if text:
+            body["content"] = text
+        if turns:
+            body["messages"] = turns
+            body["infer"] = True if infer is None else infer
+        if kind:
+            body["kind"] = kind
+        if expires_at:
+            body["expiresAt"] = expires_at
+        if metadata:
+            body["metadata"] = metadata
+        if session_id:
+            body["sessionId"] = session_id
+        payload = self._request("POST", self._project_path(project_id, "/memories"), body=body)
+        raw = payload.get("results")
+        if not isinstance(raw, list):
+            raise LlmWikiError("memory add response is missing results")
+        return AddResult(
+            project_id=_text(payload, "projectId"),
+            results=[MemoryEvent.from_json(item) for item in raw if isinstance(item, dict)],
+        )
+
+    def search(
+        self,
+        query: str,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        limit: int | None = None,
+        top_k: int | None = None,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> MemorySearch:
+        text = query.strip()
+        if not text:
+            raise ValueError("query is required")
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        body: dict[str, Any] = {"query": text, **_scope_body(scope)}
+        cap = limit if limit is not None else top_k
+        if cap is not None:
+            body["limit"] = cap
+        payload = self._request("POST", self._project_path(project_id, "/memories/search"), body=body)
+        return MemorySearch(
+            project_id=_text(payload, "projectId"),
+            memories=_memories(payload.get("memories")),
+            messages=_messages_found(payload.get("messages")),
+        )
+
+    def answer(
+        self,
+        question: str,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        limit: int | None = None,
+        plan: bool | None = None,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> MemoryAnswer:
+        text = question.strip()
+        if not text:
+            raise ValueError("question is required")
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        body: dict[str, Any] = {"question": text, **_scope_body(scope)}
+        if limit is not None:
+            body["limit"] = limit
+        if plan is not None:
+            body["plan"] = plan
+        payload = self._request("POST", self._project_path(project_id, "/memories/answer"), body=body)
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise LlmWikiError("memory answer response is missing result")
+        queries = result.get("queries")
+        return MemoryAnswer(
+            project_id=_text(payload, "projectId"),
+            answer=_text(result, "answer"),
+            queries=[item for item in queries if isinstance(item, str)] if isinstance(queries, list) else [],
+            memories=_memories(result.get("memories")),
+            messages=_messages_found(result.get("messages")),
+        )
+
+    def list(
+        self,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        limit: int | None = None,
+        include_replaced: bool = False,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> list[Memory]:
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        query = _scope_body(scope)
+        if limit is not None:
+            query["limit"] = limit
+        if include_replaced:
+            query["includeReplaced"] = "true"
+        payload = self._request("GET", self._project_path(project_id, "/memories"), query=query)
+        return _memories(payload.get("memories"))
+
+    def get(self, memory_id: int, *, project_id: str | None = None) -> Memory:
+        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}"))
+        memory = payload.get("memory")
+        if not isinstance(memory, dict):
+            raise LlmWikiError("memory response is missing memory")
+        return Memory.from_json(memory)
+
+    def update(self, memory_id: int, content: str, *, project_id: str | None = None) -> Memory:
+        text = content.strip()
+        if not text:
+            raise ValueError("content is required")
+        payload = self._request("PATCH", self._project_path(project_id, f"/memories/{memory_id}"), body={"content": text})
+        memory = payload.get("memory")
+        if not isinstance(memory, dict):
+            raise LlmWikiError("memory update response is missing memory")
+        return Memory.from_json(memory)
+
+    def delete(self, memory_id: int, *, project_id: str | None = None) -> int:
+        payload = self._request("DELETE", self._project_path(project_id, f"/memories/{memory_id}"))
+        deleted = payload.get("deleted")
+        if isinstance(deleted, bool) or not isinstance(deleted, (int, float)):
+            raise LlmWikiError("memory delete response is missing deleted")
+        return int(deleted)
+
+    def delete_all(
+        self,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        all: bool = False,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> int:
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        query = _scope_body(scope)
+        if all:
+            query["all"] = "true"
+        payload = self._request("DELETE", self._project_path(project_id, "/memories"), query=query)
+        deleted = payload.get("deleted")
+        if isinstance(deleted, bool) or not isinstance(deleted, (int, float)):
+            raise LlmWikiError("memory delete response is missing deleted")
+        return int(deleted)
+
+    def history(self, memory_id: int, *, project_id: str | None = None) -> list[HistoryEntry]:
+        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}/history"))
+        raw = payload.get("history")
+        if not isinstance(raw, list):
+            raise LlmWikiError("memory history response is missing history")
+        return [HistoryEntry.from_json(item) for item in raw if isinstance(item, dict)]
+
+    def search_wiki(
+        self,
+        query: str,
+        *,
+        top_k: int | None = None,
+        include_content: bool | None = None,
+        project_id: str | None = None,
+    ) -> list[WikiHit]:
+        text = query.strip()
+        if not text:
+            raise ValueError("query is required")
+        body: dict[str, Any] = {"query": text}
+        if top_k is not None:
+            body["topK"] = top_k
+        if include_content is not None:
+            body["includeContent"] = include_content
+        payload = self._request("POST", self._project_path(project_id, "/search"), body=body)
+        raw = payload.get("results")
+        if not isinstance(raw, list):
+            return []
+        return [WikiHit.from_json(item) for item in raw if isinstance(item, dict)]
+
+    def search_sources(
+        self,
+        query: str,
+        *,
+        top_k: int | None = None,
+        prefer_paths: list[str] | None = None,
+        max_chars: int | None = None,
+        project_id: str | None = None,
+    ) -> list[SourcePassage]:
+        text = query.strip()
+        if not text:
+            raise ValueError("query is required")
+        body: dict[str, Any] = {"query": text}
+        if top_k is not None:
+            body["topK"] = top_k
+        if prefer_paths:
+            body["preferPaths"] = prefer_paths
+        if max_chars is not None:
+            body["maxChars"] = max_chars
+        payload = self._request("POST", self._project_path(project_id, "/sources/search"), body=body)
+        raw = payload.get("results")
+        if not isinstance(raw, list):
+            return []
+        return [SourcePassage.from_json(item) for item in raw if isinstance(item, dict)]
+
+    def search_graph(
+        self,
+        query: str,
+        *,
+        max_facts: int | None = None,
+        project_id: str | None = None,
+    ) -> GraphSearch:
+        text = query.strip()
+        if not text:
+            raise ValueError("query is required")
+        body: dict[str, Any] = {"query": text}
+        if max_facts is not None:
+            body["maxFacts"] = max_facts
+        payload = self._request("POST", self._project_path(project_id, "/kg/search"), body=body)
+        entities = payload.get("entities")
+        facts = payload.get("facts")
+        return GraphSearch(
+            project_id=_text(payload, "projectId"),
+            entities=[item for item in entities if isinstance(item, str)] if isinstance(entities, list) else [],
+            facts=[GraphFact.from_json(item) for item in facts if isinstance(item, dict)] if isinstance(facts, list) else [],
+            note=_optional_text(payload, "note"),
+        )
+
+    def _project_path(self, project_id: str | None, suffix: str) -> str:
+        project = (project_id or self.project_id).strip() or "current"
+        return f"/projects/{urllib.parse.quote(project, safe='')}{suffix}"
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        auth: bool = True,
+        prefix: str | None = None,
+    ) -> dict[str, Any]:
+        url = self.base_url + (prefix or self.prefix) + path
+        if query:
+            encoded = urllib.parse.urlencode({key: value for key, value in query.items() if value is not None and value != ""})
+            if encoded:
+                url = f"{url}?{encoded}"
+        headers = {"Accept": "application/json"}
+        if auth and self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        raw_body = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            raw_body = json.dumps(body, ensure_ascii=False)
+        request = HttpRequest(method=method, url=url, headers=headers, body=raw_body)
+        response = self._send(request)
+        try:
+            payload = json.loads(response.body) if response.body else {}
+        except json.JSONDecodeError as exc:
+            raise LlmWikiError(
+                f"LLM Wiki API returned non-JSON response ({response.status}): {response.body[:300]}",
+                response.status,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise LlmWikiError(f"LLM Wiki API returned a non-object response ({response.status})", response.status)
+        if response.status >= 400 or payload.get("ok") is False:
+            message = payload.get("error")
+            detail = message if isinstance(message, str) and message else f"HTTP {response.status}"
+            raise LlmWikiError(f"LLM Wiki API {response.status}: {detail}", response.status)
+        return payload
+
+    def _send(self, request: HttpRequest) -> HttpResponse:
+        if self._transport is not None:
+            return self._transport(request)
+        http_request = urllib.request.Request(request.url, data=request.body.encode() if request.body else None, headers=request.headers, method=request.method)
+        try:
+            with urllib.request.urlopen(http_request, timeout=self.timeout) as response:
+                return HttpResponse(status=response.status, body=response.read().decode())
+        except urllib.error.HTTPError as exc:
+            return HttpResponse(status=exc.code, body=exc.read().decode())
+        except urllib.error.URLError as exc:
+            where = f"llm-wiki-server at {self.base_url}" if self.hosted else "the desktop app"
+            raise LlmWikiError(f"LLM Wiki API request failed. Is {where} running? {exc.reason}") from exc
+
+
+def _first(*values: str | None) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _split_base(base_url: str) -> tuple[str, str | None]:
+    raw = base_url.strip().rstrip("/") or DEFAULT_BASE_URL
+    for suffix in (SERVER_PREFIX, DESKTOP_PREFIX):
+        if raw.endswith(suffix):
+            return raw[: -len(suffix)], suffix
+    return raw, None
+
+
+def _scope(*, user_id: str, agent_id: str, run_id: str, filters: Mapping[str, str] | None) -> dict[str, str]:
+    filters = filters or {}
+
+    def pick(explicit: str, *keys: str) -> str:
+        if explicit.strip():
+            return explicit.strip()
+        for key in keys:
+            value = filters.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    return {
+        "userId": pick(user_id, "user_id", "userId"),
+        "agentId": pick(agent_id, "agent_id", "agentId"),
+        "runId": pick(run_id, "run_id", "runId"),
+    }
+
+
+def _scope_body(scope: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in scope.items() if value}
+
+
+def _messages(messages: list[Mapping[str, str]] | None) -> list[dict[str, str]]:
+    if not messages:
+        return []
+    turns = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if not isinstance(role, str) or not isinstance(content, str) or not role.strip() or not content.strip():
+            raise ValueError("each message needs a role and content")
+        turns.append({"role": role.strip(), "content": content.strip()})
+    return turns
+
+
+def _memories(raw: Any) -> list[Memory]:
+    if not isinstance(raw, list):
+        return []
+    return [Memory.from_json(item) for item in raw if isinstance(item, dict)]
+
+
+def _messages_found(raw: Any) -> list[PastMessage]:
+    if not isinstance(raw, list):
+        return []
+    return [PastMessage.from_json(item) for item in raw if isinstance(item, dict)]
+
+
+def _text(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _optional_text(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return value if isinstance(value, str) else None

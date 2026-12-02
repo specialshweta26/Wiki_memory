@@ -1,0 +1,65 @@
+# llm-wiki-client
+
+TypeScript client for the LLM Wiki memory API. `chatTurn` is the Mem0-style loop: search memories, call your model, then store the turn. Source passages, wiki pages, and knowledge-graph facts are separate so they can be cited.
+
+```bash
+npm install ./sdk/js
+```
+
+The desktop app must be running with the local HTTP API enabled, or set `baseUrl` to the hosted origin.
+
+```ts
+import { generateText } from "ai"
+import { openai } from "@ai-sdk/openai"
+import { MemoryClient, chatTurn } from "llm-wiki-client"
+
+const client = new MemoryClient({ projectId: "current" })
+// LLM_WIKI_API_TOKEN, LLM_WIKI_API_BASE_URL, LLM_WIKI_API_PREFIX, LLM_WIKI_PROJECT_ID
+
+const { reply, system } = await chatTurn(
+  client,
+  "How should I cite sources?",
+  ({ prompt, system }) =>
+    generateText({ model: openai("gpt-5-mini"), system, prompt }).then((result) => result.text),
+  { userId: "asha" },
+)
+```
+
+`system` is empty when nothing relevant is stored. It is fallible context, not a source.
+
+A token starting with `lwk_` calls `/api/v1/agent`. Any other token calls `/api/v1`. A hosted key stores memories for the key owner. `userId` is honored on the desktop and on a self-hosted server.
+
+## Standalone retrieve and add
+
+```ts
+import { saveMemoryText, searchMemoryText } from "llm-wiki-client"
+
+const memories = await searchMemoryText(client, "citations", { userId: "asha" })
+const saved = await saveMemoryText(client, "Cite page numbers.", { userId: "asha" })
+```
+
+Snake_case scope keys (`user_id`, `filters`) are accepted so Mem0 snippets move over with a small edit.
+
+## Mastra
+
+```ts
+import { createMastraMemoryTools } from "llm-wiki-client/mastra"
+
+const tools = await createMastraMemoryTools(client, { userId: "asha" })
+// tools.remember, tools.memorize, tools.searchSources, tools.searchKnowledgeGraph
+```
+
+This import needs `@mastra/core` and `zod`.
+
+## Direct calls
+
+```ts
+await client.add({ messages: [{ role: "user", content: "I prefer page numbers." }], userId: "asha" })
+await client.search("citations", { userId: "asha", limit: 5 })
+await client.answer("How do they want citations?", { userId: "asha" })
+await client.searchSources("Nile")
+await client.searchWiki("Nile")
+await client.searchGraph("Nile")
+```
+
+`answer`, and `add` when `messages` are sent with `infer: true`, need a chat model on the project. Search and `add({ content })` do not.

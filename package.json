@@ -17,6 +17,7 @@
     "test:llm": "vitest run real-llm --no-file-parallelism --reporter=verbose",
     "mcp:build": "npm --prefix mcp-server run build",
     "mcp:test": "npm --prefix mcp-server test",
+    "sdk:test": "npm --prefix sdk/js test && cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s test -v",
     "tauri": "tauri"
   },
   "dependencies": {

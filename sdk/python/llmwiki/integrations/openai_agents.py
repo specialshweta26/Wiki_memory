@@ -1,0 +1,57 @@
+"""OpenAI Agents SDK function tools bound to one user, agent, and run.
+
+The tools close over the scope, so the model cannot write another user's memory
+by passing a different id.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from llmwiki.client import MemoryClient
+from llmwiki.tools import save_memory_text, search_graph_text, search_memory_text, search_sources_text, search_wiki_text
+
+
+def openai_memory_tools(
+    client: MemoryClient,
+    *,
+    user_id: str = "",
+    agent_id: str = "",
+    run_id: str = "",
+    project_id: str | None = None,
+) -> list[Any]:
+    try:
+        from agents import function_tool
+    except ImportError as exc:
+        raise ImportError("Install openai-agents to use llmwiki OpenAI Agents tools") from exc
+
+    scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+    if project_id:
+        scope["project_id"] = project_id
+
+    @function_tool
+    def search_memory(query: str) -> str:
+        """Search long-term memory. Results are fallible context, not document evidence."""
+        return search_memory_text(client, query, scope)
+
+    @function_tool
+    def save_memory(content: str) -> str:
+        """Save a durable fact, preference, correction, or instruction to long-term memory."""
+        return save_memory_text(client, content, scope)
+
+    @function_tool
+    def search_sources(query: str) -> str:
+        """Search original documents and return cited passages."""
+        return search_sources_text(client, query, scope)
+
+    @function_tool
+    def search_wiki(query: str) -> str:
+        """Search compiled wiki summaries."""
+        return search_wiki_text(client, query, scope)
+
+    @function_tool
+    def search_knowledge_graph(query: str) -> str:
+        """Search typed facts extracted from source documents, with file and page citations."""
+        return search_graph_text(client, query, scope)
+
+    return [search_memory, save_memory, search_sources, search_wiki, search_knowledge_graph]

@@ -1,0 +1,202 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { LlmWikiError, MemoryClient, chatTurn, gatherEvidence, saveMemoryText, searchMemoryText } from "../src/index.js"
+
+function memory(content = "User likes page citations") {
+  return {
+    id: 7,
+    content,
+    kind: "preference",
+    origin: "user_stated",
+    userId: "asha",
+    agentId: "planner",
+    runId: "run-1",
+    quote: "",
+    sessionId: "",
+    confidence: 0.9,
+    metadata: {},
+    createdAt: "2026-12-02T00:00:00Z",
+    updatedAt: "2026-12-02T00:00:00Z",
+    score: 0.8,
+  }
+}
+
+function bodyOf(call: { body?: Record<string, unknown> }): Record<string, unknown> {
+  assert.ok(call.body)
+  return call.body
+}
+
+function script(responses: Array<{ status: number; body: unknown }>) {
+  const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: Record<string, unknown> }> = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const next = responses.shift()
+    if (!next) throw new Error("unexpected request")
+    const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined
+    const headers = Object.fromEntries(new Headers(init?.headers).entries())
+    calls.push({ url: String(input), method: init?.method ?? "GET", headers, body })
+    return new Response(typeof next.body === "string" ? next.body : JSON.stringify(next.body), { status: next.status })
+  }
+  return { calls, fetchImpl }
+}
+
+test("hosted key uses the agent prefix and a bearer token", async () => {
+  const transport = script([{ status: 200, body: { ok: true, memories: [] } }])
+  const client = new MemoryClient({ apiKey: "lwk_secret", projectId: "desk", fetch: transport.fetchImpl })
+  await client.list({ user_id: "asha" })
+  assert.equal(transport.calls[0].url, "http://127.0.0.1:19828/api/v1/agent/projects/desk/memories?userId=asha")
+  assert.equal(transport.calls[0].headers.authorization, "Bearer lwk_secret")
+})
+
+test("explicit prefix replaces a base url that already includes /api/v1", async () => {
+  const transport = script([{ status: 200, body: { ok: true, results: [] } }])
+  const client = new MemoryClient({
+    apiKey: "local-token",
+    baseUrl: "http://wiki.test/api/v1/",
+    prefix: "/api/v1/custom/",
+    fetch: transport.fetchImpl,
+  })
+  await client.searchWiki("rivers")
+  assert.equal(transport.calls[0].url, "http://wiki.test/api/v1/custom/projects/current/search")
+  assert.equal(bodyOf(transport.calls[0]).topK, undefined)
+})
+
+test("add and search speak camelCase and accept mem0 filters", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, projectId: "p1", results: [{ id: 3, memory: "Asha prefers citations", event: "ADD" }] } },
+    { status: 200, body: { ok: true, projectId: "p1", memories: [memory()], messages: [{ id: 1, sessionId: "s", speaker: "user", content: "cite pages", context: "", score: 0.4 }] } },
+  ])
+  const client = new MemoryClient({ projectId: "p1", fetch: transport.fetchImpl })
+  const added = await client.add({
+    messages: [
+      { role: "user", content: "cite pages" },
+      { role: "assistant", content: "I will" },
+    ],
+    userId: "asha",
+    agent_id: "planner",
+    filters: { run_id: "run-1" },
+  })
+  assert.equal(added.results[0].event, "ADD")
+  assert.deepEqual(transport.calls[0].body, {
+    userId: "asha",
+    agentId: "planner",
+    runId: "run-1",
+    messages: [
+      { role: "user", content: "cite pages" },
+      { role: "assistant", content: "I will" },
+    ],
+    infer: true,
+  })
+  const found = await client.search("citations", { filters: { user_id: "asha" }, top_k: 4 })
+  assert.equal(found.memories[0].kind, "preference")
+  assert.equal(found.messages[0].content, "cite pages")
+  assert.deepEqual(transport.calls[1].body, { query: "citations", userId: "asha", limit: 4 })
+})
+
+test("literal add omits empty scope and skips infer", async () => {
+  const transport = script([{ status: 200, body: { ok: true, projectId: "p", results: [] } }])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  await client.add({ content: "Remember the gate code", kind: "fact" })
+  assert.deepEqual(transport.calls[0].body, { content: "Remember the gate code", kind: "fact" })
+})
+
+test("answer, update, delete, and history", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, projectId: "p", result: { answer: "Page citations", queries: ["citations"], memories: [memory()], messages: [] } } },
+    { status: 200, body: { ok: true, memory: memory("Updated") } },
+    { status: 200, body: { ok: true, deleted: 7 } },
+    { status: 200, body: { ok: true, deleted: 2 } },
+    { status: 200, body: { ok: true, memoryId: 7, history: [{ event: "REPLACE", oldContent: "a", newContent: "b", actor: "user", at: "t" }] } },
+  ])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  const answer = await client.answer("what style?", { userId: "asha", plan: false })
+  assert.equal(answer.answer, "Page citations")
+  assert.equal((await client.update(7, "Updated")).content, "Updated")
+  assert.equal(transport.calls[1].method, "PATCH")
+  assert.equal(await client.delete(7), 7)
+  assert.equal(await client.deleteAll({ userId: "asha", all: true }), 2)
+  assert.ok(transport.calls[3].url.includes("userId=asha"))
+  assert.ok(transport.calls[3].url.includes("all=true"))
+  const history = await client.history(7)
+  assert.equal(history[0].oldContent, "a")
+})
+
+test("evidence routes encode the project id", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, results: [{ path: "wiki/rivers.md", title: "Rivers", snippet: "Nile", score: 1 }] } },
+    { status: 200, body: { ok: true, results: [{ title: "Atlas", path: "raw/sources/atlas.pdf", snippet: "Nile p2", score: 0.5 }] } },
+    {
+      status: 200,
+      body: {
+        ok: true,
+        projectId: "p",
+        entities: ["Nile"],
+        facts: [
+          {
+            subject: "Nile",
+            predicate: "located_in",
+            object: "Africa",
+            statement: "The Nile is in Africa",
+            date: "2020",
+            confidence: 0.7,
+            evidence: [{ sourcePath: "raw/sources/atlas.pdf", page: 2, quote: "in Africa" }],
+          },
+        ],
+      },
+    },
+  ])
+  const client = new MemoryClient({ projectId: "proj/1", fetch: transport.fetchImpl })
+  const wiki = await client.searchWiki("nile", { topK: 3, includeContent: true })
+  const sources = await client.searchSources("nile", { preferPaths: ["raw/sources/atlas.pdf"], maxChars: 8000 })
+  const graph = await client.searchGraph("nile", { maxFacts: 12 })
+  assert.equal(wiki[0].path, "wiki/rivers.md")
+  assert.ok(transport.calls[0].url.includes("/projects/proj%2F1/search"))
+  assert.equal(bodyOf(transport.calls[0]).includeContent, true)
+  assert.equal(sources[0].path, "raw/sources/atlas.pdf")
+  assert.equal(graph.facts[0].evidence[0].page, 2)
+  assert.equal(bodyOf(transport.calls[2]).maxFacts, 12)
+})
+
+test("api errors preserve status and a non-JSON body fails", async () => {
+  const transport = script([
+    { status: 400, body: { ok: false, error: "query is required" } },
+    { status: 502, body: "nope" },
+  ])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  await assert.rejects(() => client.search("   "), /query is required/)
+  await assert.rejects(() => client.list(), (err: unknown) => err instanceof LlmWikiError && err.status === 400)
+  await assert.rejects(() => client.list(), (err: unknown) => err instanceof LlmWikiError && err.status === 502)
+})
+
+test("chatTurn searches, generates, then saves, and does not save when generate fails", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, projectId: "p", memories: [memory()], messages: [] } },
+    { status: 200, body: { ok: true, projectId: "p", results: [{ id: 9, memory: "kept", event: "ADD" }] } },
+    { status: 200, body: { ok: true, projectId: "p", memories: [], messages: [] } },
+  ])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  const turn = await chatTurn(client, "how should I cite?", ({ prompt }) => `answer:${prompt}`, { userId: "asha" })
+  assert.match(turn.system, /fallible context/)
+  assert.equal(turn.reply, "answer:how should I cite?")
+  assert.equal(turn.events[0].id, 9)
+  await assert.rejects(
+    () => chatTurn(client, "again", () => { throw new Error("model down") }, { userId: "asha" }),
+    /model down/,
+  )
+  assert.equal(transport.calls.length, 3)
+})
+
+test("tool text and evidence gathering", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, memories: [memory()], messages: [] } },
+    { status: 200, body: { ok: true, projectId: "p", results: [{ id: 1, memory: "Gate code is 42", event: "ADD" }] } },
+    { status: 200, body: { ok: true, results: [{ title: "Atlas", path: "raw/a.pdf", snippet: "quoted" }] } },
+    { status: 200, body: { ok: true, results: [] } },
+    { status: 200, body: { ok: true, entities: [], facts: [], note: "This project has no knowledge graph yet. Build it first." } },
+  ])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  assert.match(await searchMemoryText(client, "cite", { user_id: "asha" }), /page citations/)
+  assert.match(await saveMemoryText(client, "Gate code is 42", { userId: "asha" }), /ADD #1/)
+  const evidence = await gatherEvidence(client, "nile")
+  assert.match(evidence, /raw\/a\.pdf/)
+  assert.match(evidence, /no knowledge graph/)
+})

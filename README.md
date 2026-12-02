@@ -493,6 +493,18 @@ my-wiki/
 └── .llm-wiki/              # App config, chat history, review items
 ```
 
+## Agent SDKs
+
+The local API and MCP server are wrapped for the same integration loop used by Mem0's framework guides: recall memories, run the framework's model, then store the turn. Document evidence stays on separate calls.
+
+- Python: [`sdk/python`](sdk/python/README.md) — `MemoryClient`, plus LangChain, LangGraph, CrewAI, and OpenAI Agents tools
+- TypeScript: [`sdk/js`](sdk/js/README.md) — `llm-wiki-client`, `chatTurn` for the Vercel AI SDK, and Mastra tools
+
+```bash
+pip install -e sdk/python
+npm install ./sdk/js
+```
+
 ## Star History
 
 <a href="https://www.star-history.com/?repos=nashsu%2Fllm_wiki&type=date&legend=top-left">
