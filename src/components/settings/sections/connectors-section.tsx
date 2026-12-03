@@ -13,7 +13,7 @@ export interface ManagedConnector {
   name: string
   kind: "folder" | "rest_api"
   connector: string
-  mode: "documents" | "messages"
+  mode: "documents" | "messages" | "records"
   config: Record<string, unknown>
   scheduleMinutes: number
   enabled: boolean
@@ -227,6 +227,7 @@ export function ConnectorsSection() {
               <select className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={draft.mode} onChange={(e) => setDraft({ ...draft, mode: e.target.value as Draft["mode"] })}>
                 <option value="documents">{t("connectors.modes.documents")}</option>
                 <option value="messages">{t("connectors.modes.messages")}</option>
+                <option value="records">{t("connectors.modes.records")}</option>
               </select>
             </label>
             <label className="text-xs">

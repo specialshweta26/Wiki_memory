@@ -84,6 +84,18 @@ dlt.pipeline("handbook", destination=agilitas_mind(connector="handbook")).run(pa
 `mode="messages"` adds chat rows (`thread_id`, `speaker`, `text`, `sent_at`) to memory instead; a deleted message
 row forgets the message and the memories drawn from it (`client.forget_messages([...])` does the same directly).
 
+`mode="records"` writes table rows straight into the knowledge graph, with no LLM: each row is an entity, its
+columns are facts, and its foreign keys are relations to the rows they point at. With `sql_database(...,
+resolve_foreign_keys=True)` the foreign keys come from the database itself:
+
+```python
+from dlt.sources.sql_database import sql_database
+from llmwiki.dlt import sync_snapshot
+
+sync_snapshot(sql_database("postgresql://.../crm", resolve_foreign_keys=True), connector="crm", mode="records",
+              records={"accounts": {"entity_type": "customer"}})
+```
+
 For sources that only list what exists now, `sync_snapshot(data, connector=..., pipeline_name=...)` removes
 whatever the run did not mention (an empty run is refused unless `allow_empty=True`).
 

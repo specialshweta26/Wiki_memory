@@ -163,8 +163,8 @@ pub fn validate(input: &ConnectorInput) -> Result<(String, String, Value), Strin
         return Err("connector must be lowercase letters, digits, _ or -".into());
     }
     let mode = input.mode.as_deref().unwrap_or("documents");
-    if mode != "documents" && mode != "messages" {
-        return Err("mode must be documents or messages".into());
+    if !["documents", "messages", "records"].contains(&mode) {
+        return Err("mode must be documents, messages or records".into());
     }
     if !(0..=60 * 24 * 31).contains(&input.schedule_minutes) {
         return Err("schedule must be between 0 (manual) and 31 days".into());
@@ -334,6 +334,7 @@ mod tests {
         let pasted = json!({"client": {"base_url": "https://api.x", "auth": {"token": "ghp_secret123"}}, "resources": ["issues"]});
         assert!(validate(&input("rest_api", pasted)).unwrap_err().contains("env:NAME"), "pasted secrets are refused");
         assert!(validate(&ConnectorInput { schedule_minutes: -1, ..input("folder", json!({"path": "/x"})) }).is_err());
-        assert!(validate(&ConnectorInput { mode: Some("records".into()), ..input("folder", json!({"path": "/x"})) }).is_err());
+        assert!(validate(&ConnectorInput { mode: Some("records".into()), ..input("folder", json!({"path": "/x"})) }).is_ok());
+        assert!(validate(&ConnectorInput { mode: Some("graph".into()), ..input("folder", json!({"path": "/x"})) }).is_err());
     }
 }

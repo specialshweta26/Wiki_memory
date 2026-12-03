@@ -1380,7 +1380,8 @@
     },
     "modes": {
       "documents": "文档 → Wiki",
-      "messages": "消息 → 记忆"
+      "messages": "消息 → 记忆",
+      "records": "行 → 知识图谱"
     },
     "schedules": {
       "0": "仅手动",

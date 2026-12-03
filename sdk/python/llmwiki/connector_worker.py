@@ -111,8 +111,12 @@ def run_connector(
             if isinstance(value, int):
                 totals[key] += value
 
-    mapping = {k: v for k, v in ((connector.get("config") or {}).get("mapping") or {}).items() if k in ("id_column", "title_column", "url_column")}
-    destination = agilitas_mind(connector=connector["connector"], client=target, mode=connector.get("mode") or "documents", on_result=count, **mapping)
+    given = (connector.get("config") or {}).get("mapping") or {}
+    mapping: dict[str, Any] = {k: v for k, v in given.items() if k in ("id_column", "title_column", "url_column")}
+    mode = connector.get("mode") or "documents"
+    if mode == "records" and isinstance(given.get("records"), dict):
+        mapping["records"] = given["records"]
+    destination = agilitas_mind(connector=connector["connector"], client=target, mode=mode, on_result=count, **mapping)
     pipeline = dlt.pipeline(
         f"connector_{connector['id']}",
         destination=destination,

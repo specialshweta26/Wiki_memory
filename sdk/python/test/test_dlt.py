@@ -24,6 +24,7 @@ class FakeClient:
         self.adds = []
         self.finished = []
         self.forgotten = []
+        self.records = []
 
     def sync_documents(self, connector, *, table, upserts, deletes, run_id=None, project_id=None):
         self.syncs.append({"connector": connector, "table": table, "upserts": upserts, "deletes": deletes, "run_id": run_id})
@@ -32,6 +33,10 @@ class FakeClient:
     def sync_finish(self, connector, *, table, run_id, allow_empty=False, project_id=None):
         self.finished.append({"connector": connector, "table": table, "run_id": run_id, "allow_empty": allow_empty})
         return {"ok": True, "summary": {"deleted": 1}}
+
+    def sync_records(self, connector, **kwargs):
+        self.records.append({"connector": connector, **kwargs})
+        return {"ok": True, "summary": {"added": len(kwargs.get("upserts") or []), "facts": 3}}
 
     def forget_messages(self, ids, **kwargs):
         self.forgotten.append({"ids": ids, **kwargs})
@@ -195,6 +200,74 @@ class PipelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordsTests(unittest.TestCase):
+    def test_rows_keep_their_columns_and_id(self):
+        from llmwiki.dlt import record_id_column, table_relations, to_records
+
+        table = {
+            "name": "orders",
+            "columns": {"order_no": {"primary_key": True}, "_deleted": {"data_type": "bool", "hard_delete": True}},
+            "references": [
+                {"columns": ["customer_id"], "referenced_table": "Customers", "referenced_columns": ["id"], "label": "placed_by"},
+                {"columns": ["a", "b"], "referenced_table": "pairs", "referenced_columns": ["a", "b"]},
+            ],
+        }
+        upserts, deletes = to_records(
+            [
+                {"order_no": 7, "amount": 12.5, "placed": datetime(2026, 11, 1, tzinfo=timezone.utc), "customer_id": "c1", "_dlt_id": "x", "_deleted": False},
+                {"order_no": 8, "_deleted": True},
+            ],
+            table,
+        )
+        self.assertEqual(deletes, ["8"])
+        self.assertEqual(upserts, [{"order_no": 7, "amount": 12.5, "placed": "2026-11-01T00:00:00+00:00", "customer_id": "c1"}])
+        self.assertEqual(record_id_column(table), "order_no", "a single key column is the id")
+        compound = {"name": "lines", "columns": {"order_no": {"primary_key": True}, "line": {"primary_key": True}}}
+        self.assertEqual(record_id_column(compound), "_record_id")
+        self.assertEqual(to_records([{"order_no": 7, "line": 2, "sku": "x"}], compound)[0], [{"order_no": 7, "line": 2, "sku": "x", "_record_id": "7:2"}])
+        self.assertEqual(table_relations(table), [{"column": "customer_id", "table": "customers", "predicate": "placed_by"}])
+
+    @unittest.skipUnless(HAS_DLT, "dlt not installed")
+    def test_records_mode_sends_tables_with_their_foreign_keys(self):
+        from llmwiki.dlt import agilitas_mind
+
+        client = FakeClient()
+
+        @dlt.resource(name="customers", primary_key="id", write_disposition="merge")
+        def customers():
+            yield [{"id": "c1", "name": "Acme", "plan": "pro"}]
+
+        @dlt.resource(
+            name="orders",
+            primary_key="id",
+            write_disposition="merge",
+            references=[{"columns": ["customer_id"], "referenced_table": "customers", "referenced_columns": ["id"]}],
+        )
+        def orders():
+            yield [{"id": 1, "title": "Order 1", "customer_id": "c1"}]
+
+        destination = agilitas_mind(
+            connector="crm",
+            client=client,
+            mode="records",
+            records={"orders": {"entity_type": "purchase", "relations": [{"column": "rep_id", "table": "reps"}]}},
+        )
+        with tempfile.TemporaryDirectory() as pipes:
+            dlt.pipeline("records_test", destination=destination, pipelines_dir=pipes).run([customers(), orders()])
+        by_table = {r["table"]: r for r in client.records}
+        self.assertEqual(set(by_table), {"customers", "orders"})
+        self.assertEqual(by_table["customers"]["id_column"], "id")
+        self.assertEqual(by_table["customers"]["relations"], [])
+        orders_sent = by_table["orders"]
+        self.assertEqual(orders_sent["entity_type"], "purchase")
+        self.assertEqual(orders_sent["id_column"], "id")
+        self.assertEqual(
+            sorted(r["column"] for r in orders_sent["relations"]),
+            ["customer_id", "rep_id"],
+            "foreign keys from dlt's schema plus the ones given",
+        )
 
 
 class ConnectorWorkerTests(unittest.TestCase):

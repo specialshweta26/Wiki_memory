@@ -167,6 +167,15 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_atlas (
     arranged_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE llmwiki_kg_atlas ADD COLUMN IF NOT EXISTS map_version integer NOT NULL DEFAULT 1;
+-- Structured records (dlt records mode): the entity a synced row stands for,
+-- by its connector, table and id, so rows with the same name stay apart and
+-- a foreign key finds its row whatever the row is called.
+CREATE TABLE IF NOT EXISTS llmwiki_kg_records (
+    project_key text   NOT NULL,
+    record_key  text   NOT NULL,
+    entity_id   bigint NOT NULL REFERENCES llmwiki_kg_entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (project_key, record_key)
+);
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -701,6 +710,14 @@ pub async fn build_source_graph(
         return Ok(SourceGraphOutcome { source_path: rel, status: "not_indexed".to_string(), entities: 0, facts: 0, failed_batches: 0 });
     };
     let content_hash: String = doc.get(0);
+    // A synced record's facts come from its columns (`store_record_graph`), never the LLM.
+    if let Some(row) = client
+        .query_opt("SELECT entities, facts FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2 AND model = $3", &[&key, &rel, &RECORDS_MODEL])
+        .await
+        .map_err(|err| format!("graph lookup failed: {err}"))?
+    {
+        return Ok(SourceGraphOutcome { source_path: rel, status: "unchanged".to_string(), entities: row.get::<_, i32>(0) as usize, facts: row.get::<_, i32>(1) as usize, failed_batches: 0 });
+    }
     let ontology = load_ontology(project_path);
     // Passages are re-extracted when the model or the project's graph model changes.
     let model = match &ontology {
@@ -838,7 +855,7 @@ pub(crate) async fn store_extractions(
 ) -> Result<(usize, usize), String> {
     let _guard = write_lock().lock().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
-    let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model, &[]).await;
+    let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model, &[], &HashMap::new()).await;
     match result {
         Ok(counts) => {
             client.batch_execute("COMMIT").await.map_err(|err| format!("graph commit failed: {err}"))?;
@@ -859,11 +876,14 @@ async fn store_extractions_inner(
     current_hashes: &[String],
     model: &str,
     acl: &[String],
+    // Entities already resolved, by canonical key of the name facts use
+    // (records mode resolves rows by id, not by name).
+    seed: &HashMap<String, i64>,
 ) -> Result<(usize, usize), String> {
     let acl: Vec<String> = acl.to_vec();
     let acl = acl.as_slice();
     let db = |err: tokio_postgres::Error| db_error("graph write failed", err);
-    let mut ids: HashMap<String, i64> = HashMap::new();
+    let mut ids: HashMap<String, i64> = seed.clone();
     let mut touched_entities: BTreeSet<i64> = BTreeSet::new();
     for (extraction, _) in extractions {
         for entity in &extraction.entities {
@@ -1088,7 +1108,7 @@ pub async fn learn_from_conversation(
         return Ok(0);
     }
     let acl: Vec<String> = if viewer.trim().is_empty() { Vec::new() } else { vec![viewer.trim().to_string()] };
-    let (_, facts) = store_extractions_inner(&client, &key, &rel, &[(extraction, vec![chunk])], &current, &llm.model, &acl).await?;
+    let (_, facts) = store_extractions_inner(&client, &key, &rel, &[(extraction, vec![chunk])], &current, &llm.model, &acl, &HashMap::new()).await?;
     Ok(facts)
 }
 
@@ -1158,6 +1178,250 @@ async fn upsert_entity(client: &Client, key: &str, entity: &ExtractedEntity, acl
         .await
         .map_err(|err| format!("entity insert failed: {err}"))?;
     Ok(row.get(0))
+}
+
+// ── Structured records (dlt records mode) ───────────────────────────────
+
+/// The `model` recorded for sources whose graph is written from columns.
+pub const RECORDS_MODEL: &str = "records";
+
+/// One synced row, as graph facts: the row is an entity (found again by
+/// `key`, its connector, table and id), each column a fact about it, and each
+/// foreign key a relation to the entity of the row it points at.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecordGraph {
+    pub key: String,
+    pub name: String,
+    pub entity_type: String,
+    pub description: String,
+    /// "{connector}/{table}", stated as a fact so every row has one.
+    pub listed_in: String,
+    /// (column, value)
+    pub attributes: Vec<(String, String)>,
+    pub relations: Vec<RecordLink>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecordLink {
+    pub predicate: String,
+    /// The target row's key.
+    pub key: String,
+    /// Its name until that row is synced ("customer 42").
+    pub placeholder: String,
+    pub entity_type: String,
+}
+
+/// The facts of a record, citing the passage each value appears in.
+fn record_extraction(record: &RecordGraph, chunks: &[ChunkText], names: &HashMap<String, String>) -> Extraction {
+    let cite = |needle: &str| -> i64 {
+        chunks.iter().find(|c| !needle.is_empty() && c.content.contains(needle)).or(chunks.first()).map(|c| c.index as i64).unwrap_or(0)
+    };
+    let fact = |predicate: &str, object: &str, is_entity: bool, statement: String, needle: &str| ExtractedFact {
+        subject: record.key.clone(),
+        predicate: predicate.to_string(),
+        object: object.to_string(),
+        object_is_entity: Some(is_entity),
+        statement,
+        chunk: Some(cite(needle)),
+        quote: trim_text(needle, 300),
+        confidence: Some(1.0),
+        ..Default::default()
+    };
+    let mut facts = vec![fact("listed_in", &record.listed_in, false, format!("{} is a {} record in {}", record.name, record.entity_type, record.listed_in), &record.name)];
+    for (column, value) in &record.attributes {
+        facts.push(fact(column, value, false, format!("{} — {}: {}", record.name, column.replace('_', " "), value), value));
+    }
+    for link in &record.relations {
+        let target = names.get(&link.key).unwrap_or(&link.placeholder);
+        facts.push(fact(&link.predicate, &link.key, true, format!("{} — {}: {}", record.name, link.predicate.replace('_', " "), target), &link.placeholder));
+    }
+    Extraction { entities: Vec::new(), facts }
+}
+
+async fn insert_record_entity(client: &Client, key: &str, name: &str, entity_type: &str, description: &str, fallback: &str) -> Result<i64, String> {
+    for candidate in [name.trim().to_string(), format!("{} ({fallback})", name.trim())] {
+        let canonical = canonical_key(&candidate);
+        if canonical.is_empty() {
+            continue;
+        }
+        let row = client
+            .query_opt(
+                "INSERT INTO llmwiki_kg_entities (tenant_id, project_key, canonical_key, name, entity_type, description, search_text, mention_count) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$4,1) ON CONFLICT (project_key, canonical_key) DO NOTHING RETURNING id",
+                &[&DEFAULT_TENANT, &key, &canonical, &candidate, &entity_type, &trim_text(description, 400)],
+            )
+            .await
+            .map_err(|err| db_error("record entity insert failed", err))?;
+        if let Some(row) = row {
+            return Ok(row.get(0));
+        }
+    }
+    Err(format!("no free name for record entity {name}"))
+}
+
+/// The entity for a row: the one it had, else a document entity of the same
+/// name that no other row claims (so records join what documents say), else
+/// a new one. `name` is None for a row only pointed at so far.
+async fn resolve_record_entity(
+    client: &Client,
+    key: &str,
+    record_key: &str,
+    name: Option<&str>,
+    placeholder: &str,
+    entity_type: &str,
+    description: &str,
+) -> Result<i64, String> {
+    let db = |err: tokio_postgres::Error| db_error("record entity failed", err);
+    let entity_type = type_token(entity_type);
+    let entity_type = if entity_type.is_empty() { "other".to_string() } else { entity_type };
+    let known: Option<i64> = client
+        .query_opt("SELECT entity_id FROM llmwiki_kg_records WHERE project_key = $1 AND record_key = $2", &[&key, &record_key])
+        .await
+        .map_err(db)?
+        .map(|row| row.get(0));
+    if let Some(id) = known {
+        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            let canonical = canonical_key(name);
+            let previous: String = client
+                .query_one("SELECT name FROM llmwiki_kg_entities WHERE id = $1", &[&id])
+                .await
+                .map_err(db)?
+                .get(0);
+            // Renamed upstream: take the new name unless another entity has it.
+            let taken = client
+                .query_opt("SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1 AND canonical_key = $2 AND id <> $3", &[&key, &canonical, &id])
+                .await
+                .map_err(db)?
+                .is_some();
+            if !taken && !canonical.is_empty() {
+                client
+                    .execute(
+                        "UPDATE llmwiki_kg_entities SET name = $2, canonical_key = $3, entity_type = $4, description = $5, \
+                         search_text = $2 || ' ' || array_to_string(aliases, ' '), updated_at = now() WHERE id = $1",
+                        &[&id, &name, &canonical, &entity_type, &trim_text(description, 400)],
+                    )
+                    .await
+                    .map_err(db)?;
+                // Rows that point at it said its old name (or its placeholder).
+                if previous != name {
+                    client
+                        .execute(
+                            "UPDATE llmwiki_kg_facts SET statement = replace(statement, ': ' || $3, ': ' || $4) WHERE project_key = $1 AND object_id = $2",
+                            &[&key, &id, &previous, &name],
+                        )
+                        .await
+                        .map_err(db)?;
+                }
+            } else {
+                client
+                    .execute("UPDATE llmwiki_kg_entities SET entity_type = $2, description = $3, updated_at = now() WHERE id = $1", &[&id, &entity_type, &trim_text(description, 400)])
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        return Ok(id);
+    }
+    let id = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => {
+            let shared = client
+                .query_opt(
+                    "SELECT n.id FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND n.canonical_key = $2 AND cardinality(n.acl) = 0 \
+                     AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_records r WHERE r.project_key = $1 AND r.entity_id = n.id)",
+                    &[&key, &canonical_key(name)],
+                )
+                .await
+                .map_err(db)?;
+            match shared {
+                Some(row) => {
+                    let id: i64 = row.get(0);
+                    client
+                        .execute(
+                            "UPDATE llmwiki_kg_entities SET entity_type = CASE WHEN entity_type = 'other' THEN $2 ELSE entity_type END, \
+                             description = CASE WHEN description = '' THEN $3 ELSE description END, updated_at = now() WHERE id = $1",
+                            &[&id, &entity_type, &trim_text(description, 400)],
+                        )
+                        .await
+                        .map_err(db)?;
+                    id
+                }
+                None => insert_record_entity(client, key, name, &entity_type, description, placeholder).await?,
+            }
+        }
+        None => insert_record_entity(client, key, placeholder, &entity_type, description, record_key).await?,
+    };
+    client
+        .execute(
+            "INSERT INTO llmwiki_kg_records (project_key, record_key, entity_id) VALUES ($1,$2,$3) ON CONFLICT (project_key, record_key) DO UPDATE SET entity_id = EXCLUDED.entity_id",
+            &[&key, &record_key, &id],
+        )
+        .await
+        .map_err(db)?;
+    Ok(id)
+}
+
+/// Write a synced row's graph facts from its columns (no LLM). `source_path`
+/// is the row's file; its passages are cut as the passage index cuts them,
+/// so evidence points at the same passages. Re-sending a changed row closes
+/// the facts it no longer states, as for documents. Returns (entities, facts).
+pub async fn store_record_graph(project_path: &str, source_path: &str, record: &RecordGraph) -> Result<(usize, usize), String> {
+    let rel = source_rel_for(project_path, source_path)?;
+    let key = project_key(project_path);
+    let abs = std::path::Path::new(project_path).join(&rel);
+    let text = crate::agent::tools::read_source_text(&abs).ok_or_else(|| format!("{rel} could not be read"))?;
+    let chunks: Vec<ChunkText> = crate::commands::source_index::chunk_source_text(&text)
+        .into_iter()
+        .map(|c| ChunkText {
+            index: c.index as i32,
+            hash: crate::commands::source_index::md5_hex(&c.content.replace('\0', "")),
+            heading: c.heading_path,
+            page: c.page_start,
+            content: c.content,
+        })
+        .collect();
+    if chunks.is_empty() {
+        return Err(format!("{rel} is empty"));
+    }
+    let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let _guard = write_lock().lock().await;
+    client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
+    let result = async {
+        let mut seed: HashMap<String, i64> = HashMap::new();
+        let mut names: HashMap<String, String> = HashMap::new();
+        let id = resolve_record_entity(&client, &key, &record.key, Some(&record.name), &record.key, &record.entity_type, &record.description).await?;
+        seed.insert(canonical_key(&record.key), id);
+        for link in &record.relations {
+            let target = resolve_record_entity(&client, &key, &link.key, None, &link.placeholder, &link.entity_type, "").await?;
+            seed.insert(canonical_key(&link.key), target);
+            if let Some(row) = client.query_opt("SELECT name FROM llmwiki_kg_entities WHERE id = $1", &[&target]).await.map_err(|err| db_error("record target failed", err))? {
+                names.insert(link.key.clone(), row.get(0));
+            }
+        }
+        let extraction = record_extraction(record, &chunks, &names);
+        let counts = store_extractions_inner(&client, &key, &rel, &[(extraction, chunks.clone())], &hashes, RECORDS_MODEL, &[], &seed).await?;
+        client
+            .execute(
+                "INSERT INTO llmwiki_kg_sources (project_key, source_path, content_hash, model, entities, facts, built_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT (project_key, source_path) DO UPDATE SET \
+                 content_hash = EXCLUDED.content_hash, model = EXCLUDED.model, entities = EXCLUDED.entities, facts = EXCLUDED.facts, built_at = now()",
+                &[&key, &rel, &sha256_hex(&text), &RECORDS_MODEL, &(counts.0 as i32), &(counts.1 as i32)],
+            )
+            .await
+            .map_err(|err| db_error("record graph source failed", err))?;
+        Ok::<_, String>(counts)
+    }
+    .await;
+    match result {
+        Ok(counts) => {
+            client.batch_execute("COMMIT").await.map_err(|err| format!("graph commit failed: {err}"))?;
+            Ok(counts)
+        }
+        Err(err) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(err)
+        }
+    }
 }
 
 /// Remove a deleted source's evidence, and any facts and entities it alone
@@ -2646,9 +2910,9 @@ mod tests {
         let entity = |n: &str| ExtractedEntity { name: n.into(), entity_type: "organization".into(), ..Default::default() };
         // A shared document fact, and one fact Asha stated in her chat.
         let doc = Extraction { entities: vec![entity("Northstar"), entity("TrailPoints")], facts: vec![fact("Northstar", "runs", "TrailPoints", "Northstar runs TrailPoints.")] };
-        store_extractions_inner(&client, &key, "raw/sources/a.md", &[(doc, vec![chunk(1, "Northstar runs TrailPoints.")])], &["h1".into()], "m", &[]).await.unwrap();
+        store_extractions_inner(&client, &key, "raw/sources/a.md", &[(doc, vec![chunk(1, "Northstar runs TrailPoints.")])], &["h1".into()], "m", &[], &HashMap::new()).await.unwrap();
         let chat = Extraction { entities: vec![entity("Northstar"), entity("Acme Ltd")], facts: vec![fact("Northstar", "acquires", "Acme Ltd", "Northstar is acquiring Acme Ltd.")] };
-        store_extractions_inner(&client, &key, "conversations/s1", &[(chat, vec![chunk(1, "Northstar is acquiring Acme Ltd.")])], &["h1".into()], "m", &["usr_asha".into()]).await.unwrap();
+        store_extractions_inner(&client, &key, "conversations/s1", &[(chat, vec![chunk(1, "Northstar is acquiring Acme Ltd.")])], &["h1".into()], "m", &["usr_asha".into()], &HashMap::new()).await.unwrap();
 
         let facts = |e: GraphEvidence| e.facts.into_iter().map(|f| f.statement).collect::<Vec<_>>();
         let asha = facts(graph_evidence(&client, &key, "Northstar", 30, "usr_asha").await.unwrap().unwrap());
@@ -2665,7 +2929,7 @@ mod tests {
         assert!(asha_hood.edges.iter().any(|e| e.statement.contains("Acme")));
         // A document stating the same fact makes it shared.
         let doc2 = Extraction { entities: vec![], facts: vec![fact("Northstar", "acquires", "Acme Ltd", "Northstar is acquiring Acme Ltd.")] };
-        store_extractions_inner(&client, &key, "raw/sources/b.md", &[(doc2, vec![chunk(1, "x")])], &["h1".into()], "m", &[]).await.unwrap();
+        store_extractions_inner(&client, &key, "raw/sources/b.md", &[(doc2, vec![chunk(1, "x")])], &["h1".into()], "m", &[], &HashMap::new()).await.unwrap();
         let ravi = facts(graph_evidence(&client, &key, "Northstar", 30, "usr_ravi").await.unwrap().unwrap());
         assert!(ravi.iter().any(|s| s.contains("Acme")), "{ravi:?}");
         for table in ["llmwiki_kg_evidence", "llmwiki_kg_facts", "llmwiki_kg_entities", "llmwiki_kg_chunks_done"] {

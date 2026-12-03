@@ -67,6 +67,10 @@ pub struct SyncDocument {
     /// Anything else about the record; kept in frontmatter.
     #[serde(default)]
     pub metadata: Option<Value>,
+    /// "records" for rows synced as graph facts (`sync_records`): the file
+    /// is marked so ingest only indexes its passages.
+    #[serde(skip)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,6 +201,9 @@ pub fn render_record(connector: &str, table: &str, doc: &SyncDocument) -> String
     let title = if doc.title.trim().is_empty() { doc.id.as_str() } else { doc.title.trim() };
     out.push_str(&format!("title: {}\n", yaml_string(title)));
     out.push_str(&format!("source_connector: {connector}\nsource_table: {table}\n"));
+    if let Some(mode) = doc.mode.as_deref() {
+        out.push_str(&format!("source_mode: {mode}\n"));
+    }
     out.push_str(&format!("external_id: {}\n", yaml_string(&doc.id)));
     if let Some(url) = doc.url.as_deref().filter(|u| !u.trim().is_empty()) {
         out.push_str(&format!("url: {}\n", yaml_string(url.trim())));
@@ -390,6 +397,220 @@ pub async fn finish_snapshot(project_path: &str, connector: &str, req: &Snapshot
     Ok(outcome)
 }
 
+// ── Records mode ─────────────────────────────────────────────────────────
+
+/// `POST …/records/{connector}`: rows of one table, written to the knowledge
+/// graph directly (no LLM): each row an entity, each column a fact, each
+/// foreign key a relation to the row it names (plans/dlt-integration.md,
+/// phase 3). Rows go through the same ledger as documents, so unchanged rows
+/// are skipped, deletes and snapshot runs work the same, and each row is
+/// also a small source file whose passage is searchable.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordsRequest {
+    #[serde(default = "default_table")]
+    pub table: String,
+    /// What a row is ("customer"); default: the table name made singular.
+    #[serde(default)]
+    pub entity_type: Option<String>,
+    #[serde(default = "default_id_column")]
+    pub id_column: String,
+    /// The column naming the row; default: name, title, full_name, … else "<type> <id>".
+    #[serde(default)]
+    pub name_column: Option<String>,
+    #[serde(default)]
+    pub relations: Vec<RecordRelation>,
+    /// Rows, as column → value.
+    #[serde(default)]
+    pub upserts: Vec<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// A foreign key: `column` holds the id of a row in `table` (same connector).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordRelation {
+    pub column: String,
+    pub table: String,
+    /// The relation's name; default: the column without `_id` ("customer_id" → "customer").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
+    /// The target's entity type; default: its table made singular.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+}
+
+fn default_id_column() -> String {
+    "id".to_string()
+}
+
+const NAME_COLUMNS: &[&str] = &["name", "title", "full_name", "display_name", "label", "subject", "summary"];
+const MAX_ATTRIBUTES: usize = 60;
+
+/// "customers" → "customer", "companies" → "company".
+pub fn singular(table: &str) -> String {
+    let t = table.trim();
+    if let Some(stem) = t.strip_suffix("ies").filter(|s| !s.is_empty()) {
+        format!("{stem}y")
+    } else if t.ends_with("ss") || t.ends_with("us") {
+        t.to_string()
+    } else if let Some(stem) = t.strip_suffix('s').filter(|s| !s.is_empty()) {
+        stem.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// A value as text: strings as they are, other scalars printed, lists and
+/// objects as compact JSON; None for null and empty.
+fn value_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Null => return None,
+        Value::String(s) => s.trim().to_string(),
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        other => other.to_string(),
+    };
+    (!text.is_empty()).then(|| crate::agent::tools::trim_text(&text, 300))
+}
+
+/// The ledger key and graph key of a row.
+pub fn record_key(connector: &str, table: &str, id: &str) -> String {
+    format!("record {connector} {table} {}", &sha256_hex(id)[..16])
+}
+
+fn relation_predicate(rel: &RecordRelation) -> String {
+    match rel.predicate.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None => {
+            let c = rel.column.trim();
+            let stem = c.strip_suffix("_id").or_else(|| c.strip_suffix("Id")).unwrap_or(c);
+            if stem.is_empty() { c.to_string() } else { stem.to_string() }
+        }
+    }
+}
+
+/// A row as the document the ledger keeps and the facts the graph gets.
+pub fn record_row(connector: &str, req: &RecordsRequest, row: &serde_json::Map<String, Value>) -> Result<(SyncDocument, crate::commands::knowledge_graph::RecordGraph), String> {
+    use crate::commands::knowledge_graph::{RecordGraph, RecordLink};
+    let id = row.get(&req.id_column).and_then(value_text).ok_or_else(|| format!("column {} (the id) is missing", req.id_column))?;
+    let entity_type = req.entity_type.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| singular(&req.table));
+    let name_column = match req.name_column.as_deref().filter(|c| !c.trim().is_empty()) {
+        Some(c) => Some(c.to_string()),
+        None => NAME_COLUMNS.iter().find(|c| row.get(**c).and_then(value_text).is_some()).map(|c| c.to_string()),
+    };
+    let name = name_column.as_deref().and_then(|c| row.get(c)).and_then(value_text).unwrap_or_else(|| format!("{entity_type} {id}"));
+    let skip = |column: &str| {
+        column == req.id_column || Some(column) == name_column.as_deref() || column.starts_with('_') || req.relations.iter().any(|r| r.column == column)
+    };
+    let attributes: Vec<(String, String)> = row
+        .iter()
+        .filter(|(column, _)| !skip(column))
+        .filter_map(|(column, value)| value_text(value).map(|v| (column.clone(), v)))
+        .take(MAX_ATTRIBUTES)
+        .collect();
+    let relations: Vec<RecordLink> = req
+        .relations
+        .iter()
+        .filter_map(|rel| {
+            let target = row.get(&rel.column).and_then(value_text)?;
+            let target_type = rel.entity_type.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| singular(&rel.table));
+            Some(RecordLink {
+                predicate: relation_predicate(rel),
+                key: record_key(connector, &rel.table, &target),
+                placeholder: format!("{target_type} {target}"),
+                entity_type: target_type,
+            })
+        })
+        .collect();
+    let mut content = format!("{} record `{}` in {connector} / {}.\n\n", capitalised(&entity_type), id, req.table);
+    for (column, value) in &attributes {
+        content.push_str(&format!("- **{column}**: {value}\n"));
+    }
+    for link in &relations {
+        content.push_str(&format!("- **{}**: {}\n", link.predicate, link.placeholder));
+    }
+    let doc = SyncDocument {
+        id: id.clone(),
+        title: name.clone(),
+        content,
+        url: row.get("url").or_else(|| row.get("html_url")).and_then(value_text).filter(|u| u.starts_with("http")),
+        updated_at: ["updated_at", "updatedAt", "modified_at"].iter().find_map(|c| row.get(*c).and_then(value_text)),
+        folder: None,
+        // In the hash: a changed mapping rewrites the row's facts.
+        metadata: Some(serde_json::json!({ "entityType": entity_type, "relations": req.relations })),
+        mode: Some("records".to_string()),
+    };
+    let graph = RecordGraph {
+        key: record_key(connector, &req.table, &id),
+        name,
+        entity_type: entity_type.clone(),
+        description: format!("{} record {id} in {connector}/{}", capitalised(&entity_type), req.table),
+        listed_in: format!("{connector}/{}", req.table),
+        attributes,
+        relations,
+    };
+    Ok((doc, graph))
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+/// Records added or changed and the graph counts they produced.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordsOutcome {
+    #[serde(flatten)]
+    pub sync: SyncOutcome,
+    pub facts: usize,
+}
+
+/// Apply a batch of rows: the ledger and files as for documents, then each
+/// written row's graph facts. Written files are still queued (ingest only
+/// indexes a record's passages); deleted ones go to the delete cascade,
+/// which removes their facts.
+pub async fn sync_records(project_path: &str, connector: &str, req: &RecordsRequest) -> Result<RecordsOutcome, String> {
+    if req.id_column.trim().is_empty() {
+        return Err("idColumn must be a column name".to_string());
+    }
+    for rel in &req.relations {
+        if !valid_name(&rel.table) {
+            return Err(format!("relation table must be lowercase letters, digits, _ or - (got {:?})", rel.table));
+        }
+    }
+    let mut graphs = std::collections::HashMap::new();
+    let mut docs = Vec::new();
+    let mut failed = Vec::new();
+    for row in &req.upserts {
+        match record_row(connector, req, row) {
+            Ok((doc, graph)) => {
+                graphs.insert(doc.id.clone(), graph);
+                docs.push(doc);
+            }
+            Err(error) => failed.push(SyncItemResult { id: String::new(), status: "error".into(), path: None, error: Some(error) }),
+        }
+    }
+    let batch = SyncRequest { table: req.table.clone(), upserts: docs, deletes: req.deletes.clone(), run_id: req.run_id.clone() };
+    let mut sync = sync_documents(project_path, connector, &batch).await?;
+    let mut facts = 0;
+    for result in sync.results.iter_mut().filter(|r| r.status == "added" || r.status == "updated") {
+        let (Some(path), Some(graph)) = (result.path.clone(), graphs.get(&result.id)) else { continue };
+        match crate::commands::knowledge_graph::store_record_graph(project_path, &path, graph).await {
+            Ok((_, n)) => facts += n,
+            Err(err) => {
+                result.status = "error".into();
+                result.error = Some(format!("graph: {err}"));
+            }
+        }
+    }
+    sync.results.extend(failed);
+    Ok(RecordsOutcome { sync, facts })
+}
+
 /// An upstream timestamp Postgres can store (RFC 3339 after normalising), or none.
 fn parsed_time(value: Option<&str>) -> Option<String> {
     crate::commands::memory::parse_when(value?).map(|t| t.to_rfc3339())
@@ -398,6 +619,7 @@ fn parsed_time(value: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn doc(id: &str, title: &str, content: &str) -> SyncDocument {
         SyncDocument { id: id.into(), title: title.into(), content: content.into(), ..Default::default() }
@@ -498,5 +720,115 @@ mod tests {
         assert!(other_table.results.is_empty(), "other tables are untouched");
         std::fs::remove_dir_all(&dir).ok();
         set_active_config(None);
+    }
+
+    fn row(value: serde_json::Value) -> serde_json::Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn rows_become_entities_facts_and_relations() {
+        assert_eq!(singular("customers"), "customer");
+        assert_eq!(singular("companies"), "company");
+        assert_eq!(singular("status"), "status");
+        let req = RecordsRequest {
+            table: "orders".into(),
+            id_column: "id".into(),
+            relations: vec![RecordRelation { column: "customer_id".into(), table: "customers".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let (doc, graph) = record_row("crm", &req, &row(json!({"id": 17, "title": "Order 17", "amount": 1200.5, "paid": true, "note": null, "customer_id": "c1", "_dlt_id": "x"}))).unwrap();
+        assert_eq!(doc.id, "17");
+        assert_eq!(graph.name, "Order 17");
+        assert_eq!(graph.entity_type, "order");
+        assert_eq!(graph.attributes, vec![("amount".to_string(), "1200.5".to_string()), ("paid".to_string(), "true".to_string())]);
+        assert_eq!(graph.relations.len(), 1);
+        assert_eq!(graph.relations[0].predicate, "customer");
+        assert_eq!(graph.relations[0].key, record_key("crm", "customers", "c1"));
+        assert_eq!(graph.relations[0].placeholder, "customer c1");
+        let file = render_record("crm", "orders", &doc);
+        assert!(file.contains("source_mode: records\n"), "{file}");
+        assert!(file.contains("- **amount**: 1200.5\n- **paid**: true\n- **customer**: customer c1\n"), "{file}");
+        // No name column: "<type> <id>"; no id: an error.
+        let (_, unnamed) = record_row("crm", &RecordsRequest { table: "customers".into(), id_column: "id".into(), ..Default::default() }, &row(json!({"id": "c9", "plan": "pro"}))).unwrap();
+        assert_eq!(unnamed.name, "customer c9");
+        assert!(record_row("crm", &req, &row(json!({"title": "x"}))).is_err());
+        // A changed mapping is a changed record.
+        let other = RecordsRequest { entity_type: Some("purchase".into()), ..req.clone() };
+        let (doc2, _) = record_row("crm", &other, &row(json!({"id": 17, "title": "Order 17", "amount": 1200.5, "paid": true, "customer_id": "c1"}))).unwrap();
+        assert_ne!(content_hash(&doc), content_hash(&doc2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn records_become_graph_facts_against_postgres() {
+        use crate::commands::source_index::{active_client, set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let dir = std::env::temp_dir().join(format!("llm-wiki-records-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.to_string_lossy().to_string();
+        let key = project_key(&project);
+        let client = active_client().await.unwrap();
+        let facts = |predicate: &'static str| {
+            let client = client.clone();
+            let key = key.clone();
+            async move {
+                client
+                    .query(
+                        "SELECT s.name, coalesce(o.name, f.object_value) FROM llmwiki_kg_facts f JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
+                         LEFT JOIN llmwiki_kg_entities o ON o.id = f.object_id WHERE f.project_key = $1 AND f.predicate = $2 AND f.invalid_at IS NULL ORDER BY 1, 2",
+                        &[&key, &predicate],
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let orders = |rows: Vec<serde_json::Value>, deletes: Vec<&str>| RecordsRequest {
+            table: "orders".into(),
+            id_column: "id".into(),
+            relations: vec![RecordRelation { column: "customer_id".into(), table: "customers".into(), predicate: Some("placed_by".into()), ..Default::default() }],
+            upserts: rows.into_iter().map(row).collect(),
+            deletes: deletes.into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        let customers = |rows: Vec<serde_json::Value>| RecordsRequest { table: "customers".into(), id_column: "id".into(), upserts: rows.into_iter().map(row).collect(), ..Default::default() };
+
+        // An order before its customer: the relation points at a placeholder.
+        let first = sync_records(&project, "crm", &orders(vec![json!({"id": 1, "title": "Order 1", "amount": 50, "customer_id": "c1"})], vec![])).await.unwrap();
+        assert_eq!(first.sync.results[0].status, "added");
+        assert!(first.facts >= 3, "{first:?}");
+        assert_eq!(facts("placed_by").await, vec![("Order 1".to_string(), "customer c1".to_string())]);
+        // The customer arrives: same entity, now named; two customers called the same stay apart.
+        sync_records(&project, "crm", &customers(vec![json!({"id": "c1", "name": "Acme", "plan": "pro"}), json!({"id": "c2", "name": "Acme", "plan": "free"})])).await.unwrap();
+        assert_eq!(facts("placed_by").await, vec![("Order 1".to_string(), "Acme".to_string())]);
+        let statement: String = client
+            .query_one("SELECT statement FROM llmwiki_kg_facts WHERE project_key = $1 AND predicate = 'placed_by'", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(statement, "Order 1 — placed by: Acme", "the placeholder's name is replaced");
+        let plans = facts("plan").await;
+        assert_eq!(plans.len(), 2, "{plans:?}");
+        assert!(plans.contains(&("Acme".to_string(), "pro".to_string())) && plans.iter().any(|(n, v)| n != "Acme" && v == "free"), "{plans:?}");
+        // Unchanged rows do nothing; a changed value closes the old fact.
+        let again = sync_records(&project, "crm", &customers(vec![json!({"id": "c1", "name": "Acme", "plan": "pro"})])).await.unwrap();
+        assert_eq!(again.sync.results[0].status, "unchanged");
+        sync_records(&project, "crm", &customers(vec![json!({"id": "c1", "name": "Acme", "plan": "enterprise"})])).await.unwrap();
+        let plans = facts("plan").await;
+        assert!(plans.contains(&("Acme".to_string(), "enterprise".to_string())) && !plans.contains(&("Acme".to_string(), "pro".to_string())), "{plans:?}");
+        let path = first.sync.results[0].path.clone().unwrap();
+        // A deleted row's facts go with the delete cascade (kg_remove_source).
+        let gone = sync_records(&project, "crm", &orders(vec![], vec!["1"])).await.unwrap();
+        assert_eq!(gone.sync.delete.len(), 1);
+        crate::commands::knowledge_graph::remove_source_graph(&project, &path).await.unwrap();
+        assert!(facts("placed_by").await.is_empty());
+        assert_eq!(facts("plan").await.len(), 2, "the customers are untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

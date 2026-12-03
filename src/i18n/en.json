@@ -1380,7 +1380,8 @@
     },
     "modes": {
       "documents": "Documents → wiki",
-      "messages": "Messages → memory"
+      "messages": "Messages → memory",
+      "records": "Rows → knowledge graph"
     },
     "schedules": {
       "0": "Manual only",

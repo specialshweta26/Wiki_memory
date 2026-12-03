@@ -19,6 +19,12 @@ Two modes:
   source files that are ingested into the wiki, and rows marked deleted (dlt's
   ``hard_delete`` column, ``_deleted`` by default) are removed together with
   the wiki pages, passages and graph facts built from them.
+- ``records``: each row is an entity in the knowledge graph, written
+  directly with no LLM — its columns become facts, and foreign keys (dlt's
+  ``references`` table hint, which ``sql_database`` fills from the database,
+  or ``records={"orders": {"relations": [{"column": "customer_id", "table":
+  "customers"}]}}``) become relations to the rows they point at. Sent to
+  ``POST /projects/{id}/records/{connector}``; deletes work as for documents.
 - ``messages``: each row is a chat message — ``id``, ``thread_id``,
   ``speaker``, ``text``, ``sent_at``, optional ``user_id`` — added to memory
   in threads, dated by ``sent_at``.
@@ -206,6 +212,112 @@ def to_message_turns(rows: Iterable[Mapping[str, Any]], *, default_thread: str =
     return dict(threads)
 
 
+RECORD_ID_COLUMN = "_record_id"
+
+
+def _plain(value: Any) -> Any:
+    """A value the API can take as JSON (dates as ISO text)."""
+    if isinstance(value, (datetime, date)):
+        return iso(value)
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def table_relations(table: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Relations from a dlt table's ``references`` hint (single-column foreign keys)."""
+    relations = []
+    for ref in (table or {}).get("references") or []:
+        if not isinstance(ref, Mapping):
+            continue
+        columns = list(ref.get("columns") or [])
+        target = ref.get("referenced_table")
+        if len(columns) != 1 or not target:
+            continue
+        relation: dict[str, Any] = {"column": columns[0], "table": sync_table_name({"name": target})}
+        if ref.get("label"):
+            relation["predicate"] = str(ref["label"])
+        relations.append(relation)
+    return relations
+
+
+def record_id_column(table: Mapping[str, Any] | None, id_column: str | None = None) -> str:
+    """The column the server takes a row's id from: the one given, the table's
+    single primary key, else ``_record_id`` (compound keys, joined with ``:``)."""
+    keys, _ = table_keys(table)
+    if id_column:
+        return id_column
+    if len(keys) == 1:
+        return keys[0]
+    return RECORD_ID_COLUMN if keys else "id"
+
+
+def to_records(
+    rows: Iterable[Mapping[str, Any]],
+    table: Mapping[str, Any] | None = None,
+    *,
+    id_column: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Map rows to the records API's upserts and deleted ids; rows with a
+    compound key get it as ``_record_id`` (see ``record_id_column``)."""
+    keys, deleted_column = table_keys(table)
+    compound = record_id_column(table, id_column) == RECORD_ID_COLUMN
+    upserts: list[dict[str, Any]] = []
+    deletes: list[str] = []
+    for raw in rows:
+        row = dict(raw)
+        record_id = _row_id(row, keys, id_column)
+        if not record_id:
+            continue
+        if _is_deleted(row, deleted_column):
+            deletes.append(record_id)
+            continue
+        clean = {k: _plain(v) for k, v in row.items() if not k.startswith("_dlt") and k not in TOMBSTONE_COLUMNS and k != deleted_column}
+        if compound:
+            clean[RECORD_ID_COLUMN] = record_id
+        upserts.append(clean)
+    return upserts, deletes
+
+
+def send_records(
+    client: MemoryClient,
+    connector: str,
+    table: Mapping[str, Any],
+    rows: list[Mapping[str, Any]],
+    *,
+    run_id: str | None = None,
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+    id_column: str | None = None,
+) -> dict[str, Any] | None:
+    """One batch of rows to the records API. ``records[table]`` may set
+    ``entity_type``, ``name_column`` and ``relations`` (added to those dlt knows)."""
+    upserts, deletes = to_records(rows, table, id_column=id_column)
+    if not upserts and not deletes:
+        return None
+    name = sync_table_name(table)
+    spec = dict((records or {}).get(name) or {})
+    relations = {r["column"]: r for r in table_relations(table)}
+    for relation in spec.get("relations") or []:
+        relations[relation["column"]] = dict(relation)
+    kwargs: dict[str, Any] = {
+        "table": name,
+        "upserts": upserts,
+        "deletes": deletes,
+        "id_column": record_id_column(table, id_column),
+        "relations": list(relations.values()),
+    }
+    for key in ("entity_type", "name_column"):
+        if spec.get(key):
+            kwargs[key] = spec[key]
+    if run_id:
+        kwargs["run_id"] = run_id
+    return client.sync_records(connector, **kwargs)
+
+
 def _terminal(exc: Exception) -> bool:
     """4xx: a bad key, project or payload — retrying the batch cannot help."""
     status = getattr(exc, "status", None)
@@ -278,6 +390,7 @@ def agilitas_mind(
     on_result: Callable[[dict[str, Any]], None] | None = None,
     run_id: str | None = None,
     on_table: Callable[[str], None] | None = None,
+    records: Mapping[str, Mapping[str, Any]] | None = None,
     **mapping: Any,
 ) -> Any:
     """A dlt destination that syncs every batch into Agilitas-Mind.
@@ -290,14 +403,16 @@ def agilitas_mind(
     ``on_result`` receives each batch's sync response (documents mode).
     ``run_id`` stamps every record sent as part of one full load (see
     ``sync_snapshot``); ``on_table`` is told each table name it sees.
+    ``records`` (records mode) maps a table to ``entity_type``,
+    ``name_column`` and extra ``relations``.
     """
     try:
         import dlt
         from dlt.common.destination.exceptions import DestinationTerminalException
     except ImportError as exc:  # pragma: no cover - exercised only without the extra
         raise ImportError('Install dlt to use this destination: pip install "llmwiki[dlt]"') from exc
-    if mode not in ("documents", "messages"):
-        raise ValueError("mode must be 'documents' or 'messages'")
+    if mode not in ("documents", "messages", "records"):
+        raise ValueError("mode must be 'documents', 'messages' or 'records'")
     target = client or MemoryClient(project_id=project_id)
 
     @dlt.destination(
@@ -316,6 +431,10 @@ def agilitas_mind(
         try:
             if mode == "messages":
                 send_messages(target, connector, rows, user_id=user_id, table=table)
+            elif mode == "records":
+                result = send_records(target, connector, table, rows, run_id=run_id, records=records, id_column=mapping.get("id_column"))
+                if result is not None and on_result is not None:
+                    on_result(result)
             else:
                 result = send_documents(target, connector, table, rows, run_id=run_id, **mapping)
                 if result is not None and on_result is not None:

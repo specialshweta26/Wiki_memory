@@ -1,3 +1,4 @@
+import { isRecordSource } from "@/lib/record-source"
 import {
   createDirectory,
   deleteFile,
@@ -741,6 +742,17 @@ async function autoIngestImpl(
     detail: "Reading source...",
     filesWritten: [],
   })
+
+  // Rows synced in records mode: the server wrote their graph facts from
+  // their columns; only the passage is indexed here.
+  if (/\.md$/i.test(fileName)) {
+    const head = (await tryReadFile(sp)).slice(0, 4000)
+    if (isRecordSource(head)) {
+      await indexSourcePassages(pp, sp, activityId)
+      useActivityStore.getState().updateItem(activityId, { status: "done", detail: "Structured record: passage indexed" })
+      return []
+    }
+  }
 
   // ── MinerU preprocessing for PDF files ──
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""

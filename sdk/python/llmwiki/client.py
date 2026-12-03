@@ -187,6 +187,41 @@ class MemoryClient:
         connector_path = urllib.parse.quote(connector, safe="")
         return self._request("POST", self._project_path(project_id, f"/sync/{connector_path}"), body=body)
 
+    def sync_records(
+        self,
+        connector: str,
+        *,
+        table: str = "items",
+        upserts: list[Mapping[str, Any]] | None = None,
+        deletes: list[str] | None = None,
+        entity_type: str | None = None,
+        id_column: str = "id",
+        name_column: str | None = None,
+        relations: list[Mapping[str, Any]] | None = None,
+        run_id: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Sync table rows into the knowledge graph directly, no LLM.
+
+        Each row (column -> value) becomes an entity of ``entity_type`` (default:
+        the table name made singular) named by ``name_column`` (default: name,
+        title, ...), each other column a fact about it, and each relation
+        ``{column, table, predicate?}`` a link to the entity of the row whose id
+        the column holds. Unchanged rows are no-ops; ``deletes`` are ids removed
+        upstream. End a full load with ``sync_finish`` as for documents.
+        """
+        body: dict[str, Any] = {"table": table, "idColumn": id_column, "upserts": list(upserts or []), "deletes": list(deletes or [])}
+        if entity_type:
+            body["entityType"] = entity_type
+        if name_column:
+            body["nameColumn"] = name_column
+        if relations:
+            body["relations"] = [dict(r) for r in relations]
+        if run_id:
+            body["runId"] = run_id
+        connector_path = urllib.parse.quote(connector, safe="")
+        return self._request("POST", self._project_path(project_id, f"/records/{connector_path}"), body=body)
+
     def sync_finish(
         self,
         connector: str,

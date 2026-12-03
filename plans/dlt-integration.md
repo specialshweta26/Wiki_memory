@@ -179,8 +179,44 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
   a folder outside the allowed roots failed with that reason on the connector; a snapshot of 2 then 1 records
   removed the missing one and an empty snapshot was refused; forgetting one message removed only the memory drawn
   from it.
-- **Not yet:** records mode (phase 3), and ready-made Notion / Slack / Google Drive kinds in the UI (they run today
-  as `rest_api` configs or as client-side pipelines).
+- **Not yet (then):** records mode — built next, below.
+
+## Status (2026-12-03, latest): phase 3 records mode built
+
+- **Server:** `POST /projects/{id}/records/{connector}` `{table, entityType?, idColumn?, nameColumn?, relations:
+  [{column, table, predicate?, entityType?}], upserts: [row], deletes: [id], runId?}`
+  (`source_sync::sync_records`). Rows go through the same ledger as documents, so unchanged rows are no-ops and
+  deletes and snapshot runs (`…/sync/{connector}/finish`) work the same.
+- **Graph, no LLM** (`knowledge_graph::store_record_graph`):
+  - Each row is an entity of `entityType` (default: the table name made singular), named by `nameColumn` (default:
+    name, title, full_name, …, else "<type> <id>").
+  - Each other column is a fact, and every row also gets `listed_in: <connector>/<table>`.
+  - Each relation is a link to the entity of the row whose id the column holds.
+  - Rows are found again by (connector, table, id) in `llmwiki_kg_records`, not by name, so two customers called
+    "Acme" stay apart.
+  - A row whose name matches an entity that documents already mention, and that no other row claims, joins it, so
+    CRM rows connect to what the wiki says.
+  - A row pointed at before it is synced is a placeholder ("customer c1"); when it arrives, its name and the
+    statements that pointed at it are updated.
+  - A changed value closes the old fact (kept as history) and opens the new one, as for documents.
+- **Passages:** each row is also a small Markdown file marked `source_mode: records`. Ingest only indexes its
+  passage, with no wiki pages and no LLM (`src/lib/record-source.ts`). Evidence is cut the way the passage index cuts
+  it, so facts cite real passages. The graph's LLM build skips these sources.
+- **SDK:** `MemoryClient.sync_records(...)` and `agilitas_mind(mode="records", records={table: {entity_type,
+  name_column, relations}})`. Foreign keys come from dlt's `references` table hint, which `sql_database(...,
+  resolve_foreign_keys=True)` fills from the database; given relations are added to them. A table's single primary
+  key is the id; compound keys are joined as `_record_id`. Managed connectors accept mode `records` (Settings →
+  Connectors, mapping under `config.mapping.records`).
+- **Checked end to end** on the local web app with a two-table SQLite database (customers, orders with a foreign
+  key) through `sql_database` and `sync_snapshot`:
+  - 7 entities and one `customer` relation per order. Orders were loaded before customers, and every relation still
+    resolved to the customer's name.
+  - 7 passages indexed with no LLM call and no wiki pages; every evidence row matches a passage.
+  - After changing a plan and deleting an order, a reload updated 1 row and removed the order with its 3 facts, and
+    the old plan was closed. A third run changed nothing.
+  - Graph search for "Which orders did Halcyon Freight place?" returns the customer and its orders with evidence.
+- **Not yet:** ready-made Notion / Slack / Google Drive kinds in the Connectors UI (today: `rest_api` configs or
+  client-side pipelines), and multi-column foreign keys (single-column only).
 
 ## 5. Plan and checks
 
@@ -190,7 +226,7 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
 | 2 | `llmwiki.dlt` destination (documents + messages modes), timestamp normalisation, terminal errors | The §2 spike pointed at a real server: run 1 adds 2 docs, run 2 updates 1 / deletes 1 / adds 1, run 3 sends nothing |
 | 3 | Examples: Notion (Cognee's `notion_source` row shape), filesystem folder of Markdown/PDF, Slack → memories | Each syncs into a test project and answers a question with a citation back to the source URL |
 | 4 | Connector worker + UI (phase 2) — **done** | A scheduled sync shows runs and counts on the connector in Settings → Connectors |
-| 5 | Records mode (phase 3) | A two-table SQL source yields entities and one relation per foreign key, no LLM calls |
+| 5 | Records mode (phase 3) — **done** | A two-table SQL source yields entities and one relation per foreign key, no LLM calls |
 
 ## 6. Risks and open questions
 

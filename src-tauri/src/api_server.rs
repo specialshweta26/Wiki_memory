@@ -395,6 +395,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
             | (&Method::Post, ["projects", _, "pages", "write"])
             | (&Method::Post, ["projects", _, "sync", _])
             | (&Method::Post, ["projects", _, "sync", _, "finish"])
+            | (&Method::Post, ["projects", _, "records", _])
             | (&Method::Post, ["projects", _, "memories", "forget-messages"])
     );
     let project = match parts {
@@ -460,6 +461,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         }
         (&Method::Post, ["projects", project_id, "sync", connector]) => handle_source_sync(host, project_id, connector, body),
         (&Method::Post, ["projects", project_id, "sync", connector, "finish"]) => handle_source_sync_finish(host, project_id, connector, body),
+        (&Method::Post, ["projects", project_id, "records", connector]) => handle_records_sync(host, project_id, connector, body),
         (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
         (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
@@ -4171,6 +4173,46 @@ fn handle_source_sync(host: &dyn ApiHost, project_id: &str, connector: &str, bod
             "deleted": count("deleted"), "unknown": count("unknown"), "errors": count("error"),
         },
         "results": outcome.results,
+        "queued": queued,
+    }))
+}
+
+/// `POST …/records/{connector}` `{ table, entityType?, idColumn?, nameColumn?,
+/// relations: [{column, table, predicate?}], upserts: [row], deletes: [id],
+/// runId? }`: rows as graph facts, no LLM (see `source_sync::sync_records`).
+/// Snapshot runs end with `…/sync/{connector}/finish` as for documents.
+fn handle_records_sync(host: &dyn ApiHost, project_id: &str, connector: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: commands::source_sync::RecordsRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    let outcome = match tauri::async_runtime::block_on(commands::source_sync::sync_records(&project.path, connector, &req)) {
+        Ok(outcome) => outcome,
+        Err(e) if e.contains("must be") || e.contains("at most") => return err(400, e),
+        Err(e) => return err(500, e),
+    };
+    let queued = if outcome.sync.ingest.is_empty() && outcome.sync.delete.is_empty() {
+        Value::Null
+    } else {
+        host.after_write(&project);
+        host.queue_sync(&project, &outcome.sync).unwrap_or_else(|e| json!({ "error": e }))
+    };
+    let count = |status: &str| outcome.sync.results.iter().filter(|r| r.status == status).count();
+    ok(json!({
+        "ok": true,
+        "projectId": project.id,
+        "connector": connector,
+        "table": req.table,
+        "summary": {
+            "added": count("added"), "updated": count("updated"), "unchanged": count("unchanged"),
+            "deleted": count("deleted"), "unknown": count("unknown"), "errors": count("error"),
+            "facts": outcome.facts,
+        },
+        "results": outcome.sync.results,
         "queued": queued,
     }))
 }
