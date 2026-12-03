@@ -14,6 +14,7 @@ import {
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
+import { MemoryProposals } from "@/components/memory/memory-proposals"
 import { useWikiStore } from "@/stores/wiki-store"
 import { writeFile, readFile, deleteFile, fileExists } from "@/commands/fs"
 import { normalizePath } from "@/lib/path-utils"
@@ -467,6 +468,7 @@ export function ReviewView() {
       )}
 
       <div className="flex-1 overflow-y-auto">
+        <MemoryProposals />
         {items.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-sm text-muted-foreground">
             <CheckCircle2 className="h-8 w-8 text-muted-foreground/30" />

@@ -174,9 +174,10 @@ impl AgentRuntime {
             *viewer = request.user_id.clone().unwrap_or_default();
         }
         let learn = request.learn.then(|| (request.message.clone(), request.user_id.clone().unwrap_or_default(), request.session_id.clone().unwrap_or_default()));
+        let propose = request.memory_approval;
         let response = self.run_turn(request, cancellation, event_sink).await?;
         if let Some((message, user_id, session_id)) = learn {
-            self.learn_from_turn(message, response.message.clone(), user_id, session_id);
+            self.learn_from_turn(message, response.message.clone(), user_id, session_id, propose);
         }
         Ok(response)
     }
@@ -184,7 +185,7 @@ impl AgentRuntime {
     /// Remember what a chat turn taught about the person, in the background
     /// (the answer never waits): their facts, preferences, corrections and
     /// dated events, merged with and replacing earlier memories as needed.
-    fn learn_from_turn(&self, message: String, answer: String, user_id: String, session_id: String) {
+    fn learn_from_turn(&self, message: String, answer: String, user_id: String, session_id: String, propose: bool) {
         use crate::commands::memory;
         if crate::commands::source_index::active_config().is_none() {
             return;
@@ -201,7 +202,9 @@ impl AgentRuntime {
                 memory::ChatMessage { role: "assistant".to_string(), content: answer.chars().take(1_500).collect() },
             ];
             let scope = memory::MemoryScope { user_id: user_id.clone(), ..Default::default() };
-            if let Err(err) = memory::add_from_messages(&project_path, &messages, &scope, &session_id, &llm, embedding.as_ref()).await {
+            if let Err(err) =
+                memory::add_from_messages_opts(&project_path, &messages, &scope, &session_id, None, propose, &llm, embedding.as_ref()).await
+            {
                 eprintln!("[Memory] learning from the conversation failed: {err}");
             }
             // What the person stated also becomes graph facts (private to
@@ -1218,6 +1221,9 @@ impl AgentRuntime {
                 message,
             )
             .await;
+        if let Some(event) = Self::memory_event(&project_context) {
+            emit_event(&mut events, &event_sink, event);
+        }
         let explicit_files =
             load_explicit_context_files(&self.project_path, &request.context_files).await;
         let built_context = fit_context_to_model(
@@ -1369,7 +1375,9 @@ impl AgentRuntime {
             user_id: request.user_id.clone().unwrap_or_default(),
             ..Default::default()
         };
+        let mut saved_note: Vec<super::events::MemoryNoteItem> = Vec::new();
         if let Some(statement) = memory::explicit_memory_request(message) {
+            let statement_text = statement.clone();
             let input = memory::NewMemory {
                 kind: Some(memory::explicit_kind(&statement).to_string()),
                 content: statement,
@@ -1379,8 +1387,13 @@ impl AgentRuntime {
                 session_id: request.session_id.clone().unwrap_or_default(),
                 ..Default::default()
             };
-            if let Err(err) = memory::add_memory(&self.project_path, input, self.embedding_config.as_ref()).await {
-                eprintln!("[Memory] remember failed: {err}");
+            match memory::add_memory(&self.project_path, input, self.embedding_config.as_ref()).await {
+                Ok(saved) => saved_note.push(super::events::MemoryNoteItem {
+                    id: saved.id,
+                    content: saved.memory,
+                    kind: memory::explicit_kind(&statement_text).to_string(),
+                }),
+                Err(err) => eprintln!("[Memory] remember failed: {err}"),
             }
         }
         let session_id = request.session_id.clone().unwrap_or_default();
@@ -1397,6 +1410,12 @@ impl AgentRuntime {
                     }
                 }
                 project.memory = memory::memory_prompt_block_for_session(&memories, &session_id);
+                let used: Vec<super::events::MemoryNoteItem> = memories
+                    .iter()
+                    .filter(|m| !saved_note.iter().any(|s| s.id == m.id))
+                    .map(|m| super::events::MemoryNoteItem { id: m.id, content: m.content.clone(), kind: m.kind.clone() })
+                    .collect();
+                project.memory_note = Some((std::mem::take(&mut saved_note), used));
                 // What was said in earlier conversations, verbatim, for details
                 // the memories did not keep.
                 if let Some(block) = crate::commands::conversation::prompt_block(&earlier.unwrap_or_default()) {
@@ -1408,7 +1427,16 @@ impl AgentRuntime {
             }
             Err(err) => eprintln!("[Memory] recall skipped: {err}"),
         }
+        if !saved_note.is_empty() {
+            project.memory_note = Some((saved_note, Vec::new()));
+        }
         project
+    }
+
+    /// The chips event for a turn, when memory was saved or used.
+    fn memory_event(project: &super::context::ProjectContext) -> Option<AgentEvent> {
+        let (saved, used) = project.memory_note.clone()?;
+        (!saved.is_empty() || !used.is_empty()).then_some(AgentEvent::MemoryUsed { saved, used })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1441,6 +1469,9 @@ impl AgentRuntime {
                 message,
             )
             .await;
+        if let Some(event) = Self::memory_event(&project_context) {
+            emit_event(&mut events, &event_sink, event);
+        }
         let explicit_files =
             load_explicit_context_files(&self.project_path, &request.context_files).await;
         if !request.context_files.is_empty() {
@@ -4474,6 +4505,21 @@ fn mode_label(mode: AgentMode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_event_reports_saved_and_used_and_nothing_otherwise() {
+        use super::super::events::MemoryNoteItem;
+        let item = |id: i64, text: &str| MemoryNoteItem { id, content: text.into(), kind: "preference".into() };
+        let mut project = crate::agent::context::ProjectContext::default();
+        assert!(AgentRuntime::memory_event(&project).is_none(), "no memory, no chip");
+        project.memory_note = Some((Vec::new(), Vec::new()));
+        assert!(AgentRuntime::memory_event(&project).is_none(), "empty lists, no chip");
+        project.memory_note = Some((vec![item(1, "Always cite pages")], vec![item(2, "User studies history")]));
+        let value = serde_json::to_value(AgentRuntime::memory_event(&project).unwrap()).unwrap();
+        assert_eq!(value["type"], "memoryUsed");
+        assert_eq!(value["saved"][0]["content"], "Always cite pages");
+        assert_eq!(value["used"][0]["id"], 2);
+    }
+
     use std::fs;
     use std::path::PathBuf;
 
@@ -5308,6 +5354,7 @@ mod tests {
             schema: Some("domain schema evidence".to_string()),
             agent_workspace: "/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
 
         let faithful =

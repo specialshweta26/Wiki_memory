@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SourceIndexPanel } from "./source-index-panel"
-import { MemoryPanel } from "./memory-panel"
 import { useWikiStore } from "@/stores/wiki-store"
 import type { EmbeddingConfig } from "@/stores/wiki-store"
 import {
@@ -486,7 +485,6 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
         </>
       )}
       <SourceIndexPanel />
-      <MemoryPanel />
     </div>
   )
 }

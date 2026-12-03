@@ -8,7 +8,8 @@ import { ChatMessage, StreamingMessage, useSourceFiles, type ChatReferencePrevie
 import { AnswerDetailsPanel } from "./answer-details-panel"
 import { useAnswerDetailsStore } from "@/stores/answer-details-store"
 import { ChatInput, type ChatSendOptions } from "./chat-input"
-import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference, type ReferenceFact } from "@/stores/chat-store"
+import { useChatStore, chatMessagesToLLM, type ChatMemoryNote, type ChatMemoryNoteItem, type MessageImage, type MessageReference, type ReferenceFact } from "@/stores/chat-store"
+import { useMemorySettings } from "@/lib/memory-settings"
 import { useWikiStore } from "@/stores/wiki-store"
 import { resolveTaskLlmConfig } from "@/lib/llm-task-routing"
 import { isReasoningOnlyResponseError, streamChat } from "@/lib/llm-client"
@@ -70,6 +71,8 @@ interface BackendAgentEventPayload {
     path?: string
     existedBefore?: boolean
     previousContent?: string
+    saved?: ChatMemoryNoteItem[]
+    used?: ChatMemoryNoteItem[]
   }
 }
 
@@ -80,6 +83,13 @@ interface BackendAgentResponse {
   references?: BackendAgentReference[]
   toolEvents?: BackendAgentToolEvent[]
   userInputRequest?: ChatUserInputRequest
+  events?: BackendAgentEventPayload["event"][]
+}
+
+/** The memory chips' data from a `memoryUsed` agent event. */
+function memoryNoteFromEvent(event: BackendAgentEventPayload["event"] | undefined): ChatMemoryNote | null {
+  if (!event || event.type !== "memoryUsed") return null
+  return { saved: event.saved ?? [], used: event.used ?? [] }
 }
 
 interface AvailableAgentSkill {
@@ -813,6 +823,7 @@ export function ChatPanel() {
               .map((m) => ({ role: m.role, content: m.content }))
           let accumulated = ""
           const references: MessageReference[] = []
+          let memoryNote: ChatMemoryNote | null = null
           const backendEvents: BackendAgentToolEvent[] = []
           const fileChanges = new Map<string, ChatAgentFileChange>()
           const fileEditChanges: ChatAgentFileChange[] = []
@@ -861,6 +872,11 @@ export function ChatPanel() {
                 clearStreamTimeout()
                 resolveStream?.()
               }
+              return
+            }
+            const note = memoryNoteFromEvent(agentEvent)
+            if (note) {
+              memoryNote = note
               return
             }
             if (agentEvent.type === "messageDelta" && agentEvent.text) {
@@ -1028,7 +1044,8 @@ export function ChatPanel() {
                 includeContent: sendOptions.agentMode === "deep",
                 history: activeConvMessages,
                 historyExplicit: true,
-                learn: true,
+                learn: useMemorySettings.getState().learnFromChats,
+                memoryApproval: useMemorySettings.getState().requireApproval,
                 skills: requestSkills,
                 contextFiles: sendOptions.contextFiles,
                 skillMode: requestedSkillMode,
@@ -1063,6 +1080,7 @@ export function ChatPanel() {
             pendingUserInputRequest,
             fileEditChanges,
           )
+          if (memoryNote) useChatStore.getState().attachMemoryNote(convId, memoryNote)
           if (!pendingUserInputRequest) {
             autoOpenSingleGeneratedOutput(convId, references)
           }
@@ -1111,7 +1129,8 @@ export function ChatPanel() {
             contextFiles: sendOptions.contextFiles,
             skillMode: requestedSkillMode,
             historyExplicit: true,
-            learn: true,
+            learn: useMemorySettings.getState().learnFromChats,
+            memoryApproval: useMemorySettings.getState().requireApproval,
             approvedShellCommands: sendOptions.approvedShellCommands ?? [],
             shellCommand: sendOptions.shellCommand,
             history: priorWireMessages,
@@ -1254,6 +1273,8 @@ export function ChatPanel() {
         closeReasoning()
         finalized = true
         finalizeStreamForConversation(convId, accumulated, backendReferences, backendSteps)
+        const responseMemoryNote = (backendResponse.events ?? []).map(memoryNoteFromEvent).find((n) => n !== null)
+        if (responseMemoryNote) useChatStore.getState().attachMemoryNote(convId, responseMemoryNote)
         autoOpenSingleGeneratedOutput(convId, backendReferences)
         setAgentEvents([])
         setStreamingConversationId(null)

@@ -224,7 +224,7 @@ mod tests {
             confidence: 0.6, metadata: serde_json::Value::Null, created_at: "2026-12-03T00:00:00Z".into(),
             updated_at: "2026-12-03T00:00:00Z".into(), observed_at: Some(from.into()), valid_from: Some(from.into()),
             valid_to: to.map(str::to_string), expires_at: None, replaced_by: None, last_accessed_at: None,
-            access_count: 0, entities: vec![], score: None,
+            access_count: 0, entities: vec![], status: "active".into(), score: None,
         };
         let prompt = evidence_prompt(
             "Where did she work before Globex?",

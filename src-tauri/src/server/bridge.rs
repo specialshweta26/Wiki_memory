@@ -478,6 +478,41 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let path = project_path(false)?;
                 to_json(block_on(memory::delete_all(&path, &ctx.memory_scope()))?)
             }
+            "memory_proposals" => {
+                let path = project_path(false)?;
+                to_json(block_on(memory::list_proposals(&path, &ctx.memory_scope(), 200))?)
+            }
+            "memory_approve" | "memory_reject" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: i64,
+                    #[serde(default)]
+                    content: Option<String>,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                // Only the user's own proposals.
+                match block_on(memory::get_memory(&path, a.id))? {
+                    Some(m) if m.user_id == ctx.identity.user.id => {}
+                    _ => return Err(format!("Unknown memory: {}", a.id)),
+                }
+                if command == "memory_approve" {
+                    to_json(block_on(memory::approve_memory(&path, a.id, a.content.as_deref(), ctx.config.embedding.as_ref()))?)
+                } else {
+                    to_json(block_on(memory::reject_memory(&path, a.id))?)
+                }
+            }
+            "memory_profile" => {
+                #[derive(Deserialize)]
+                struct A {
+                    #[serde(default)]
+                    refresh: Option<bool>,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                let llm = ctx.config.llm.clone();
+                to_json(block_on(crate::commands::memory_profile::profile(&path, &ctx.memory_scope(), llm.as_ref(), a.refresh.unwrap_or(false)))?)
+            }
 
             "agent_start_turn" | "agent_start_turn_stream" => {
                 #[derive(Deserialize)]

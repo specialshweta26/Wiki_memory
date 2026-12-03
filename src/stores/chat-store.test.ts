@@ -167,3 +167,22 @@ describe("chat-store conversation isolation", () => {
     ])
   })
 })
+
+describe("chat-store memory notes", () => {
+  it("attaches to the conversation's latest answer and ignores empty notes", () => {
+    useChatStore.setState({ conversations: [], messages: [], activeConversationId: null, isStreaming: false })
+    const store = useChatStore.getState()
+    const first = store.createConversation()
+    store.finalizeStreamForConversation(first, "first answer")
+    store.finalizeStreamForConversation(first, "second answer")
+    const note = { saved: [{ id: 1, content: "Always cite pages", kind: "preference" }], used: [] }
+    useChatStore.getState().attachMemoryNote(first, note)
+    const messages = useChatStore.getState().messages.filter((m) => m.conversationId === first)
+    expect(messages[0].memoryNote).toBeUndefined()
+    expect(messages[1].memoryNote).toEqual(note)
+    useChatStore.getState().attachMemoryNote(first, { saved: [], used: [] })
+    const latest = useChatStore.getState().messages; expect(latest[latest.length - 1].memoryNote).toEqual(note)
+    useChatStore.getState().attachMemoryNote("no-such-conversation", note)
+    expect(useChatStore.getState().messages).toHaveLength(2)
+  })
+})

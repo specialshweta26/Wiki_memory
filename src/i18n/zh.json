@@ -17,6 +17,7 @@
     "diagram": "图表"
   },
   "nav": {
+    "memory": "记忆",
     "chat": "对话",
     "wiki": "Wiki",
     "sources": "原始资料",
@@ -495,6 +496,7 @@
     "language": "语言",
     "languageHint": "界面语言（Wiki 内容语言以原始资料为准）",
     "categories": {
+      "memory": "记忆",
       "general": "通用",
       "llm": "LLM 模型",
       "embedding": "向量嵌入",
@@ -1268,5 +1270,86 @@
     "minutesAgo": "{{count}} 分钟前",
     "hoursAgo": "{{count}} 小时前",
     "daysAgo": "{{count}} 天前"
+  },
+  "memory": {
+    "title": "记忆",
+    "subtitle": "助手从聊天和 API 中记住的关于你的信息。记忆会影响回答，但从不作为证据引用。",
+    "search": "搜索记忆…",
+    "allKinds": "全部类型",
+    "allOrigins": "陈述与推断",
+    "stated": "你说的",
+    "inferred": "推断的",
+    "kinds": {
+      "fact": "事实",
+      "preference": "偏好",
+      "procedure": "流程",
+      "project_context": "项目背景",
+      "correction": "更正",
+      "event": "事件"
+    },
+    "showReplaced": "显示已替换",
+    "add": "添加",
+    "addPlaceholder": "要记住的内容，例如“始终注明页码”",
+    "export": "导出",
+    "refresh": "刷新",
+    "empty": "还没有记忆。在聊天中说“记住……”，或在此添加。",
+    "noMatch": "没有匹配的记忆。",
+    "count": "{{count}} 条记忆",
+    "proposalsBanner": "有 {{count}} 条建议的记忆在“审阅”中等待",
+    "openReview": "打开审阅",
+    "profile": "画像",
+    "profileHint": "将你的记忆汇总成一份摘要，记忆变化时重新生成。",
+    "profileBuild": "生成画像",
+    "profileRebuild": "重新生成",
+    "profileEmpty": "暂无画像。",
+    "profileBuilding": "生成中…",
+    "profileCached": "已是最新",
+    "said": "说于 {{date}}",
+    "since": "自 {{date}} 起成立",
+    "replacedSince": "自 {{date}} 起不再有效",
+    "used": "已使用 {{count}} 次",
+    "quote": "来源",
+    "openChat": "打开聊天",
+    "history": "历史",
+    "edit": "编辑",
+    "delete": "删除",
+    "save": "保存",
+    "cancel": "取消",
+    "confirmDelete": "删除这条记忆？其文本将在所有地方被清除。",
+    "events": {
+      "ADD": "已添加",
+      "CONFIRM": "已确认",
+      "UPDATE": "已编辑",
+      "REPLACE": "已替换",
+      "DELETE": "已删除",
+      "PROPOSE": "已建议",
+      "APPROVE": "已批准"
+    },
+    "settings": {
+      "learn": "从聊天中学习",
+      "learnHint": "每次回答后，保留关于你的长期事实、偏好和带日期的事件。“记住……”请求始终会保留。",
+      "approval": "保留推断的记忆前先询问",
+      "approvalHint": "聊天推断出的内容会在“审阅”中等待，由你批准、编辑或拒绝。",
+      "stored": "已存储 {{count}} 条记忆",
+      "proposed": "{{count}} 条等待批准",
+      "openView": "打开记忆",
+      "export": "导出为 JSON",
+      "deleteAll": "删除全部记忆",
+      "confirmDeleteAll": "删除此项目中的全部记忆和保留的消息？此操作无法撤销。",
+      "deleted": "已删除 {{count}} 条记忆。",
+      "needsIndex": "记忆需要来源索引（带 pgvector 的 Postgres）。请在“设置 → 嵌入”中开启。"
+    },
+    "review": {
+      "title": "建议的记忆",
+      "hint": "从你的聊天中推断。在你批准之前不会被使用。",
+      "approve": "批准",
+      "reject": "拒绝",
+      "replaces": "替换：{{text}}"
+    },
+    "chat": {
+      "remembered": "已记住",
+      "usedMemory": "使用了记忆（{{count}}）",
+      "usedTitle": "此回答上下文中的记忆。它们影响回答，但不是证据。"
+    }
   }
 }

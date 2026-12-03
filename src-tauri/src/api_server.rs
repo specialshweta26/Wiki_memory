@@ -2653,7 +2653,7 @@ pub(crate) fn llm_config_for_project(app: &AppHandle, project_id: &str) -> Optio
     load_agent_runtime_config(app, Some(project_id)).llm
 }
 
-fn load_agent_runtime_config(app: &AppHandle, project_id: Option<&str>) -> AgentRuntimeConfig {
+pub(crate) fn load_agent_runtime_config(app: &AppHandle, project_id: Option<&str>) -> AgentRuntimeConfig {
     let Some(parsed) = load_app_state(app) else {
         return AgentRuntimeConfig::default();
     };

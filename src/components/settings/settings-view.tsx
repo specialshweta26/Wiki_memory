@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import {
   Bot,
   Binary,
+  Brain,
   Globe,
   Languages,
   Palette,
@@ -39,6 +40,7 @@ import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { setIngestWorkerLimit } from "@/lib/ingest-queue"
 import { LlmProviderSection } from "./sections/llm-provider-section"
 import { EmbeddingSection } from "./sections/embedding-section"
+import { MemorySection } from "./sections/memory-section"
 import { MultimodalSection } from "./sections/multimodal-section"
 import { WebSearchSection } from "./sections/web-search-section"
 import { OutputSection } from "./sections/output-section"
@@ -57,6 +59,7 @@ type CategoryId =
   | "general"
   | "llm"
   | "embedding"
+  | "memory"
   | "multimodal"
   | "web-search"
   | "network"
@@ -83,6 +86,7 @@ const CATEGORIES: Category[] = [
   { id: "general", labelKey: "settings.categories.general", icon: Settings },
   { id: "llm", labelKey: "settings.categories.llm", icon: Bot },
   { id: "embedding", labelKey: "settings.categories.embedding", icon: Binary },
+  { id: "memory", labelKey: "settings.categories.memory", icon: Brain },
   { id: "multimodal", labelKey: "settings.categories.multimodal", icon: ImageIcon },
   { id: "web-search", labelKey: "settings.categories.webSearch", icon: Globe },
   { id: "network", labelKey: "settings.categories.network", icon: Network },
@@ -668,6 +672,9 @@ export function SettingsView() {
         return <LlmProviderSection />
       case "embedding":
         return <EmbeddingSection draft={draft} setDraft={setDraft} />
+      case "memory":
+        // Memory switches save at once; they bypass the shared draft.
+        return <MemorySection />
       case "multimodal":
         return <MultimodalSection draft={draft} setDraft={setDraft} />
       case "web-search":

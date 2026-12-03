@@ -2,7 +2,44 @@
  * Detect the primary language of a text string based on Unicode script ranges.
  * Supports 20+ major languages. Returns an English language name.
  */
+/** Texts longer than this are judged by majority over windows (see below). */
+const MAJORITY_MIN_CHARS = 6_000
+const WINDOW_CHARS = 2_000
+const MAX_WINDOWS = 48
+
 export function detectLanguage(text: string): string {
+  // A long document can hold short passages in other languages (a car
+  // manual's regulatory notices in twenty languages, a quoted abstract).
+  // The single-pass rules below are presence-based — one Romanian word and
+  // one "ș" anywhere would make a whole English manual Romanian — so judge
+  // long texts by which language covers the most of them.
+  if (text.length > MAJORITY_MIN_CHARS) return detectByMajority(text)
+  return detectSingle(text)
+}
+
+/** The language covering the most windows of `text`, sampled evenly. */
+function detectByMajority(text: string): string {
+  const windows = Math.min(MAX_WINDOWS, Math.ceil(text.length / WINDOW_CHARS))
+  const stride = Math.max(WINDOW_CHARS, Math.floor(text.length / windows))
+  const tally = new Map<string, number>()
+  for (let start = 0, n = 0; start < text.length && n < windows; start += stride, n += 1) {
+    const window = text.slice(start, start + WINDOW_CHARS)
+    if (!window.trim()) continue
+    const lang = detectSingle(window)
+    tally.set(lang, (tally.get(lang) ?? 0) + window.length)
+  }
+  let best = "English"
+  let bestCount = -1
+  for (const [lang, count] of tally) {
+    if (count > bestCount) {
+      best = lang
+      bestCount = count
+    }
+  }
+  return best
+}
+
+function detectSingle(text: string): string {
   // Count characters in each script range
   const counts: Record<string, number> = {}
 

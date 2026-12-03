@@ -72,6 +72,20 @@ export interface DisplayMessage {
   userInputRequest?: ChatUserInputRequest  // dynamic schema-driven form requested by backend Agent
   images?: MessageImage[]  // images attached to a user message (vision input)
   contextFiles?: string[]  // absolute project files explicitly attached to this user turn
+  memoryNote?: ChatMemoryNote  // what memory did for this answer (chips; memory is never evidence)
+}
+
+/** One memory named in a chat chip. */
+export interface ChatMemoryNoteItem {
+  id: number
+  content: string
+  kind: string
+}
+
+/** Statements saved ("remember …") and memories used in an answer's context. */
+export interface ChatMemoryNote {
+  saved: ChatMemoryNoteItem[]
+  used: ChatMemoryNoteItem[]
 }
 
 interface ChatState {
@@ -118,6 +132,7 @@ interface ChatState {
   setSelectedContextFiles: (paths: string[]) => void
   setDisabledSkills: (skills: string[]) => void
   removeLastAssistantMessage: () => void  // for regenerate: remove last assistant reply
+  attachMemoryNote: (conversationId: string, note: ChatMemoryNote) => void  // to the conversation's latest answer
 
   // Helpers
   getActiveMessages: () => DisplayMessage[]
@@ -328,6 +343,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : c
         ),
       }
+    }),
+
+  attachMemoryNote: (conversationId, note) =>
+    set((state) => {
+      if (note.saved.length === 0 && note.used.length === 0) return {}
+      let index = -1
+      for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+        const m = state.messages[i]
+        if (m.conversationId === conversationId && m.role === "assistant") {
+          index = i
+          break
+        }
+      }
+      if (index < 0) return {}
+      const messages = state.messages.slice()
+      messages[index] = { ...messages[index], memoryNote: note }
+      return { messages }
     }),
 
   setMode: (mode) => set({ mode }),

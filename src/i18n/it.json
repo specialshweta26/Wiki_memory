@@ -17,6 +17,7 @@
     "diagram": "Diagramma"
   },
   "nav": {
+    "memory": "Memoria",
     "chat": "Chat",
     "wiki": "Wiki",
     "sources": "Fonti",
@@ -495,6 +496,7 @@
     "language": "Lingua",
     "languageHint": "Lingua dell'interfaccia (i contenuti del wiki seguono la lingua del materiale di origine)",
     "categories": {
+      "memory": "Memoria",
       "general": "Generale",
       "llm": "Modelli LLM",
       "embedding": "Embedding",
@@ -1268,5 +1270,86 @@
     "minutesAgo": "{{count}} min fa",
     "hoursAgo": "{{count}} h fa",
     "daysAgo": "{{count}} g fa"
+  },
+  "memory": {
+    "title": "Memoria",
+    "subtitle": "Ciò che l'assistente ricorda di te, dalle chat e dall'API. La memoria orienta le risposte ma non viene mai citata come prova.",
+    "search": "Cerca nei ricordi…",
+    "allKinds": "Tutti i tipi",
+    "allOrigins": "Dichiarati e dedotti",
+    "stated": "Detto da te",
+    "inferred": "Dedotto",
+    "kinds": {
+      "fact": "Fatto",
+      "preference": "Preferenza",
+      "procedure": "Procedura",
+      "project_context": "Contesto del progetto",
+      "correction": "Correzione",
+      "event": "Evento"
+    },
+    "showReplaced": "Mostra sostituiti",
+    "add": "Aggiungi",
+    "addPlaceholder": "Qualcosa da ricordare, es. \"Cita sempre i numeri di pagina\"",
+    "export": "Esporta",
+    "refresh": "Aggiorna",
+    "empty": "Ancora nessun ricordo. Scrivi \"ricorda …\" in chat o aggiungine uno qui.",
+    "noMatch": "Nessun ricordo corrisponde.",
+    "count": "Ricordi: {{count}}",
+    "proposalsBanner": "Ricordi proposti in attesa in Revisione: {{count}}",
+    "openReview": "Apri Revisione",
+    "profile": "Profilo",
+    "profileHint": "I tuoi ricordi riassunti in un profilo, ricostruito quando cambiano.",
+    "profileBuild": "Crea profilo",
+    "profileRebuild": "Ricrea",
+    "profileEmpty": "Nessun profilo.",
+    "profileBuilding": "Creazione…",
+    "profileCached": "Aggiornato",
+    "said": "Detto il {{date}}",
+    "since": "Vero dal {{date}}",
+    "replacedSince": "Non più attuale dal {{date}}",
+    "used": "Usato {{count}}×",
+    "quote": "Fonte",
+    "openChat": "Apri chat",
+    "history": "Cronologia",
+    "edit": "Modifica",
+    "delete": "Elimina",
+    "save": "Salva",
+    "cancel": "Annulla",
+    "confirmDelete": "Eliminare questo ricordo? Il testo viene cancellato ovunque.",
+    "events": {
+      "ADD": "Aggiunto",
+      "CONFIRM": "Confermato",
+      "UPDATE": "Modificato",
+      "REPLACE": "Sostituito",
+      "DELETE": "Eliminato",
+      "PROPOSE": "Proposto",
+      "APPROVE": "Approvato"
+    },
+    "settings": {
+      "learn": "Impara dalle chat",
+      "learnHint": "Dopo ogni risposta conserva fatti, preferenze ed eventi datati che ti riguardano. Le richieste \"ricorda …\" vengono sempre conservate.",
+      "approval": "Chiedi prima di conservare ricordi dedotti",
+      "approvalHint": "Ciò che la chat deduce attende in Revisione, dove lo approvi, modifichi o rifiuti.",
+      "stored": "Ricordi salvati: {{count}}",
+      "proposed": "in attesa di approvazione: {{count}}",
+      "openView": "Apri Memoria",
+      "export": "Esporta in JSON",
+      "deleteAll": "Elimina tutti i ricordi",
+      "confirmDeleteAll": "Eliminare tutti i ricordi e i messaggi conservati in questo progetto? L'operazione è irreversibile.",
+      "deleted": "Ricordi eliminati: {{count}}.",
+      "needsIndex": "La memoria richiede l'indice delle fonti (Postgres con pgvector). Attivalo in Impostazioni → Embedding."
+    },
+    "review": {
+      "title": "Ricordi proposti",
+      "hint": "Dedotti dalle tue chat. Nulla qui viene usato finché non lo approvi.",
+      "approve": "Approva",
+      "reject": "Rifiuta",
+      "replaces": "Sostituisce: {{text}}"
+    },
+    "chat": {
+      "remembered": "Ricordato",
+      "usedMemory": "Memoria usata ({{count}})",
+      "usedTitle": "Ricordi nel contesto di questa risposta. Orientano la risposta ma non sono prove."
+    }
   }
 }

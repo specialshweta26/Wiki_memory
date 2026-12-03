@@ -121,6 +121,10 @@ pub struct AgentChatRequest {
     /// MCP callers opt in.
     #[serde(default)]
     pub learn: bool,
+    /// With `learn`: inferred memories wait for approval in the Review tab
+    /// instead of becoming active at once.
+    #[serde(default)]
+    pub memory_approval: bool,
     #[serde(default)]
     pub skills: Vec<String>,
     // Explicit project-relative files selected by the user in the chat
@@ -168,6 +172,7 @@ impl Default for AgentChatRequest {
             history: Vec::new(),
             history_explicit: false,
             learn: false,
+            memory_approval: false,
             skills: Vec::new(),
             context_files: Vec::new(),
             skill_mode: AgentSkillMode::default(),

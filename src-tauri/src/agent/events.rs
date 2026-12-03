@@ -42,6 +42,20 @@ pub enum AgentEvent {
     Done {
         session_id: String,
     },
+    /// What memory did this turn: statements saved ("remember …") and
+    /// memories put in the prompt. Shown as chips; memory is never evidence.
+    MemoryUsed {
+        saved: Vec<MemoryNoteItem>,
+        used: Vec<MemoryNoteItem>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryNoteItem {
+    pub id: i64,
+    pub content: String,
+    pub kind: String,
 }
 
 impl AgentEvent {

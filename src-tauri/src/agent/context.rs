@@ -26,6 +26,8 @@ pub struct ProjectContext {
     pub agent_workspace: String,
     /// Prompt block of user memories (fallible context, not evidence).
     pub memory: Option<String>,
+    /// What memory did for this turn (saved, used), for the chat's chips.
+    pub memory_note: Option<(Vec<super::events::MemoryNoteItem>, Vec<super::events::MemoryNoteItem>)>,
 }
 
 pub fn load_project_context(project_path: &str) -> ProjectContext {
@@ -37,6 +39,7 @@ pub fn load_project_context(project_path: &str) -> ProjectContext {
             .or_else(|| read_trimmed(root.join("wiki").join("schema.md"), MAX_SCHEMA_CHARS)),
         agent_workspace: agent_workspace_display(root),
         memory: None,
+        memory_note: None,
     }
 }
 
@@ -410,6 +413,7 @@ mod tests {
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
         let router = route_query("alpha", AgentMode::Standard, &AgentToolOptions::default());
         let references = vec![AgentReference {
@@ -487,6 +491,7 @@ mod tests {
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
         let router = route_query(
             "real request",
@@ -520,6 +525,7 @@ mod tests {
             schema: Some("Schema text".to_string()),
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
         let router = route_query(
             "latest policy",
@@ -552,6 +558,7 @@ mod tests {
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
         let router = route_query(
             "draw an article image",
@@ -632,6 +639,7 @@ mod tests {
             schema: None,
             agent_workspace: "/tmp/project/agent-workspace".to_string(),
             memory: None,
+            memory_note: None,
         };
         let router = route_query(
             "使用这些技能",

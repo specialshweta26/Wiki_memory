@@ -125,3 +125,27 @@ describe("detectLanguage", () => {
     })
   })
 })
+
+describe("detectLanguage on long mixed-language documents", () => {
+  const english =
+    "Check the tire pressure every month and before long trips. Use the recommended brake fluid and replace it every two years. " +
+    "The vehicle has automatic emergency braking and forward collision warning that work with the cameras and radar. "
+  const romanian =
+    "Acest dispozitiv este conform cu cerințele esențiale și alte prevederi relevante ale Directivei 2014/53/UE. " +
+    "Declarația de conformitate este disponibilă pentru care utilizatorul are acces sau poate solicita informații. "
+
+  it("judges a long English manual with a short Romanian notice as English", () => {
+    const manual = english.repeat(120) + romanian.repeat(3) + english.repeat(40)
+    expect(manual.length).toBeGreaterThan(6_000)
+    expect(detectLanguage(manual)).toBe("English")
+  })
+
+  it("still detects a long Romanian document", () => {
+    expect(detectLanguage(romanian.repeat(80))).toBe("Romanian")
+  })
+
+  it("keeps the single-pass rules for short texts", () => {
+    expect(detectLanguage(romanian)).toBe("Romanian")
+    expect(detectLanguage(english)).toBe("English")
+  })
+})

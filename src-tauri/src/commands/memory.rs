@@ -105,6 +105,9 @@ ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS access_count integer NOT N
 -- Who and what a memory is about (lowercased names), a third ranking signal.
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS entities text[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS llmwiki_memories_entities ON llmwiki_memories USING gin (entities);
+-- active: used in search and prompts; proposed: waiting for the person's
+-- approval in the Review tab (inferred memories, when they ask for that).
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -177,8 +180,15 @@ pub struct Memory {
     /// Who and what it is about (lowercased names).
     #[serde(default)]
     pub entities: Vec<String>,
+    /// `active`, or `proposed` while waiting for approval.
+    #[serde(default = "active_status")]
+    pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+}
+
+fn active_status() -> String {
+    "active".to_string()
 }
 
 impl Memory {
@@ -252,6 +262,9 @@ pub struct NewMemory {
     /// Who and what it is about; the content's own names are always added.
     #[serde(default)]
     pub entities: Vec<String>,
+    /// `proposed` to wait for approval; anything else is active.
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -291,7 +304,7 @@ const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_
      to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(COALESCE(valid_from, observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), access_count, \
-     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities";
+     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities, status";
 
 /// Column of SELECT_COLUMNS holding days since the memory was last used.
 const IDLE_DAYS_COLUMN: usize = 20;
@@ -319,6 +332,7 @@ fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
         last_accessed_at: row.get(18),
         access_count: row.get(19),
         entities: row.get(21),
+        status: row.get(22),
         score: None,
     }
 }
@@ -350,10 +364,17 @@ pub fn names(question: &str) -> Vec<String> {
 /// Entity keys of a text for matching: its names, lowercased, without the
 /// placeholder speakers "User" and "Assistant".
 pub fn entity_keys(text: &str) -> Vec<String> {
+    // Capitalised only because they start a sentence, not names.
+    const OPENERS: &[&str] = &[
+        "always", "never", "please", "remember", "note", "from", "also", "then", "there", "here", "this", "that",
+        "these", "those", "my", "our", "your", "their", "his", "her", "its", "it", "we", "they", "he", "she", "you",
+        "me", "us", "today", "yesterday", "tomorrow", "yes", "no", "ok", "okay", "thanks", "hi", "hello", "use",
+        "keep", "make", "don't", "dont", "let", "since", "until", "when", "what", "where", "who", "why", "how",
+    ];
     let mut keys: Vec<String> = Vec::new();
     for name in names(text) {
         let key = name.to_lowercase();
-        if key != "user" && key != "assistant" && !keys.contains(&key) {
+        if key != "user" && key != "assistant" && !OPENERS.contains(&key.as_str()) && !keys.contains(&key) {
             keys.push(key);
         }
     }
@@ -569,6 +590,7 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let observed_at = input.observed_at.as_deref().and_then(parse_when).map(rfc3339);
     let valid_from = input.valid_from.as_deref().and_then(parse_when).map(rfc3339).or_else(|| observed_at.clone());
     let entities = merge_entities(&[&input.entities, &entity_keys(&content)]);
+    let status = if input.status.as_deref() == Some("proposed") { "proposed" } else { "active" };
     let expires_at = expires_at.or_else(|| default_expiry(&kind));
     let vector = embed_one(&content, embedding).await;
 
@@ -582,6 +604,19 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
             .await
             .map_err(|err| db("memory refresh", err))?;
         record(client, key, existing.0, "CONFIRM", None, None, origin).await?;
+        // Saying it outright approves a pending proposal of the same thing.
+        if status == "active" {
+            let promoted = client
+                .execute(
+                    "UPDATE llmwiki_memories SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'proposed'",
+                    &[&existing.0],
+                )
+                .await
+                .map_err(|err| db("memory promote", err))?;
+            if promoted > 0 {
+                record(client, key, existing.0, "APPROVE", None, None, origin).await?;
+            }
+        }
         return Ok(MemoryEvent { id: existing.0, memory: existing.1, event: "UPDATE".to_string(), previous: None });
     }
 
@@ -593,9 +628,9 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
-             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18) RETURNING id",
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -615,13 +650,15 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
                 &observed_at,
                 &valid_from,
                 &entities,
+                &status,
             ],
         )
         .await
         .map_err(|err| db("memory insert", err))?;
     let id: i64 = row.get(0);
-    record(client, key, id, "ADD", None, Some(&content), origin).await?;
-    Ok(MemoryEvent { id, memory: content, event: "ADD".to_string(), previous: None })
+    let event = if status == "proposed" { "PROPOSE" } else { "ADD" };
+    record(client, key, id, event, None, Some(&content), origin).await?;
+    Ok(MemoryEvent { id, memory: content, event: event.to_string(), previous: None })
 }
 
 async fn find_duplicate(
@@ -633,7 +670,7 @@ async fn find_duplicate(
 ) -> Result<Option<(i64, String)>, String> {
     let mut params: Vec<String> = Vec::new();
     let sql = format!(
-        "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL \
+        "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status IN ('active', 'proposed') \
          AND user_id = {u} AND agent_id = {a} AND run_id = {r}",
         u = exact_or_empty(scope.user_id.trim(), &mut params, 2),
         a = exact_or_empty(scope.agent_id.trim(), &mut params, 2),
@@ -701,6 +738,7 @@ const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the convers
 - One atomic statement per memory, in the third person. When the conversation names the people, use their names (\"Caroline joined a support group\"); otherwise write \"User\" for the person talking to the assistant (\"User prefers page citations\").\n\
 - A message may start with a date in brackets: the day it was said. Give every event an absolute date: resolve \"yesterday\", \"last week\" or \"next month\" against that day and write the date in the memory (\"Caroline went to an LGBTQ support group on 7 May 2023\"). Never write a relative date.\n\
 - Only what the conversation states or the person confirms. Never invent.\n\
+- Learn only from what the people say. The assistant's replies are context for understanding them, never a source of facts, preferences or habits about the people.\n\
 - Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
 - kind is one of: fact, preference, procedure, project_context, correction, event.\n\
 - date: when the event happened or the fact became true, as YYYY-MM-DD, when the conversation tells you (resolved as above). Omit it otherwise.\n\
@@ -786,6 +824,23 @@ pub async fn add_from_messages_at(
     llm: &LlmConfig,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<Vec<MemoryEvent>, String> {
+    add_from_messages_opts(project_path, messages, scope, session_id, observed_at, false, llm, embedding).await
+}
+
+/// `add_from_messages_at`; with `propose`, extracted memories wait for the
+/// person's approval (status `proposed`, event PROPOSE) and a replacement
+/// takes effect only when approved.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_from_messages_opts(
+    project_path: &str,
+    messages: &[ChatMessage],
+    scope: &MemoryScope,
+    session_id: &str,
+    observed_at: Option<&str>,
+    propose: bool,
+    llm: &LlmConfig,
+    embedding: Option<&SearchEmbeddingConfig>,
+) -> Result<Vec<MemoryEvent>, String> {
     if messages.is_empty() {
         return Ok(Vec::new());
     }
@@ -830,15 +885,21 @@ pub async fn add_from_messages_at(
                 quote: quote.clone(),
                 session_id: session_id.to_string(),
                 observed_at: observed.clone(),
-                valid_from: item.date,
+                valid_from: plausible_event_date(item.date, observed.as_deref(), &joined),
                 entities: item.entities,
+                status: propose.then(|| "proposed".to_string()),
+                metadata: match (propose, item.replaces) {
+                    // Remembered so approval can close the memory it replaces.
+                    (true, Some(number)) => Some(serde_json::json!({ "replaces": existing[number as usize - 1].0 })),
+                    _ => None,
+                },
                 ..Default::default()
             },
             embedding,
         )
         .await?;
         let mut event = event;
-        if let Some(number) = item.replaces {
+        if let Some(number) = item.replaces.filter(|_| !propose) {
             let (old_id, _) = &existing[number as usize - 1];
             if *old_id != event.id {
                 if let Some(previous) = close_memory(&client, &key, *old_id, Some(event.id), "agent_inferred").await? {
@@ -850,6 +911,62 @@ pub async fn add_from_messages_at(
         events.push(event);
     }
     Ok(events)
+}
+
+// ── Proposals ───────────────────────────────────────────────────────────
+
+/// Memories waiting for approval in scope, newest first.
+pub async fn list_proposals(project_path: &str, scope: &MemoryScope, limit: i64) -> Result<Vec<Memory>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 2, &mut params);
+    let limit = limit.clamp(1, 1_000);
+    let sql = format!(
+        "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND status = 'proposed'{filter} \
+         ORDER BY created_at DESC LIMIT {limit}"
+    );
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in &params {
+        refs.push(p);
+    }
+    let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("memory proposals", err))?;
+    Ok(rows.iter().map(row_to_memory).collect())
+}
+
+/// Approve a proposed memory (optionally with edited text): it becomes
+/// active, and the memory it was proposed to replace is closed.
+pub async fn approve_memory(
+    project_path: &str,
+    id: i64,
+    content: Option<&str>,
+    embedding: Option<&SearchEmbeddingConfig>,
+) -> Result<Memory, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let proposal = get_memory(project_path, id).await?.filter(|m| m.status == "proposed").ok_or_else(|| format!("No proposal {id}"))?;
+    if let Some(text) = content.map(clean_content).filter(|t| !t.is_empty() && *t != proposal.content) {
+        update_memory(project_path, id, &text, embedding).await?;
+    }
+    client
+        .execute("UPDATE llmwiki_memories SET status = 'active', updated_at = now() WHERE id = $1 AND project_key = $2", &[&id, &key])
+        .await
+        .map_err(|err| db("memory approve", err))?;
+    record(&client, &key, id, "APPROVE", None, None, "user").await?;
+    if let Some(old) = proposal.metadata.get("replaces").and_then(Value::as_i64).filter(|old| *old != id) {
+        close_memory(&client, &key, old, Some(id), "user").await?;
+    }
+    get_memory(project_path, id).await?.ok_or_else(|| format!("Unknown memory: {id}"))
+}
+
+/// Reject a proposed memory: it is deleted, with its text erased.
+pub async fn reject_memory(project_path: &str, id: i64) -> Result<bool, String> {
+    match get_memory(project_path, id).await? {
+        Some(m) if m.status == "proposed" => delete_memory(project_path, id).await,
+        _ => Err(format!("No proposal {id}")),
+    }
 }
 
 // ── Read ────────────────────────────────────────────────────────────────
@@ -915,7 +1032,7 @@ async fn search_with_client(
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
     let current = if with_replaced { "" } else { " AND valid_to IS NULL" };
-    let base = format!("project_key = $1{current} AND (expires_at IS NULL OR expires_at > now()){filter}");
+    let base = format!("project_key = $1 AND status = 'active'{current} AND (expires_at IS NULL OR expires_at > now()){filter}");
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
     let vector = embed_one(query, embedding).await;
     if let Some((model, dims, literal)) = vector.as_ref() {
@@ -1069,7 +1186,7 @@ async fn entity_memories(client: &Client, key: &str, scope: &MemoryScope, names:
     let filter = scope_filter(scope, 2, &mut params);
     let n2 = params.len() + 2;
     let sql = format!(
-        "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL \
+        "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
          AND (expires_at IS NULL OR expires_at > now()){filter} AND entities && ${n2}::text[] ORDER BY updated_at DESC LIMIT {limit}"
     );
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -1088,7 +1205,7 @@ pub async fn list_memories(project_path: &str, scope: &MemoryScope, limit: i64, 
     let key = project_key(project_path);
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
-    let closed = if include_closed { "" } else { " AND valid_to IS NULL" };
+    let closed = if include_closed { " AND status = 'active'" } else { " AND valid_to IS NULL AND status = 'active'" };
     let n = params.len();
     let sql = format!(
         "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1{closed}{filter} ORDER BY updated_at DESC LIMIT ${}",
@@ -1231,7 +1348,9 @@ pub async fn memory_history(project_path: &str, id: i64) -> Result<Vec<MemoryHis
 /// "remember that …", "please remember …", "from now on …", "always …",
 /// "never …": the user asks to keep something. Returns the statement.
 pub fn explicit_memory_request(message: &str) -> Option<String> {
-    let text = message.trim();
+    // Only the sentence that asks: "Remember that I prefer X. I work at Y.
+    // What is Z?" keeps "I prefer X"; the rest is left to inference.
+    let text = first_sentence(message.trim());
     let lower = text.to_lowercase();
     let prefixes = [
         "please remember that ",
@@ -1260,6 +1379,36 @@ pub fn explicit_memory_request(message: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The extractor's event date, unless it looks invented: a date with no
+/// stated year that is more than about a year from when the messages were
+/// said (models fill in a training-time year for undated facts).
+fn plausible_event_date(date: Option<String>, observed: Option<&str>, conversation: &str) -> Option<String> {
+    let date = date?;
+    let (Some(when), Some(said)) = (parse_when(&date), observed.and_then(parse_when)) else { return Some(date) };
+    let year = when.format("%Y").to_string();
+    let close = (when - said).num_days().abs() <= 400;
+    (close || conversation.contains(&year)).then_some(date)
+}
+
+/// Text up to the end of its first sentence (". ", "! ", "? " or a line break).
+fn first_sentence(text: &str) -> &str {
+    let mut end = text.len();
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            end = i;
+            break;
+        }
+        if matches!(c, '.' | '!' | '?') {
+            let next = text[i + c.len_utf8()..].chars().next();
+            if next.is_none_or(char::is_whitespace) {
+                end = i + c.len_utf8();
+                break;
+            }
+        }
+    }
+    text[..end].trim()
 }
 
 /// Kind for an explicit request: instructions about answers are preferences.
@@ -1297,7 +1446,7 @@ pub async fn context_memories(
     let preferences = client
         .query(
             format!(
-                "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL \
+                "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
                  AND (expires_at IS NULL OR expires_at > now()) AND kind IN ('preference', 'procedure'){filter} \
                  ORDER BY updated_at DESC LIMIT 10"
             )
@@ -1333,7 +1482,7 @@ pub async fn session_memories(project_path: &str, scope: &MemoryScope, session_i
     }
     let limit = limit.clamp(1, 50);
     let sql = format!(
-        "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND session_id = $2 AND valid_to IS NULL \
+        "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND session_id = $2 AND valid_to IS NULL AND status = 'active' \
          AND (expires_at IS NULL OR expires_at > now()){filter} ORDER BY updated_at DESC LIMIT {limit}"
     );
     let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("session memory", err))?;
@@ -1425,6 +1574,34 @@ pub async fn memory_history_cmd(project_path: String, id: i64) -> Result<Vec<Mem
     memory_history(&project_path, id).await
 }
 
+#[tauri::command]
+pub async fn memory_proposals(project_path: String) -> Result<Vec<Memory>, String> {
+    list_proposals(&project_path, &local_scope(), 200).await
+}
+
+#[tauri::command]
+pub async fn memory_approve(project_path: String, id: i64, content: Option<String>) -> Result<Memory, String> {
+    let embedding = crate::commands::source_index::stored_embedding_config();
+    approve_memory(&project_path, id, content.as_deref(), embedding.as_ref()).await
+}
+
+#[tauri::command]
+pub async fn memory_reject(project_path: String, id: i64) -> Result<bool, String> {
+    reject_memory(&project_path, id).await
+}
+
+/// The local person's memories folded into one profile (the desktop's chat
+/// model builds it when memories changed).
+#[tauri::command]
+pub async fn memory_profile(
+    app: tauri::AppHandle,
+    project_path: String,
+    refresh: Option<bool>,
+) -> Result<crate::commands::memory_profile::MemoryProfile, String> {
+    let llm = crate::api_server::load_agent_runtime_config(&app, None).llm;
+    crate::commands::memory_profile::profile(&project_path, &local_scope(), llm.as_ref(), refresh.unwrap_or(false)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,6 +1617,24 @@ mod tests {
         assert_eq!(explicit_memory_request("remember me"), None);
         assert_eq!(explicit_kind("From now on, cite page numbers"), "preference");
         assert_eq!(explicit_kind("my exam is on 12 December"), "fact");
+        assert_eq!(
+            explicit_memory_request("Remember that I prefer short answers with page numbers. I'm a technician at Lucid. What brake fluid?").as_deref(),
+            Some("I prefer short answers with page numbers"),
+            "only the sentence that asks is kept",
+        );
+        assert_eq!(first_sentence("Use v2.1 of the API.\nThanks"), "Use v2.1 of the API.");
+    }
+
+    #[test]
+    fn sentence_openers_are_not_names_and_invented_years_are_dropped() {
+        assert_eq!(entity_keys("Always cite page numbers from the Lucid Air manual"), vec!["lucid", "air"]);
+        assert_eq!(entity_keys("My mentor Priya works at Acme"), vec!["priya", "acme"]);
+        let said = Some("2026-12-03T00:00:00Z");
+        let convo = "[3 December 2026] I'm a service technician at Lucid.";
+        assert_eq!(plausible_event_date(Some("2023-12-03T00:00:00Z".into()), said, convo), None, "a training-time year");
+        assert!(plausible_event_date(Some("2026-11-26T00:00:00Z".into()), said, convo).is_some(), "last week");
+        assert!(plausible_event_date(Some("2019-06-01T00:00:00Z".into()), said, "I moved to Pune in 2019").is_some(), "stated year");
+        assert!(plausible_event_date(Some("2019-06-01T00:00:00Z".into()), None, "").is_some(), "nothing to check against");
     }
 
     #[test]
@@ -1524,7 +1719,7 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.9, metadata: Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
-            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], score: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), score: None,
         };
         assert_eq!(replaced_note(&m), "");
         m.valid_to = Some("2024-03-01T00:00:00Z".into());
@@ -1683,6 +1878,42 @@ mod tests {
         assert_eq!((empty.content.as_str(), empty.memory_count), ("", 0));
         let needs_llm = crate::commands::memory_profile::profile(&project, &asha, None, false).await.unwrap_err();
         assert!(needs_llm.contains("Configure an LLM"), "{needs_llm}");
+
+        // Proposals: invisible to search until approved; approval applies the replacement.
+        let base = add_memory(&project, add("User lives in Pune", &asha, "fact"), Some(&embedding)).await.unwrap();
+        let proposed = add_memory(
+            &project,
+            NewMemory {
+                status: Some("proposed".into()),
+                metadata: Some(serde_json::json!({ "replaces": base.id })),
+                ..add("User lives in Mumbai now", &asha, "fact")
+            },
+            Some(&embedding),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proposed.event, "PROPOSE");
+        let hidden = search_memories(&project, "Where does the user live Mumbai", &asha, 10, Some(&embedding)).await.unwrap();
+        assert!(hidden.iter().all(|m| m.id != proposed.id), "a proposal is not used");
+        assert!(list_memories(&project, &asha, 100, true).await.unwrap().iter().all(|m| m.id != proposed.id));
+        assert_eq!(list_proposals(&project, &asha, 10).await.unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![proposed.id]);
+        assert!(list_proposals(&project, &ravi, 10).await.unwrap().is_empty(), "scoped");
+        let approved = approve_memory(&project, proposed.id, Some("User lives in Mumbai since 2025"), Some(&embedding)).await.unwrap();
+        assert_eq!((approved.status.as_str(), approved.content.as_str()), ("active", "User lives in Mumbai since 2025"));
+        assert_eq!(get_memory(&project, base.id).await.unwrap().unwrap().replaced_by, Some(proposed.id), "approval closes the replaced memory");
+        assert!(approve_memory(&project, proposed.id, None, Some(&embedding)).await.is_err(), "only proposals can be approved");
+        let unwanted = add_memory(&project, NewMemory { status: Some("proposed".into()), ..add("User dislikes tea", &asha, "preference") }, Some(&embedding)).await.unwrap();
+        assert!(reject_memory(&project, unwanted.id).await.unwrap());
+        assert!(get_memory(&project, unwanted.id).await.unwrap().is_none(), "rejected proposals are gone");
+        assert!(reject_memory(&project, approved.id).await.is_err(), "active memories are deleted, not rejected");
+        // The same proposal twice is one proposal; saying it outright approves it.
+        let pending = add_memory(&project, NewMemory { status: Some("proposed".into()), ..add("User repairs brake systems", &asha, "fact") }, Some(&embedding)).await.unwrap();
+        let again = add_memory(&project, NewMemory { status: Some("proposed".into()), ..add("User repairs brake systems.", &asha, "fact") }, Some(&embedding)).await.unwrap();
+        assert_eq!((again.id, again.event.as_str()), (pending.id, "UPDATE"), "no second proposal");
+        assert_eq!(list_proposals(&project, &asha, 10).await.unwrap().len(), 1);
+        add_memory(&project, add("user repairs brake systems", &asha, "fact"), Some(&embedding)).await.unwrap();
+        assert_eq!(get_memory(&project, pending.id).await.unwrap().unwrap().status, "active", "stated outright, it is approved");
+        assert!(list_proposals(&project, &asha, 10).await.unwrap().is_empty());
 
         // Async events: only their owner sees them.
         let event = crate::commands::memory_events::create(&project, "asha").await.unwrap();

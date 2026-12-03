@@ -17,6 +17,7 @@
     "diagram": "Diagram"
   },
   "nav": {
+    "memory": "Memory",
     "chat": "Chat",
     "wiki": "Wiki",
     "sources": "Sources",
@@ -495,6 +496,7 @@
     "language": "Language",
     "languageHint": "Interface language (wiki content follows source material language)",
     "categories": {
+      "memory": "Memory",
       "general": "General",
       "llm": "LLM Models",
       "embedding": "Embeddings",
@@ -1268,5 +1270,86 @@
     "minutesAgo": "{{count}} min ago",
     "hoursAgo": "{{count}} h ago",
     "daysAgo": "{{count}} d ago"
+  },
+  "memory": {
+    "title": "Memory",
+    "subtitle": "What the assistant remembers about you, from chats and the API. Memory shapes answers but is never cited as evidence.",
+    "search": "Search memories…",
+    "allKinds": "All kinds",
+    "allOrigins": "Stated and inferred",
+    "stated": "You said it",
+    "inferred": "Inferred",
+    "kinds": {
+      "fact": "Fact",
+      "preference": "Preference",
+      "procedure": "Procedure",
+      "project_context": "Project context",
+      "correction": "Correction",
+      "event": "Event"
+    },
+    "showReplaced": "Show replaced",
+    "add": "Add",
+    "addPlaceholder": "Something to remember, e.g. \"Always cite page numbers\"",
+    "export": "Export",
+    "refresh": "Refresh",
+    "empty": "Nothing remembered yet. Say \"remember …\" in chat, or add something here.",
+    "noMatch": "No memory matches.",
+    "count": "Memories: {{count}}",
+    "proposalsBanner": "Proposed memories waiting in Review: {{count}}",
+    "openReview": "Open Review",
+    "profile": "Profile",
+    "profileHint": "Your memories folded into one summary, rebuilt when they change.",
+    "profileBuild": "Build profile",
+    "profileRebuild": "Rebuild",
+    "profileEmpty": "No profile yet.",
+    "profileBuilding": "Building…",
+    "profileCached": "Up to date",
+    "said": "Said {{date}}",
+    "since": "True since {{date}}",
+    "replacedSince": "No longer current since {{date}}",
+    "used": "Used {{count}}×",
+    "quote": "Source",
+    "openChat": "Open chat",
+    "history": "History",
+    "edit": "Edit",
+    "delete": "Delete",
+    "save": "Save",
+    "cancel": "Cancel",
+    "confirmDelete": "Delete this memory? Its text is erased everywhere.",
+    "events": {
+      "ADD": "Added",
+      "CONFIRM": "Confirmed",
+      "UPDATE": "Edited",
+      "REPLACE": "Replaced",
+      "DELETE": "Deleted",
+      "PROPOSE": "Proposed",
+      "APPROVE": "Approved"
+    },
+    "settings": {
+      "learn": "Learn from chats",
+      "learnHint": "After each answer, keep lasting facts, preferences and dated events about you. \"Remember …\" requests are always kept.",
+      "approval": "Ask before keeping inferred memories",
+      "approvalHint": "What chat infers waits in Review, where you approve, edit or reject it.",
+      "stored": "Memories stored: {{count}}",
+      "proposed": "waiting for approval: {{count}}",
+      "openView": "Open Memory",
+      "export": "Export as JSON",
+      "deleteAll": "Delete all memories",
+      "confirmDeleteAll": "Delete every memory and kept message in this project? This cannot be undone.",
+      "deleted": "Memories deleted: {{count}}.",
+      "needsIndex": "Memory needs the source index (Postgres with pgvector). Turn it on in Settings → Embedding."
+    },
+    "review": {
+      "title": "Proposed memories",
+      "hint": "Inferred from your chats. Nothing here is used until you approve it.",
+      "approve": "Approve",
+      "reject": "Reject",
+      "replaces": "Replaces: {{text}}"
+    },
+    "chat": {
+      "remembered": "Remembered",
+      "usedMemory": "Used memory ({{count}})",
+      "usedTitle": "Memories in this answer's context. They shape the answer but are not evidence."
+    }
   }
 }

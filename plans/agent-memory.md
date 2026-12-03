@@ -78,6 +78,12 @@ source index is enabled, memories are also embedded into a
 
 ## User interface
 
+**Status (2026-12-03): built.** Memory view (sidebar), Settings → Memory (learn from chats, ask before keeping
+inferred memories, export, delete all), proposed memories in the Review tab (approve / edit / reject), and the
+"Remembered" / "Used memory" chips in chat. Storage is Postgres (`llmwiki_memories` with a `status` column), not
+JSONL. Not built: a per-message Remember button and a retention period for inferred memories.
+
+
 - **Settings → Memory:** enable memory; auto-capture (explicit only / also
   inferred); retention period for inferred memories; export; delete all.
 - **Memory view** (new sidebar item): list, search, filter by type/scope,

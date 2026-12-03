@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react"
+import { useMemorySettings } from "@/lib/memory-settings"
 import { open } from "@tauri-apps/plugin-dialog"
 import { invoke } from "@tauri-apps/api/core"
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart"
@@ -358,6 +359,8 @@ function App() {
         if (savedEmbeddingConfig) {
           useWikiStore.getState().setEmbeddingConfig(savedEmbeddingConfig)
         }
+        // Memory switches (Settings → Memory) apply to chat before Settings is opened.
+        void useMemorySettings.getState().load()
         const savedMultimodalConfig = await loadMultimodalConfig()
         if (savedMultimodalConfig) {
           useWikiStore.getState().setMultimodalConfig(savedMultimodalConfig)

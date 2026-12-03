@@ -64,7 +64,7 @@ async fn fingerprint(client: &Client, key: &str, scope: &MemoryScope) -> Result<
     let sql = format!(
         "SELECT count(*)::int4, COALESCE(max(updated_at)::text, ''), COALESCE(max(id), 0)::int8, \
          COALESCE((SELECT max(at)::text FROM llmwiki_memory_history WHERE project_key = $1), '') \
-         FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL \
+         FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
          AND (expires_at IS NULL OR expires_at > now()){filter}"
     );
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -86,9 +86,18 @@ fn scope_columns(scope: &MemoryScope) -> (String, String, String) {
 
 /// The prompt listing memories by kind, each with the date it became true.
 pub(crate) fn profile_prompt(memories: &[Memory]) -> String {
-    let mut prompt = String::from("Memories (kind, date it became true, text):\n");
+    let mut prompt = String::from(
+        "Memories (kind, date, text). \"since\" is when it became true; \"said\" is only when the person said it, \
+         so do not present it as when something happened:\n",
+    );
     for m in memories {
-        let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(human_day).unwrap_or_default();
+        // An event date differs from when it was said; otherwise only the saying is dated.
+        let date = match (m.valid_from.as_deref(), m.observed_at.as_deref()) {
+            (Some(from), Some(said)) if from.get(..10) != said.get(..10) => format!("since {}", human_day(from)),
+            (_, Some(said)) => format!("said {}", human_day(said)),
+            (Some(from), None) => format!("since {}", human_day(from)),
+            (None, None) => String::new(),
+        };
         prompt.push_str(&format!("- [{}] [{date}] {}\n", m.kind.replace('_', " "), m.content));
     }
     prompt.push_str("\nProfile:");
@@ -100,7 +109,12 @@ pub(crate) fn profile_prompt(memories: &[Memory]) -> String {
 pub(crate) fn tidy_profile(text: &str) -> String {
     let empty = |body: &str| {
         let words = body.trim().trim_matches(|c: char| c == '-' || c == '*' || c == '.' || c.is_whitespace()).to_lowercase();
-        words.is_empty() || ["none", "none specified", "n/a", "not specified", "nothing", "unknown"].contains(&words.as_str())
+        let filler = ["none", "none specified", "n/a", "not specified", "nothing", "unknown"].contains(&words.as_str())
+            // "No specific plans mentioned.", "None mentioned", "Not mentioned in the memories."
+            || (words.split_whitespace().count() <= 8
+                && (words.starts_with("no ") || words.starts_with("none") || words.starts_with("not "))
+                && (words.contains("mention") || words.contains("specified") || words.contains("known") || words.contains("recorded")));
+        words.is_empty() || filler
     };
     // Sections start at a bold heading line ("**Who**").
     let mut sections: Vec<(String, String)> = Vec::new();
@@ -111,6 +125,9 @@ pub(crate) fn tidy_profile(text: &str) -> String {
         }
         if trimmed.starts_with("**") && trimmed.trim_end_matches(':').ends_with("**") {
             sections.push((trimmed.to_string(), String::new()));
+        } else if let Some((heading, rest)) = inline_heading(trimmed) {
+            // "**Plans** No specific plans mentioned." — heading and body on one line.
+            sections.push((heading.to_string(), format!("{rest}\n")));
         } else if let Some((_, body)) = sections.last_mut() {
             body.push_str(line.trim_end());
             body.push('\n');
@@ -124,6 +141,15 @@ pub(crate) fn tidy_profile(text: &str) -> String {
         .map(|(heading, body)| if heading.is_empty() { body.trim().to_string() } else { format!("{heading}\n{}", body.trim()) })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// "**Who** Caroline, analyst" → ("**Who**", "Caroline, analyst").
+fn inline_heading(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("**")?;
+    let close = rest.find("**")? + 4;
+    let (heading, body) = line.split_at(close);
+    let body = body.trim_start_matches(':').trim();
+    (!body.is_empty()).then_some((heading.trim_end_matches(':'), body))
 }
 
 /// The profile for `scope`, rebuilt with `llm` when its memories changed (or
@@ -198,10 +224,12 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.6, metadata: serde_json::Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: Some("2024-03-01T00:00:00Z".into()), valid_to: None,
-            expires_at: None, replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], score: None,
+            expires_at: None, replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), score: None,
         };
-        let prompt = profile_prompt(&[m]);
-        assert!(prompt.contains("- [project context] [1 March 2024] Caroline works at Globex"), "{prompt}");
+        let prompt = profile_prompt(std::slice::from_ref(&m));
+        assert!(prompt.contains("- [project context] [since 1 March 2024] Caroline works at Globex"), "{prompt}");
+        let said_only = Memory { observed_at: Some("2026-12-03T10:00:00Z".into()), valid_from: Some("2026-12-03T10:00:00Z".into()), ..m.clone() };
+        assert!(profile_prompt(&[said_only]).contains("[said 3 December 2026]"), "no event date: only when it was said");
         assert!(prompt.ends_with("Profile:"));
         assert!(PROFILE_SYSTEM.contains("newer one"));
     }
@@ -213,5 +241,9 @@ mod tests {
         assert_eq!(tidy_profile(raw), "**Who**\nCaroline\n\n**Work and projects**\n- Product manager at Globex.");
         assert_eq!(tidy_profile("Plain text, no sections."), "Plain text, no sections.");
         assert_eq!(tidy_profile("**Plans**\nNone"), "");
+        assert_eq!(
+            tidy_profile("**Who** Caroline, shift lead Dana\n\n**Plans** No specific plans mentioned.\n\n**Recent events** Joined Globex."),
+            "**Who**\nCaroline, shift lead Dana\n\n**Recent events**\nJoined Globex.",
+        );
     }
 }

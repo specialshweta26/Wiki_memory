@@ -12,12 +12,13 @@ import {
   TrendingUp, Target, Sparkles, Image as ImageIcon, FileSearch, Terminal,
   ListTree,
   Network,
+  Brain,
 } from "lucide-react"
 import { openUrl } from "@tauri-apps/plugin-opener"
 import { useWikiStore } from "@/stores/wiki-store"
 import { readFile, writeFile, listDirectory } from "@/commands/fs"
 import { lastQueryPages } from "@/components/chat/chat-panel"
-import type { DisplayMessage, MessageReference } from "@/stores/chat-store"
+import type { ChatMemoryNote, DisplayMessage, MessageReference } from "@/stores/chat-store"
 import type { FileNode } from "@/types/wiki"
 
 import { convertLatexToUnicode } from "@/lib/latex-to-unicode"
@@ -189,6 +190,7 @@ function ChatMessageImpl({
             onOpenContextDetails={onOpenContextDetails}
           />
         )}
+        {isAssistant && message.memoryNote && <MemoryChips note={message.memoryNote} />}
         {isAssistant && message.userInputRequest && (
           <UserInputRequestPanel
             request={message.userInputRequest}
@@ -1218,7 +1220,60 @@ function agentStageIcon(stage: ChatAgentEventStage) {
   }
 }
 
-function MarkdownContent({ content }: { content: string }) {
+/**
+ * "Remembered" when the person asked to remember something this turn, and
+ * "Used memory (n)" listing the memories in the answer's context. Memory is
+ * fallible context, so it is shown apart from the cited sources.
+ */
+export function MemoryChips({ note }: { note: ChatMemoryNote }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const setActiveView = useWikiStore((s) => s.setActiveView)
+  if (note.saved.length === 0 && note.used.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1 text-[11px]">
+      <div className="flex flex-wrap items-center gap-1">
+        {note.saved.map((item) => (
+          <button
+            key={`saved-${item.id}`}
+            type="button"
+            title={item.content}
+            onClick={() => setActiveView("memory")}
+            className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300"
+          >
+            <Check className="h-3 w-3 shrink-0" />
+            <span className="shrink-0 font-medium">{t("memory.chat.remembered")}</span>
+            <span className="truncate">{item.content}</span>
+          </button>
+        ))}
+        {note.used.length > 0 && (
+          <button
+            type="button"
+            title={t("memory.chat.usedTitle")}
+            onClick={() => setOpen((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-muted-foreground hover:bg-muted"
+          >
+            <Brain className="h-3 w-3" />
+            {t("memory.chat.usedMemory", { count: note.used.length })}
+            {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          </button>
+        )}
+      </div>
+      {open && (
+        <ul className="ml-1 space-y-0.5 border-l pl-2 text-muted-foreground">
+          {note.used.map((item) => (
+            <li key={`used-${item.id}`}>
+              <span className="mr-1 rounded bg-muted px-1 text-[10px]">{t(`memory.kinds.${item.kind}`, { defaultValue: item.kind })}</span>
+              {item.content}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+export function MarkdownContent({ content }: { content: string }) {
   // Strip hidden comments
   const cleaned = content.replace(/<!--.*?-->/gs, "").trimEnd()
 
