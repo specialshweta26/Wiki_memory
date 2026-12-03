@@ -12,6 +12,7 @@ langchain = ["langchain-core"]
 langgraph = ["langgraph"]
 crewai = ["crewai"]
 openai-agents = ["openai-agents"]
+dlt = ["dlt>=1.9"]
 
 [build-system]
 requires = ["setuptools>=68"]

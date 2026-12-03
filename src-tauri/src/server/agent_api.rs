@@ -111,6 +111,23 @@ impl ApiHost for ServerHost<'_> {
         super::after_write(Path::new(&project.path), &self.identity.user.id);
     }
 
+    /// Ingest jobs for written records and delete jobs for removed ones,
+    /// run by the ingest worker as the key's owner.
+    fn queue_sync(&self, project: &ProjectEntry, outcome: &crate::commands::source_sync::SyncOutcome) -> Result<Value, String> {
+        use super::jobs::{enqueue_kind, NewFile};
+        let project_id = read_project_id(&project.path).unwrap_or_else(|| project.id.clone());
+        let root = project.path.trim_end_matches('/');
+        let files = |list: &[crate::commands::source_sync::QueuedSource]| -> Vec<NewFile> {
+            list.iter()
+                .map(|q| NewFile { source_path: format!("{root}/{}", q.path), folder_context: q.folder_context.clone() })
+                .collect()
+        };
+        let user = &self.identity.user.id;
+        let ingest = super::block_on(enqueue_kind(user, &project_id, &project.path, &files(&outcome.ingest), "ingest"))?;
+        let delete = super::block_on(enqueue_kind(user, &project_id, &project.path, &files(&outcome.delete), "delete"))?;
+        Ok(serde_json::json!({ "ingestJobs": ingest, "deleteJobs": delete }))
+    }
+
     fn viewer(&self) -> String {
         self.identity.user.id.clone()
     }

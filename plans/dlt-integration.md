@@ -139,6 +139,23 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
 3. **Phase 3 — structured records.** `mode="records"` maps tables to `ontology.json` entity types and foreign keys to relations,
    writing graph facts directly (no LLM), each row also embedded as a passage — Cognee's relational mode, on our graph.
 
+## Status (2026-12-03): phase 1 built
+
+- **Server:** `commands/source_sync.rs` — ledger `llmwiki_source_sync`, `POST /projects/{id}/sync/{connector}`
+  (`{ table, upserts: [{id, title, content, url, updatedAt, folder, metadata}], deletes: [id] }`, at most 500 per
+  request; editor or owner). Results per record: `added`, `updated`, `unchanged`, `deleted`, `unknown`, `error`.
+  A record's file never moves, so a renamed page updates in place. Timestamps are read with or without the `T`.
+- **Queue:** ingest jobs have a `kind`; `delete` jobs run the app's own cascade in the worker (`deleteSourceFiles`
+  with the file already gone: wiki pages, passages, graph facts). The latest intent for a waiting source wins. On
+  the desktop the sync rescans, and the file-change queue does the same.
+- **SDK:** `llmwiki.dlt.agilitas_mind(connector=…, mode="documents" | "messages")` (`pip install "llmwiki[dlt]"`),
+  `MemoryClient.sync_documents(...)`, and `examples/dlt_sync_folder.py` (a folder of notes, with tombstones for
+  deleted files). Messages mode adds threads to memory, each message dated.
+- **Checked end to end** on the local web app: two notes added and ingested; a re-run sent nothing; one note
+  edited (re-ingested in place) and one deleted (its file and all five wiki pages built from it removed).
+- **Not yet:** snapshot (`replace`) deletes of ids missing from a full load, messages-mode deletes, the managed
+  connector worker and UI (phase 2), records mode (phase 3).
+
 ## 5. Plan and checks
 
 | Step | Work | Done when |

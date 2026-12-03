@@ -63,6 +63,28 @@ Tools: `search_memory`, `ask_memory` (multi-session and date questions, the same
 
 [`examples/tutor_agent_langgraph.py`](examples/tutor_agent_langgraph.py) is a complete LangGraph agent built this way.
 
+## Sync any source with dlt
+
+`pip install -e "sdk/python[dlt]"`, then point any dlt source at Agilitas-Mind. Rows with `id`, `title`,
+`content`, `url` and `updated_at` become source files that are ingested into the wiki; unchanged rows are skipped,
+and rows marked deleted (dlt's `hard_delete` column) are removed with the wiki pages built from them.
+
+```python
+import dlt
+from llmwiki.dlt import agilitas_mind
+
+@dlt.resource(primary_key="id", write_disposition="merge", columns={"_deleted": {"data_type": "bool", "hard_delete": True}})
+def pages():
+    yield {"id": "p1", "title": "Expense policy", "content": "Claims within 45 days.", "updated_at": "2026-11-05T00:00:00Z"}
+    yield {"id": "p0", "_deleted": True}  # removed upstream
+
+dlt.pipeline("handbook", destination=agilitas_mind(connector="handbook")).run(pages())
+```
+
+`mode="messages"` adds chat rows (`thread_id`, `speaker`, `text`, `sent_at`) to memory instead. A complete example
+that syncs a folder of notes is in [`examples/dlt_sync_folder.py`](examples/dlt_sync_folder.py); the design is in
+[`plans/dlt-integration.md`](../../plans/dlt-integration.md).
+
 ## LangChain
 
 ```python

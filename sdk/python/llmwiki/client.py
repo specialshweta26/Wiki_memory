@@ -160,6 +160,27 @@ class MemoryClient:
             status=_text(payload, "status") or "SUCCEEDED",
         )
 
+    def sync_documents(
+        self,
+        connector: str,
+        *,
+        table: str = "items",
+        upserts: list[Mapping[str, Any]] | None = None,
+        deletes: list[str] | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Sync records into the project's sources, idempotently.
+
+        Each upsert is ``{id, title, content, url, updatedAt, folder, metadata}``;
+        ``deletes`` are ids removed upstream. Unchanged records are no-ops, new and
+        changed ones are written to ``raw/sources/<connector>/<table>/`` and ingested,
+        deleted ones are removed with the wiki pages built from them. Returns the
+        server's ``summary`` and per-record ``results``.
+        """
+        body: dict[str, Any] = {"table": table, "upserts": list(upserts or []), "deletes": list(deletes or [])}
+        connector_path = urllib.parse.quote(connector, safe="")
+        return self._request("POST", self._project_path(project_id, f"/sync/{connector_path}"), body=body)
+
     def event(self, event_id: str, *, project_id: str | None = None) -> MemoryEventStatus:
         """How an ``async_=True`` add ended: PENDING, SUCCEEDED (with results) or FAILED."""
         payload = self._request("GET", self._project_path(project_id, f"/memories/events/{urllib.parse.quote(event_id, safe='')}"))

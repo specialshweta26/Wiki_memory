@@ -393,6 +393,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
             | (&Method::Post, ["projects", _, "kg", "build"])
             | (&Method::Post, ["projects", _, "pages", "embed"])
             | (&Method::Post, ["projects", _, "pages", "write"])
+            | (&Method::Post, ["projects", _, "sync", _])
     );
     let project = match parts {
         ["projects", project_id, _, ..] => match host.resolve_project(project_id) {
@@ -455,6 +456,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Post, ["projects", project_id, "pages", "write"]) => {
             handle_write_page(host, project_id, body)
         }
+        (&Method::Post, ["projects", project_id, "sync", connector]) => handle_source_sync(host, project_id, connector, body),
         (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
         (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
@@ -883,6 +885,12 @@ pub(crate) trait ApiHost {
     }
     /// After a change to a project succeeded.
     fn after_write(&self, _project: &ProjectEntry) {}
+    /// Queue synced files: ingest the written ones, run the delete cascade for
+    /// removed ones. The desktop rescans (its file-change queue does both);
+    /// the hosted server queues jobs for the ingest worker.
+    fn queue_sync(&self, project: &ProjectEntry, _outcome: &commands::source_sync::SyncOutcome) -> Result<Value, String> {
+        self.rescan(project)
+    }
     /// Who is asking: graph facts private to a person are shown only to
     /// them. The desktop is one local person.
     fn viewer(&self) -> String {
@@ -4091,6 +4099,48 @@ fn handle_source_index_build(host: &dyn ApiHost, project_id: &str, body: &str) -
         Ok(summary) => ok(json!({ "ok": true, "projectId": project.id, "summary": summary })),
         Err(e) => err(400, e),
     }
+}
+
+/// `POST …/sync/{connector}` `{ table, upserts: [{id, title, content, url,
+/// updatedAt, folder, metadata}], deletes: [id] }`: idempotent record sync
+/// (see commands/source_sync.rs and plans/dlt-integration.md).
+fn handle_source_sync(host: &dyn ApiHost, project_id: &str, connector: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: commands::source_sync::SyncRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    let outcome = match tauri::async_runtime::block_on(commands::source_sync::sync_documents(&project.path, connector, &req)) {
+        Ok(outcome) => outcome,
+        Err(e) if e.contains("must be") || e.contains("at most") => return err(400, e),
+        Err(e) => return err(500, e),
+    };
+    let queued = if outcome.ingest.is_empty() && outcome.delete.is_empty() {
+        Value::Null
+    } else {
+        host.after_write(&project);
+        match host.queue_sync(&project, &outcome) {
+            Ok(value) => value,
+            // The files are written; only the follow-up failed. Say so.
+            Err(e) => json!({ "error": e }),
+        }
+    };
+    let count = |status: &str| outcome.results.iter().filter(|r| r.status == status).count();
+    ok(json!({
+        "ok": true,
+        "projectId": project.id,
+        "connector": connector,
+        "table": req.table,
+        "summary": {
+            "added": count("added"), "updated": count("updated"), "unchanged": count("unchanged"),
+            "deleted": count("deleted"), "unknown": count("unknown"), "errors": count("error"),
+        },
+        "results": outcome.results,
+        "queued": queued,
+    }))
 }
 
 fn handle_rescan(host: &dyn ApiHost, project_id: &str) -> ApiResponse {

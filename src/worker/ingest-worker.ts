@@ -5,6 +5,7 @@
  * See plans/multi-user-collaboration.md (phase 2).
  */
 import { autoIngest } from "@/lib/ingest"
+import { deleteSourceFiles } from "@/lib/source-lifecycle"
 import { useWikiStore } from "@/stores/wiki-store"
 import { serverCall, setActingUser, SERVER_URL, WORKER_TOKEN } from "./shims/runtime"
 import { load, resetStoreCache } from "./shims/store"
@@ -17,6 +18,8 @@ interface Job {
   userId: string
   sourcePath: string
   folderContext: string
+  /** `ingest` (default) or `delete`: remove what was built from a source that is gone. */
+  kind?: string
 }
 
 const WORKER_ID = `${process.env.HOSTNAME || "worker"}-${process.pid}`
@@ -56,6 +59,26 @@ async function runJob(job: Job) {
   const written: string[] = []
   // Same as the desktop queue: autoIngest gets the absolute source path.
   const fullSourcePath = job.sourcePath.startsWith("/") ? job.sourcePath : `${job.projectPath.replace(/\/+$/, "")}/${job.sourcePath}`
+  if (job.kind === "delete") {
+    // A record removed upstream (source sync): its file is already gone; take
+    // its wiki pages, passages and graph facts with it, as the app does.
+    try {
+      const result = await deleteSourceFiles(job.projectPath, [fullSourcePath], {
+        fileAlreadyDeleted: true,
+        logReason: "removed upstream (source sync)",
+      })
+      await serverCall(`/api/v1/worker/jobs/${job.id}/finish`, { body: { status: "done", writtenFiles: result.deletedWikiPaths } })
+      console.log(`[worker] removed ${job.sourcePath} (${result.deletedWikiPaths.length} wiki pages)`)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      await serverCall(`/api/v1/worker/jobs/${job.id}/finish`, { body: { status: "failed", error: message, writtenFiles: [] } }).catch(() => undefined)
+      console.error(`[worker] removing ${job.sourcePath} failed: ${message}`)
+    } finally {
+      clearInterval(heartbeat)
+      setActingUser("")
+    }
+    return
+  }
   try {
     // Extract the text once up front (the desktop app does this on import);
     // the passage index reads this cache for PDFs and Office files.

@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_ingest_state (
     project_path text PRIMARY KEY,
     paused       boolean NOT NULL DEFAULT false
 );
+-- ingest: build wiki pages from the source; delete: remove what was built
+-- from a source that is gone (wiki pages, passages, graph facts).
+ALTER TABLE llmwiki_ingest_jobs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'ingest';
 "#;
 
 /// A job whose worker stopped sending heartbeats goes back to the queue.
@@ -90,6 +93,8 @@ pub struct Claimed {
     pub user_id: String,
     pub source_path: String,
     pub folder_context: String,
+    /// `ingest` or `delete`.
+    pub kind: String,
 }
 
 pub async fn list(project_path: &str) -> Result<(Vec<Task>, Summary), String> {
@@ -156,6 +161,14 @@ pub struct NewFile {
 
 /// Queue files; a source already waiting keeps its place.
 pub async fn enqueue(user_id: &str, project_id: &str, project_path: &str, files: &[NewFile]) -> Result<Vec<String>, String> {
+    enqueue_kind(user_id, project_id, project_path, files, "ingest").await
+}
+
+/// Queue files for `kind` (`ingest` or `delete`). A source already waiting
+/// keeps its place and takes the latest intent: a delete queued after an
+/// ingest that has not started replaces it, and the other way round.
+pub async fn enqueue_kind(user_id: &str, project_id: &str, project_path: &str, files: &[NewFile], kind: &str) -> Result<Vec<String>, String> {
+    let kind = if kind == "delete" { "delete" } else { "ingest" };
     let client = client().await?;
     let now = chrono::Utc::now().timestamp_millis();
     let mut ids = Vec::new();
@@ -167,11 +180,12 @@ pub async fn enqueue(user_id: &str, project_id: &str, project_path: &str, files:
         let id = format!("job_{}", uuid::Uuid::new_v4().simple());
         let row = client
             .query_one(
-                "INSERT INTO llmwiki_ingest_jobs (id, project_id, project_path, user_id, source_path, folder_context, added_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7) \
-                 ON CONFLICT (project_path, source_path) WHERE status = 'pending' DO UPDATE SET folder_context = EXCLUDED.folder_context \
+                "INSERT INTO llmwiki_ingest_jobs (id, project_id, project_path, user_id, source_path, folder_context, added_at, kind) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+                 ON CONFLICT (project_path, source_path) WHERE status = 'pending' \
+                 DO UPDATE SET folder_context = EXCLUDED.folder_context, kind = EXCLUDED.kind \
                  RETURNING id",
-                &[&id, &project_id, &project_path, &user_id, &source, &file.folder_context, &now],
+                &[&id, &project_id, &project_path, &user_id, &source, &file.folder_context, &now, &kind],
             )
             .await
             .map_err(|e| db("enqueue", e))?;
@@ -327,7 +341,7 @@ pub async fn claim(worker_id: &str) -> Result<Option<Claimed>, String> {
                AND NOT EXISTS (SELECT 1 FROM llmwiki_ingest_state s WHERE s.project_path = j.project_path AND s.paused) \
                AND NOT EXISTS (SELECT 1 FROM llmwiki_ingest_jobs r WHERE r.project_path = j.project_path AND r.status = 'processing') \
                ORDER BY j.position FOR UPDATE SKIP LOCKED LIMIT 1) \
-             RETURNING id, project_id, project_path, user_id, source_path, folder_context",
+             RETURNING id, project_id, project_path, user_id, source_path, folder_context, kind",
             &[&worker_id],
         )
         .await
@@ -339,6 +353,7 @@ pub async fn claim(worker_id: &str) -> Result<Option<Claimed>, String> {
         user_id: r.get(3),
         source_path: r.get(4),
         folder_context: r.get(5),
+        kind: r.get(6),
     }))
 }
 

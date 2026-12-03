@@ -17,6 +17,7 @@ pub mod memory;
 pub mod memory_answer;
 pub mod memory_events;
 pub mod memory_profile;
+pub mod source_sync;
 pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;
