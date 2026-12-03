@@ -3,6 +3,7 @@ import {
   Bot,
   Binary,
   Brain,
+  Plug,
   Globe,
   Languages,
   Palette,
@@ -41,6 +42,8 @@ import { setIngestWorkerLimit } from "@/lib/ingest-queue"
 import { LlmProviderSection } from "./sections/llm-provider-section"
 import { EmbeddingSection } from "./sections/embedding-section"
 import { MemorySection } from "./sections/memory-section"
+import { ConnectorsSection } from "./sections/connectors-section"
+import { SERVER_MODE } from "@/web/shims/server"
 import { MultimodalSection } from "./sections/multimodal-section"
 import { WebSearchSection } from "./sections/web-search-section"
 import { OutputSection } from "./sections/output-section"
@@ -60,6 +63,7 @@ type CategoryId =
   | "llm"
   | "embedding"
   | "memory"
+  | "connectors"
   | "multimodal"
   | "web-search"
   | "network"
@@ -87,6 +91,7 @@ const CATEGORIES: Category[] = [
   { id: "llm", labelKey: "settings.categories.llm", icon: Bot },
   { id: "embedding", labelKey: "settings.categories.embedding", icon: Binary },
   { id: "memory", labelKey: "settings.categories.memory", icon: Brain },
+  { id: "connectors", labelKey: "settings.categories.connectors", icon: Plug },
   { id: "multimodal", labelKey: "settings.categories.multimodal", icon: ImageIcon },
   { id: "web-search", labelKey: "settings.categories.webSearch", icon: Globe },
   { id: "network", labelKey: "settings.categories.network", icon: Network },
@@ -675,6 +680,8 @@ export function SettingsView() {
       case "memory":
         // Memory switches save at once; they bypass the shared draft.
         return <MemorySection />
+      case "connectors":
+        return <ConnectorsSection />
       case "multimodal":
         return <MultimodalSection draft={draft} setDraft={setDraft} />
       case "web-search":
@@ -711,7 +718,8 @@ export function SettingsView() {
           {t("settings.title")}
         </div>
         <nav className="flex-1 overflow-y-auto px-2 pb-3">
-          {CATEGORIES.map((c) => {
+          {/* Connectors run on the server's connector worker: web app only. */}
+          {CATEGORIES.filter((c) => c.id !== "connectors" || SERVER_MODE).map((c) => {
             const Icon = c.icon
             const isActive = c.id === active
             // Mirror the gear-icon dot inside the settings sidebar

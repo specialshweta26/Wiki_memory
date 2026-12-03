@@ -478,6 +478,32 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let path = project_path(false)?;
                 to_json(block_on(memory::delete_all(&path, &ctx.memory_scope()))?)
             }
+            "connector_list" => {
+                let path = project_path(false)?;
+                to_json(block_on(super::connectors::list(&path))?)
+            }
+            "connector_save" => {
+                #[derive(Deserialize)]
+                struct A {
+                    connector: super::connectors::ConnectorInput,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                to_json(block_on(super::connectors::save(&path, &ctx.identity.user.id, &a.connector))?)
+            }
+            "connector_delete" | "connector_run" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                if command == "connector_delete" {
+                    to_json(block_on(super::connectors::delete(&a.id, &path))?)
+                } else {
+                    to_json(block_on(super::connectors::request_run(&a.id, &path))?)
+                }
+            }
             "memory_proposals" => {
                 let path = project_path(false)?;
                 to_json(block_on(memory::list_proposals(&path, &ctx.memory_scope(), 200))?)

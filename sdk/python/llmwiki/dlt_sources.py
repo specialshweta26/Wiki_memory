@@ -1,0 +1,56 @@
+"""Ready-made dlt sources for Agilitas-Mind connectors."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
+
+
+def folder_files(root: str, *, suffixes: set[str] | None = None, name: str = "files") -> Any:
+    """A dlt resource: one row per text file under ``root``, and a tombstone for
+    each file gone since the last run (tracked in the resource's dlt state).
+
+    Rows: ``id`` (path relative to ``root``), ``title``, ``content``,
+    ``folder``, ``updated_at`` and ``_deleted`` (dlt's ``hard_delete``).
+    Unchanged files (same modification time) are skipped.
+    """
+    import dlt
+
+    wanted = {s.lower() for s in (suffixes or TEXT_SUFFIXES)}
+
+    @dlt.resource(
+        name=name,
+        primary_key="id",
+        write_disposition="merge",
+        columns={"_deleted": {"data_type": "bool", "hard_delete": True}},
+    )
+    def files():
+        base = Path(root).resolve()
+        if not base.is_dir():
+            raise FileNotFoundError(f"folder not found: {base}")
+        state = dlt.current.resource_state()
+        seen: dict[str, float] = state.get("mtimes", {})
+        now: dict[str, float] = {}
+        for path in sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in wanted):
+            rel = path.relative_to(base).as_posix()
+            mtime = path.stat().st_mtime
+            now[rel] = mtime
+            if seen.get(rel) == mtime:
+                continue
+            folder = path.parent.relative_to(base).as_posix()
+            yield {
+                "id": rel,
+                "title": path.stem.replace("-", " ").replace("_", " "),
+                "content": path.read_text(encoding="utf-8", errors="replace"),
+                "folder": "" if folder == "." else folder,
+                "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
+                "_deleted": False,
+            }
+        for gone in sorted(set(seen) - set(now)):
+            yield {"id": gone, "_deleted": True}
+        state["mtimes"] = now
+
+    return files()

@@ -70,6 +70,7 @@ class MemoryClient:
         prefix: str | None = None,
         timeout: float = 60,
         transport: Transport | None = None,
+        headers: Mapping[str, str] | None = None,
     ):
         token = _first(api_key, os.environ.get("LLM_WIKI_API_TOKEN"))
         self.api_key = token.strip() if isinstance(token, str) else ""
@@ -87,6 +88,8 @@ class MemoryClient:
         self.project_id = (_first(project_id, os.environ.get("LLM_WIKI_PROJECT_ID"), "current") or "current").strip() or "current"
         self.timeout = timeout
         self._transport = transport
+        # Extra headers on every call (the connector worker acts as a connector's owner).
+        self.headers = dict(headers or {})
 
     @property
     def hosted(self) -> bool:
@@ -167,6 +170,7 @@ class MemoryClient:
         table: str = "items",
         upserts: list[Mapping[str, Any]] | None = None,
         deletes: list[str] | None = None,
+        run_id: str | None = None,
         project_id: str | None = None,
     ) -> dict[str, Any]:
         """Sync records into the project's sources, idempotently.
@@ -178,8 +182,44 @@ class MemoryClient:
         server's ``summary`` and per-record ``results``.
         """
         body: dict[str, Any] = {"table": table, "upserts": list(upserts or []), "deletes": list(deletes or [])}
+        if run_id:
+            body["runId"] = run_id
         connector_path = urllib.parse.quote(connector, safe="")
         return self._request("POST", self._project_path(project_id, f"/sync/{connector_path}"), body=body)
+
+    def sync_finish(
+        self,
+        connector: str,
+        *,
+        table: str,
+        run_id: str,
+        allow_empty: bool = False,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """End a full load: the table's records not sent with ``run_id`` are removed.
+
+        Refused (HTTP 409) when the run sent nothing, unless ``allow_empty``.
+        """
+        body: dict[str, Any] = {"table": table, "runId": run_id}
+        if allow_empty:
+            body["allowEmpty"] = True
+        connector_path = urllib.parse.quote(connector, safe="")
+        return self._request("POST", self._project_path(project_id, f"/sync/{connector_path}/finish"), body=body)
+
+    def forget_messages(
+        self,
+        ids: list[str],
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Forget messages deleted upstream (by the ``id`` they were added with) and
+        every memory extracted from them. Returns counts of each removed."""
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=None)
+        body: dict[str, Any] = {"ids": [str(i) for i in ids], **_scope_body(scope)}
+        return self._request("POST", self._project_path(project_id, "/memories/forget-messages"), body=body)
 
     def event(self, event_id: str, *, project_id: str | None = None) -> MemoryEventStatus:
         """How an ``async_=True`` add ended: PENDING, SUCCEEDED (with results) or FAILED."""
@@ -453,7 +493,7 @@ class MemoryClient:
             encoded = urllib.parse.urlencode({key: value for key, value in query.items() if value is not None and value != ""})
             if encoded:
                 url = f"{url}?{encoded}"
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **self.headers}
         if auth and self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         raw_body = None
@@ -538,7 +578,11 @@ def _messages(messages: list[Mapping[str, str]] | None) -> list[dict[str, str]]:
         content = message.get("content")
         if not isinstance(role, str) or not isinstance(content, str) or not role.strip() or not content.strip():
             raise ValueError("each message needs a role and content")
-        turns.append({"role": role.strip(), "content": content.strip()})
+        turn = {"role": role.strip(), "content": content.strip()}
+        # Upstream message id: lets forget_messages remove it and what was learned from it.
+        if message.get("id") not in (None, ""):
+            turn["id"] = str(message.get("id"))
+        turns.append(turn)
     return turns
 
 

@@ -394,6 +394,8 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
             | (&Method::Post, ["projects", _, "pages", "embed"])
             | (&Method::Post, ["projects", _, "pages", "write"])
             | (&Method::Post, ["projects", _, "sync", _])
+            | (&Method::Post, ["projects", _, "sync", _, "finish"])
+            | (&Method::Post, ["projects", _, "memories", "forget-messages"])
     );
     let project = match parts {
         ["projects", project_id, _, ..] => match host.resolve_project(project_id) {
@@ -457,12 +459,14 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
             handle_write_page(host, project_id, body)
         }
         (&Method::Post, ["projects", project_id, "sync", connector]) => handle_source_sync(host, project_id, connector, body),
+        (&Method::Post, ["projects", project_id, "sync", connector, "finish"]) => handle_source_sync_finish(host, project_id, connector, body),
         (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
         (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(host, project_id, body),
         (&Method::Post, ["projects", project_id, "memories", "answer"]) => handle_memory_answer(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "profile"]) => handle_memory_profile(host, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories", "forget-messages"]) => handle_forget_messages(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "events", event_id]) => handle_memory_event(host, project_id, event_id),
         (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
@@ -3797,6 +3801,34 @@ fn handle_memory_profile(host: &dyn ApiHost, project_id: &str, query: &str) -> A
     }
 }
 
+/// `POST …/memories/forget-messages` `{ ids, userId?, agentId?, runId? }`:
+/// messages deleted upstream, and the memories extracted from them, are forgotten.
+fn handle_forget_messages(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ForgetRequest {
+        ids: Vec<String>,
+        #[serde(default, flatten)]
+        scope: commands::memory::MemoryScope,
+    }
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: ForgetRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.ids.len() > commands::source_sync::MAX_BATCH {
+        return err(400, format!("at most {} ids per request", commands::source_sync::MAX_BATCH));
+    }
+    let scope = host.memory_scope(req.scope);
+    match tauri::async_runtime::block_on(commands::memory::forget_messages(&project.path, &scope, &req.ids)) {
+        Ok((messages, memories)) => ok(json!({ "ok": true, "projectId": project.id, "messages": messages, "memories": memories })),
+        Err(e) => err(500, e),
+    }
+}
+
 /// `GET …/memories/events/{id}`: how an `async` add ended.
 fn handle_memory_event(host: &dyn ApiHost, project_id: &str, event_id: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
@@ -4138,6 +4170,40 @@ fn handle_source_sync(host: &dyn ApiHost, project_id: &str, connector: &str, bod
             "added": count("added"), "updated": count("updated"), "unchanged": count("unchanged"),
             "deleted": count("deleted"), "unknown": count("unknown"), "errors": count("error"),
         },
+        "results": outcome.results,
+        "queued": queued,
+    }))
+}
+
+/// `POST …/sync/{connector}/finish` `{ table, runId, allowEmpty? }`: end a
+/// full load; records of the table it did not send are removed.
+fn handle_source_sync_finish(host: &dyn ApiHost, project_id: &str, connector: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let req: commands::source_sync::SnapshotFinish = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    let outcome = match tauri::async_runtime::block_on(commands::source_sync::finish_snapshot(&project.path, connector, &req)) {
+        Ok(outcome) => outcome,
+        Err(e) if e.contains("must be") || e.contains("required") => return err(400, e),
+        Err(e) if e.contains("refusing") => return err(409, e),
+        Err(e) => return err(500, e),
+    };
+    let queued = if outcome.delete.is_empty() {
+        Value::Null
+    } else {
+        host.after_write(&project);
+        host.queue_sync(&project, &outcome).unwrap_or_else(|e| json!({ "error": e }))
+    };
+    ok(json!({
+        "ok": true,
+        "projectId": project.id,
+        "connector": connector,
+        "table": req.table,
+        "summary": { "deleted": outcome.delete.len() },
         "results": outcome.results,
         "queued": queued,
     }))

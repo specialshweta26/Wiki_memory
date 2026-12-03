@@ -22,10 +22,20 @@ class FakeClient:
     def __init__(self):
         self.syncs = []
         self.adds = []
+        self.finished = []
+        self.forgotten = []
 
-    def sync_documents(self, connector, *, table, upserts, deletes, project_id=None):
-        self.syncs.append({"connector": connector, "table": table, "upserts": upserts, "deletes": deletes})
+    def sync_documents(self, connector, *, table, upserts, deletes, run_id=None, project_id=None):
+        self.syncs.append({"connector": connector, "table": table, "upserts": upserts, "deletes": deletes, "run_id": run_id})
         return {"ok": True, "summary": {"added": len(upserts), "deleted": len(deletes)}}
+
+    def sync_finish(self, connector, *, table, run_id, allow_empty=False, project_id=None):
+        self.finished.append({"connector": connector, "table": table, "run_id": run_id, "allow_empty": allow_empty})
+        return {"ok": True, "summary": {"deleted": 1}}
+
+    def forget_messages(self, ids, **kwargs):
+        self.forgotten.append({"ids": ids, **kwargs})
+        return {"ok": True, "messages": len(ids), "memories": 0}
 
     def add(self, messages, **kwargs):
         self.adds.append({"messages": messages, **kwargs})
@@ -148,7 +158,90 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((call["run_id"], call["session_id"]), ("slack", "slack:C1"))
         self.assertTrue(call["messages"][0]["content"].startswith("[2026-11-02T09:00:00"), call["messages"][0])
         self.assertTrue(call["messages"][1]["content"].endswith("Dana: Yes, bulletin 24-117."))
+        self.assertEqual([m["id"] for m in call["messages"]], ["1", "2"], "message ids travel so they can be forgotten")
+
+    def test_messages_mode_forgets_deleted_messages(self):
+        from llmwiki.dlt import agilitas_mind
+
+        client = FakeClient()
+
+        @dlt.resource(name="messages", primary_key="id", write_disposition="merge", columns={"_deleted": {"data_type": "bool", "hard_delete": True}})
+        def messages():
+            yield [{"id": "m7", "_deleted": True}, {"id": "m8", "channel": "C1", "user": "Asha", "text": "New plan.", "ts": "2026-11-03T10:00:00Z", "_deleted": False}]
+
+        with tempfile.TemporaryDirectory() as pipes:
+            dlt.pipeline("agilitas_forget", destination=agilitas_mind(connector="slack", mode="messages", client=client), pipelines_dir=pipes).run(messages())
+        self.assertEqual(client.forgotten, [{"ids": ["m7"], "user_id": "", "run_id": "slack"}])
+        self.assertEqual([m["id"] for m in client.adds[0]["messages"]], ["m8"])
+
+    def test_snapshot_stamps_every_record_then_finishes_each_table(self):
+        from llmwiki.dlt import sync_snapshot
+
+        client = FakeClient()
+
+        @dlt.resource(name="Policies", primary_key="id", write_disposition="merge")
+        def policies():
+            yield [{"id": "p1", "title": "Leave", "content": "25 days."}, {"id": "p2", "title": "Travel", "content": "Economy."}]
+
+        with tempfile.TemporaryDirectory() as pipes:
+            finished = sync_snapshot(policies(), connector="hr", client=client, pipelines_dir=pipes)
+        run_ids = {s["run_id"] for s in client.syncs}
+        self.assertEqual(len(run_ids), 1)
+        run_id = run_ids.pop()
+        self.assertTrue(run_id and run_id.startswith("run_"))
+        self.assertEqual(client.finished, [{"connector": "hr", "table": "policies", "run_id": run_id, "allow_empty": False}])
+        self.assertIn("policies", finished)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConnectorWorkerTests(unittest.TestCase):
+    def test_env_references_and_folder_roots(self):
+        from llmwiki.connector_worker import allowed_roots, check_folder, resolve_env
+
+        os.environ["AGILITAS_TEST_TOKEN"] = "s3cret"
+        try:
+            resolved = resolve_env({"auth": {"token": "env:AGILITAS_TEST_TOKEN"}, "list": ["env:AGILITAS_TEST_TOKEN", 3]})
+            self.assertEqual(resolved, {"auth": {"token": "s3cret"}, "list": ["s3cret", 3]})
+        finally:
+            del os.environ["AGILITAS_TEST_TOKEN"]
+        with self.assertRaises(KeyError):
+            resolve_env("env:AGILITAS_MISSING_VAR")
+        with tempfile.TemporaryDirectory() as allowed, tempfile.TemporaryDirectory() as other:
+            roots = allowed_roots(allowed)
+            os.makedirs(os.path.join(allowed, "team"))
+            self.assertEqual(check_folder(os.path.join(allowed, "team"), roots).name, "team")
+            with self.assertRaises(PermissionError):
+                check_folder(other, roots)
+            with self.assertRaises(PermissionError):
+                check_folder(os.path.join(allowed, "..", os.path.basename(other)), roots)
+            with self.assertRaises(PermissionError):
+                check_folder(allowed, allowed_roots(""))
+
+    def test_unknown_kinds_are_refused(self):
+        from llmwiki.connector_worker import build_source
+
+        with self.assertRaises(ValueError):
+            build_source({"kind": "notion", "config": {}}, [])
+
+    @unittest.skipUnless(HAS_DLT, "dlt is not installed")
+    def test_folder_connector_runs_as_its_owner(self):
+        from llmwiki.connector_worker import run_connector
+
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as state:
+            os.makedirs(os.path.join(root, "hr"))
+            with open(os.path.join(root, "hr", "leave.md"), "w") as f:
+                f.write("# Leave\n\n25 days a year.")
+            connector = {"id": "con_1", "name": "Handbook", "kind": "folder", "connector": "handbook", "mode": "documents",
+                         "config": {"path": root}, "projectPath": "/p", "ownerId": "usr_1"}
+            totals = run_connector(connector, server="http://x", token="t", state_root=__import__("pathlib").Path(state), roots=[__import__("pathlib").Path(root).resolve()], client=client)
+            self.assertEqual(totals["added"], 1)
+            sync = client.syncs[0]
+            self.assertEqual((sync["connector"], sync["table"]), ("handbook", "files"))
+            self.assertEqual((sync["upserts"][0]["id"], sync["upserts"][0]["folder"]), ("hr/leave.md", "hr"))
+            again = run_connector(connector, server="http://x", token="t", state_root=__import__("pathlib").Path(state), roots=[__import__("pathlib").Path(root).resolve()], client=client)
+            self.assertEqual(again["added"], 0)
+            self.assertEqual(len(client.syncs), 1, "state is kept between runs: nothing new, nothing sent")

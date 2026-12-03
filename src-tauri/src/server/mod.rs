@@ -22,6 +22,7 @@ pub(crate) mod collab;
 #[rustfmt::skip]
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
+pub(crate) mod connectors;
 pub(crate) mod jobs;
 pub(crate) mod storage;
 
@@ -1123,6 +1124,38 @@ fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
                     log_job_result(ctx.config, id, &req.status, req.error.as_deref(), &req.written_files);
                     json_reply(200, json!({ "ok": true }))
                 }
+                Err(e) => error(500, e),
+            }
+        }
+        // Managed connectors (python -m llmwiki.connector_worker).
+        (Method::Post, ["connectors", "claim"]) => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Claim {
+                #[serde(default)]
+                worker_id: String,
+            }
+            let req: Claim = serde_json::from_slice(body).unwrap_or_default();
+            match block_on(connectors::claim(&req.worker_id)) {
+                Ok(connector) => json_reply(200, json!({ "ok": true, "connector": connector })),
+                Err(e) => error(500, e),
+            }
+        }
+        (Method::Post, ["connectors", id, "finish"]) => {
+            #[derive(Deserialize)]
+            struct Finish {
+                ok: bool,
+                #[serde(default)]
+                error: Option<String>,
+                #[serde(default)]
+                summary: Value,
+            }
+            let req: Finish = match body_json(body) {
+                Ok(req) => req,
+                Err(reply) => return Some(reply),
+            };
+            match block_on(connectors::finish(id, req.ok, req.error.as_deref(), &req.summary)) {
+                Ok(()) => json_reply(200, json!({ "ok": true })),
                 Err(e) => error(500, e),
             }
         }

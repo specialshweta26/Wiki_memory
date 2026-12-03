@@ -496,6 +496,7 @@
     "language": "Language",
     "languageHint": "Interface language (wiki content follows source material language)",
     "categories": {
+      "connectors": "Connectors",
       "memory": "Memory",
       "general": "General",
       "llm": "LLM Models",
@@ -1351,5 +1352,58 @@
       "usedMemory": "Used memory ({{count}})",
       "usedTitle": "Memories in this answer's context. They shape the answer but are not evidence."
     }
+  },
+  "connectors": {
+    "title": "Connectors",
+    "subtitle": "Sources a connector worker syncs into this project: new and changed records are added to the wiki, deleted ones are removed with what was built from them.",
+    "workerHint": "Runs need the connector worker (python -m llmwiki.connector_worker). Secrets stay in its environment: write \"env:NAME\" instead of a token.",
+    "empty": "No connectors yet.",
+    "add": "Add connector",
+    "edit": "Edit",
+    "delete": "Delete",
+    "save": "Save",
+    "cancel": "Cancel",
+    "runNow": "Run now",
+    "paused": "paused",
+    "confirmDelete": "Delete the connector \"{{name}}\"? What it already synced stays in the project.",
+    "lastRun": "Last run {{date}}",
+    "status": {
+      "idle": "Not run yet",
+      "running": "Running",
+      "ok": "OK",
+      "failed": "Failed",
+      "queued": "Queued"
+    },
+    "kinds": {
+      "folder": "Folder on the worker",
+      "rest_api": "REST API (dlt)"
+    },
+    "modes": {
+      "documents": "Documents → wiki",
+      "messages": "Messages → memory"
+    },
+    "schedules": {
+      "0": "Manual only",
+      "60": "Every hour",
+      "360": "Every 6 hours",
+      "1440": "Every day"
+    },
+    "everyMinutes": "Every {{count}} minutes",
+    "summary": {
+      "added": "added",
+      "updated": "updated",
+      "unchanged": "unchanged",
+      "deleted": "deleted"
+    },
+    "name": "Name",
+    "namePlaceholder": "Team handbook",
+    "kind": "Source",
+    "mode": "Becomes",
+    "schedule": "Schedule",
+    "enabled": "Enabled",
+    "folderPath": "Folder path on the worker",
+    "folderHint": "Must be inside LLM_WIKI_CONNECTOR_ROOTS on the connector worker. Markdown and text files are synced.",
+    "restConfig": "dlt rest_api config (JSON)",
+    "restHint": "client and resources as in dlt's rest_api source; optional mapping (title_column, url_column, id_column)."
   }
 }

@@ -19,7 +19,7 @@
 //!   similar existing memories under small integer ids, so the model cannot
 //!   invent ids, and may only ADD or REPLACE.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,8 @@ CREATE INDEX IF NOT EXISTS llmwiki_memories_entities ON llmwiki_memories USING g
 -- active: used in search and prompts; proposed: waiting for the person's
 -- approval in the Review tab (inferred memories, when they ask for that).
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
+-- Upstream ids of the messages a memory was extracted from (forget_messages).
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS source_ids text[] NOT NULL DEFAULT '{}';
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -265,6 +267,9 @@ pub struct NewMemory {
     /// `proposed` to wait for approval; anything else is active.
     #[serde(default)]
     pub status: Option<String>,
+    /// Upstream ids of the messages it was extracted from.
+    #[serde(default)]
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -294,6 +299,10 @@ pub struct MemoryHistoryEntry {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// The message's id upstream (a Slack ts, an email id), so it and the
+    /// memories drawn from it can be forgotten when it is deleted there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_id, quote, session_id, confidence, metadata::text, \
@@ -490,6 +499,30 @@ fn canonical(text: &str) -> String {
 }
 
 /// Scope filter appended to a WHERE clause; parameters start at `$first`.
+/// The ids of the messages a memory was most likely drawn from, by the
+/// words it shares with each, so forgetting one message (`forget_messages`)
+/// removes what came from it and not the rest of the batch. With no
+/// telling sign, every message id in the batch (forget errs on removing).
+fn attribute_sources(memory: &str, messages: &[ChatMessage]) -> Vec<String> {
+    const COMMON: &[&str] = &["the", "and", "for", "with", "that", "this", "user", "users", "assistant", "has", "have", "was", "were", "are", "his", "her", "their", "they", "them", "from", "about", "said", "will", "would", "into", "just", "not", "but", "you", "your", "our", "its"];
+    let words = |text: &str| -> HashSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.chars().count() >= 3 && !COMMON.contains(&w.as_str()))
+            .collect()
+    };
+    let target = words(memory);
+    let scored: Vec<(&String, usize)> = messages.iter().filter_map(|m| m.id.as_ref().map(|id| (id, words(&m.content).intersection(&target).count()))).collect();
+    let best = scored.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    let mut ids: Vec<String> = if best == 0 {
+        scored.iter().map(|(id, _)| (*id).clone()).collect()
+    } else {
+        scored.iter().filter(|(_, n)| *n * 2 >= best && *n > 0).map(|(id, _)| (*id).clone()).collect()
+    };
+    ids.dedup();
+    ids
+}
+
 pub(crate) fn scope_filter(scope: &MemoryScope, first: usize, params: &mut Vec<String>) -> String {
     let mut sql = String::new();
     for (column, value) in [("user_id", &scope.user_id), ("agent_id", &scope.agent_id), ("run_id", &scope.run_id)] {
@@ -628,9 +661,9 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
-             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19) RETURNING id",
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -651,6 +684,7 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
                 &valid_from,
                 &entities,
                 &status,
+                &input.source_ids,
             ],
         )
         .await
@@ -874,6 +908,7 @@ pub async fn add_from_messages_opts(
         .unwrap_or_default();
     let mut events = Vec::new();
     for item in extracted {
+        let source_ids = attribute_sources(&item.text, messages);
         let event = add_with_client(
             &client,
             &key,
@@ -888,6 +923,7 @@ pub async fn add_from_messages_opts(
                 valid_from: plausible_event_date(item.date, observed.as_deref(), &joined),
                 entities: item.entities,
                 status: propose.then(|| "proposed".to_string()),
+                source_ids,
                 metadata: match (propose, item.replaces) {
                     // Remembered so approval can close the memory it replaces.
                     (true, Some(number)) => Some(serde_json::json!({ "replaces": existing[number as usize - 1].0 })),
@@ -959,6 +995,43 @@ pub async fn approve_memory(
         close_memory(&client, &key, old, Some(id), "user").await?;
     }
     get_memory(project_path, id).await?.ok_or_else(|| format!("Unknown memory: {id}"))
+}
+
+/// Forget messages deleted upstream: the kept messages with those ids and
+/// every memory extracted from them (text erased from history too).
+/// Returns (messages removed, memories removed).
+pub async fn forget_messages(project_path: &str, scope: &MemoryScope, ids: &[String]) -> Result<(u64, u64), String> {
+    let ids: Vec<String> = ids.iter().map(|i| i.trim().to_string()).filter(|i| !i.is_empty()).collect();
+    if ids.is_empty() {
+        return Ok((0, 0));
+    }
+    let messages = crate::commands::conversation::delete_by_external_ids(project_path, scope, &ids).await?;
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 2, &mut params);
+    let n = params.len() + 2;
+    let sql = format!("SELECT id FROM llmwiki_memories WHERE project_key = $1{filter} AND source_ids && ${n}::text[]");
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in &params {
+        refs.push(p);
+    }
+    refs.push(&ids);
+    let found: Vec<i64> = client
+        .query(sql.as_str(), &refs)
+        .await
+        .map_err(|err| db("memory forget lookup", err))?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let mut memories = 0;
+    for id in found {
+        if delete_memory(project_path, id).await? {
+            memories += 1;
+        }
+    }
+    Ok((messages, memories))
 }
 
 /// Reject a proposed memory: it is deleted, with its text erased.
@@ -1607,6 +1680,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memories_are_attributed_to_their_messages() {
+        let msg = |id: Option<&str>, content: &str| ChatMessage { role: "user".into(), content: content.into(), id: id.map(str::to_string) };
+        let batch = [msg(Some("m1"), "I just adopted a greyhound named Pixel."), msg(Some("m2"), "I prefer my coffee black, no sugar."), msg(None, "Pixel loves the park.")];
+        assert_eq!(attribute_sources("User adopted a greyhound named Pixel", &batch), vec!["m1"]);
+        assert_eq!(attribute_sources("User prefers black coffee without sugar", &batch), vec!["m2"]);
+        // Nothing telling: every id, so forgetting still removes it.
+        assert_eq!(attribute_sources("User is happy", &batch), vec!["m1", "m2"]);
+        assert!(attribute_sources("anything", &[msg(None, "anything")]).is_empty());
+    }
+
+    #[test]
     fn explicit_requests_are_detected() {
         assert_eq!(explicit_memory_request("Remember that my exam is on 12 December.").as_deref(), Some("my exam is on 12 December"));
         assert_eq!(explicit_memory_request("please remember I study BA History").as_deref(), Some("I study BA History"));
@@ -1655,7 +1739,7 @@ mod tests {
         assert_eq!(canonical("User prefers: page-citations!"), "user prefers page citations");
         assert_eq!(parse_expiry(Some("2026-12-31")).unwrap().as_deref(), Some("2026-12-31T23:59:59Z"));
         assert!(parse_expiry(Some("next week")).is_err());
-        let prompt = extraction_prompt(&[ChatMessage { role: "user".into(), content: "hi".into() }], &[(55, "User is a student".into())]);
+        let prompt = extraction_prompt(&[ChatMessage { id: None, role: "user".into(), content: "hi".into() }], &[(55, "User is a student".into())]);
         assert!(prompt.contains("1: User is a student") && !prompt.contains("55"));
         let block = memory_prompt_block(&[]).is_none();
         assert!(block);
@@ -1676,7 +1760,7 @@ mod tests {
         assert_eq!(day("soon"), None);
         assert_eq!(leading_date("[8 May 2023] I went to a support group yesterday").map(rfc3339).as_deref(), Some("2023-05-08T00:00:00Z"));
         assert_eq!(leading_date("No date here [8 May 2023]"), None, "only a date at the start counts");
-        let msg = |c: &str| ChatMessage { role: "Caroline".into(), content: c.into() };
+        let msg = |c: &str| ChatMessage { role: "Caroline".into(), content: c.into(), id: None };
         let latest = observed_from_messages(&[msg("[8 May 2023] hi"), msg("[9 May 2023] again"), msg("no date")]);
         assert_eq!(latest.map(rfc3339).as_deref(), Some("2023-05-09T00:00:00Z"));
         assert_eq!(human_day("2023-05-07T00:00:00Z"), "7 May 2023");
@@ -1914,6 +1998,19 @@ mod tests {
         add_memory(&project, add("user repairs brake systems", &asha, "fact"), Some(&embedding)).await.unwrap();
         assert_eq!(get_memory(&project, pending.id).await.unwrap().unwrap().status, "active", "stated outright, it is approved");
         assert!(list_proposals(&project, &asha, 10).await.unwrap().is_empty());
+
+        // Forgetting messages deleted upstream takes the memories drawn from them.
+        let said = |id: &str, text: &str| ChatMessage { role: "Asha".into(), content: text.into(), id: Some(id.into()) };
+        crate::commands::conversation::record(&project, &[said("m1", "I moved to Goa."), said("m2", "I like tea.")], &asha, "s-forget", None, None)
+            .await
+            .unwrap();
+        let from_m1 = add_memory(&project, NewMemory { source_ids: vec!["m1".into()], ..add("User moved to Goa", &asha, "fact") }, Some(&embedding)).await.unwrap();
+        let from_m2 = add_memory(&project, NewMemory { source_ids: vec!["m2".into()], ..add("User likes tea", &asha, "preference") }, Some(&embedding)).await.unwrap();
+        assert_eq!(forget_messages(&project, &ravi, &["m1".into()]).await.unwrap(), (0, 0), "another person's messages are out of reach");
+        assert_eq!(forget_messages(&project, &asha, &["m1".into(), " ".into()]).await.unwrap(), (1, 1));
+        assert!(get_memory(&project, from_m1.id).await.unwrap().is_none());
+        assert!(get_memory(&project, from_m2.id).await.unwrap().is_some(), "memories from other messages stay");
+        assert_eq!(forget_messages(&project, &asha, &[]).await.unwrap(), (0, 0));
 
         // Async events: only their owner sees them.
         let event = crate::commands::memory_events::create(&project, "asha").await.unwrap();

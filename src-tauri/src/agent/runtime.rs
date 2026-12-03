@@ -198,8 +198,8 @@ impl AgentRuntime {
         let today = chrono::Utc::now().format("%-d %B %Y").to_string();
         tokio::spawn(async move {
             let messages = vec![
-                memory::ChatMessage { role: "user".to_string(), content: format!("[{today}] {message}") },
-                memory::ChatMessage { role: "assistant".to_string(), content: answer.chars().take(1_500).collect() },
+                memory::ChatMessage { role: "user".to_string(), content: format!("[{today}] {message}"), id: None },
+                memory::ChatMessage { role: "assistant".to_string(), content: answer.chars().take(1_500).collect(), id: None },
             ];
             let scope = memory::MemoryScope { user_id: user_id.clone(), ..Default::default() };
             if let Err(err) =

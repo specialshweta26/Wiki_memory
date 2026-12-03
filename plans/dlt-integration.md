@@ -153,8 +153,34 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
   deleted files). Messages mode adds threads to memory, each message dated.
 - **Checked end to end** on the local web app: two notes added and ingested; a re-run sent nothing; one note
   edited (re-ingested in place) and one deleted (its file and all five wiki pages built from it removed).
-- **Not yet:** snapshot (`replace`) deletes of ids missing from a full load, messages-mode deletes, the managed
-  connector worker and UI (phase 2), records mode (phase 3).
+
+## Status (2026-12-03, later): deletes and phase 2 built
+
+- **Snapshot deletes.** A full load (dlt `replace`, or any source that only lists what exists) sends a `runId` with
+  each batch; `POST /projects/{id}/sync/{connector}/finish` (`{table, runId, allowEmpty?}`) then removes every
+  record of that table the run did not mention. A run that mentioned nothing is refused with 409 unless
+  `allowEmpty`, so an empty or failed extract never wipes a source. SDK: `llmwiki.dlt.sync_snapshot(data, …)`, or
+  `MemoryClient.sync_finish(...)`.
+- **Messages-mode deletes.** Messages keep their id: the conversation log stores it, and each memory extracted from
+  a batch records the ids of the messages it was drawn from (by the words they share; every id in the batch when
+  nothing tells them apart, so a forget never leaves something behind). `POST /projects/{id}/memories/forget-messages`
+  (`{ids, userId?, agentId?, runId?}`) removes those messages and those memories; tombstoned message rows in
+  `mode="messages"` call it.
+- **Managed connectors (phase 2, web app).** Settings → Connectors stores a connector per project (`folder` or
+  `rest_api` with dlt's `rest_api_source` config; documents or messages mode; manual, hourly, 6-hourly or daily)
+  in `llmwiki_connectors`. "Run now" queues a run; `python -m llmwiki.connector_worker` claims due connectors
+  (`/api/v1/worker/connectors/claim`), runs them as a dlt pipeline acting as the connector's owner through the same
+  sync endpoint, and reports counts or the error (`…/finish`), shown on the connector. Secrets are never stored:
+  a config value `"env:NAME"` is read from the worker's environment, and any inline value under a secret-looking
+  key is refused. Folder connectors may only read under `LLM_WIKI_CONNECTOR_ROOTS`. A run stuck for two hours is
+  claimed again.
+- **Checked end to end** on the local web app: a folder connector added 2 notes; with one edited and one deleted
+  the next run reported `updated 1, deleted 1` and the deleted note's file was gone; a third run reported nothing;
+  a folder outside the allowed roots failed with that reason on the connector; a snapshot of 2 then 1 records
+  removed the missing one and an empty snapshot was refused; forgetting one message removed only the memory drawn
+  from it.
+- **Not yet:** records mode (phase 3), and ready-made Notion / Slack / Google Drive kinds in the UI (they run today
+  as `rest_api` configs or as client-side pipelines).
 
 ## 5. Plan and checks
 
@@ -163,7 +189,7 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
 | 1 | Ledger table + `POST …/sync/{connector}` (documents mode) + delete job kind in the worker | Same batch twice → second all `unchanged`; changed row → one new ingest job; tombstone → file, pages and passages gone |
 | 2 | `llmwiki.dlt` destination (documents + messages modes), timestamp normalisation, terminal errors | The §2 spike pointed at a real server: run 1 adds 2 docs, run 2 updates 1 / deletes 1 / adds 1, run 3 sends nothing |
 | 3 | Examples: Notion (Cognee's `notion_source` row shape), filesystem folder of Markdown/PDF, Slack → memories | Each syncs into a test project and answers a question with a citation back to the source URL |
-| 4 | Connector worker + UI (phase 2) | A scheduled Notion sync shows runs and counts in the Activity panel |
+| 4 | Connector worker + UI (phase 2) — **done** | A scheduled sync shows runs and counts on the connector in Settings → Connectors |
 | 5 | Records mode (phase 3) | A two-table SQL source yields entities and one relation per foreign key, no LLM calls |
 
 ## 6. Risks and open questions

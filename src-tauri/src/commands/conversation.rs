@@ -43,6 +43,8 @@ CREATE INDEX IF NOT EXISTS llmwiki_conversation_messages_tsv ON llmwiki_conversa
 -- When the message was said (from a leading "[date]" or the caller's
 -- timestamp), apart from when it was stored.
 ALTER TABLE llmwiki_conversation_messages ADD COLUMN IF NOT EXISTS observed_at timestamptz;
+-- The message's id upstream, to forget it when it is deleted there.
+ALTER TABLE llmwiki_conversation_messages ADD COLUMN IF NOT EXISTS external_id text;
 "#;
 
 const RRF_K: f64 = 60.0;
@@ -103,6 +105,7 @@ pub async fn record(
         .get(0);
     let mut rows: Vec<(i32, String, String, String)> = Vec::new();
     let mut dates: Vec<Option<String>> = Vec::new();
+    let mut external: Vec<Option<String>> = Vec::new();
     let mut previous = String::new();
     for (i, message) in messages.iter().enumerate() {
         let content: String = message.content.trim().chars().take(4_000).collect();
@@ -113,6 +116,7 @@ pub async fn record(
                 .or_else(|| observed_at.map(str::to_string));
             rows.push((start + i as i32 + 1, message.role.clone(), content, previous.clone()));
             dates.push(said);
+            external.push(message.id.clone());
         }
         previous = line;
     }
@@ -142,12 +146,12 @@ pub async fn record(
         let n = client
             .execute(
                 "INSERT INTO llmwiki_conversation_messages (project_key, user_id, agent_id, run_id, session_id, position, speaker, content, context, \
-                 content_hash, embedding_model, dims, embedding, observed_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::vector,COALESCE($14::text::timestamptz, now())) \
+                 content_hash, embedding_model, dims, embedding, observed_at, external_id) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::vector,COALESCE($14::text::timestamptz, now()),$15) \
                  ON CONFLICT (project_key, user_id, agent_id, run_id, session_id, content_hash) DO NOTHING",
                 &[
                     &key, &scope.user_id, &scope.agent_id, &scope.run_id, &session_id, position, speaker, content, context,
-                    &md5_hex(&format!("{speaker}\u{1f}{content}")), &model, &dims, &literal, &dates[i],
+                    &md5_hex(&format!("{speaker}\u{1f}{content}")), &model, &dims, &literal, &dates[i], &external[i],
                 ],
             )
             .await
@@ -277,6 +281,26 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
         .map_err(|err| format!("conversation delete failed: {err}"))
 }
 
+/// Delete kept messages by their upstream ids, in scope. Returns how many.
+pub async fn delete_by_external_ids(project_path: &str, scope: &MemoryScope, ids: &[String]) -> Result<u64, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 2, &mut params);
+    let n = params.len() + 2;
+    let ids: Vec<String> = ids.to_vec();
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in &params {
+        refs.push(p);
+    }
+    refs.push(&ids);
+    client
+        .execute(format!("DELETE FROM llmwiki_conversation_messages WHERE project_key = $1{filter} AND external_id = ANY(${n})").as_str(), &refs)
+        .await
+        .map_err(|err| format!("conversation forget failed: {err}"))
+}
+
 /// Prompt block for messages from earlier conversations.
 pub fn prompt_block(messages: &[ConversationMessage]) -> Option<String> {
     if messages.is_empty() {
@@ -305,7 +329,7 @@ mod tests {
         };
         set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let project = format!("/tmp/llm-wiki-conv-{}", uuid::Uuid::new_v4());
-        let msg = |role: &str, text: &str| ChatMessage { role: role.into(), content: text.into() };
+        let msg = |role: &str, text: &str| ChatMessage { role: role.into(), content: text.into(), id: None };
         let asha = MemoryScope { user_id: "usr_asha".into(), ..Default::default() };
         let ravi = MemoryScope { user_id: "usr_ravi".into(), ..Default::default() };
         let said = [

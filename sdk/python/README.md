@@ -81,7 +81,21 @@ def pages():
 dlt.pipeline("handbook", destination=agilitas_mind(connector="handbook")).run(pages())
 ```
 
-`mode="messages"` adds chat rows (`thread_id`, `speaker`, `text`, `sent_at`) to memory instead. A complete example
+`mode="messages"` adds chat rows (`thread_id`, `speaker`, `text`, `sent_at`) to memory instead; a deleted message
+row forgets the message and the memories drawn from it (`client.forget_messages([...])` does the same directly).
+
+For sources that only list what exists now, `sync_snapshot(data, connector=..., pipeline_name=...)` removes
+whatever the run did not mention (an empty run is refused unless `allow_empty=True`).
+
+In the web app, Settings → Connectors runs folder and REST API sources on a schedule. Start the worker beside the
+server; secrets in a connector's config are written `"env:NAME"` and read from the worker's environment:
+
+```bash
+LLM_WIKI_SERVER_URL=http://127.0.0.1:8080 LLM_WIKI_WORKER_TOKEN=... LLM_WIKI_CONNECTOR_ROOTS=/srv/shared \
+    python -m llmwiki.connector_worker
+```
+
+A complete example
 that syncs a folder of notes is in [`examples/dlt_sync_folder.py`](examples/dlt_sync_folder.py); the design is in
 [`plans/dlt-integration.md`](../../plans/dlt-integration.md).
 

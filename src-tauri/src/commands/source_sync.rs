@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_source_sync (
     deleted_at   timestamptz,
     PRIMARY KEY (project_key, connector, table_name, external_id)
 );
+-- The full load (snapshot run) that last sent the record; finish_snapshot
+-- forgets records a run did not send.
+ALTER TABLE llmwiki_source_sync ADD COLUMN IF NOT EXISTS last_run text;
 "#;
 
 /// Records per request (a dlt batch is usually 50).
@@ -76,6 +79,22 @@ pub struct SyncRequest {
     /// External ids removed upstream.
     #[serde(default)]
     pub deletes: Vec<String>,
+    /// A full load's id: every record sent is stamped with it, and
+    /// `finish_snapshot` then removes the table's records that were not.
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// `POST …/sync/{connector}/finish`: end a full load of one table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotFinish {
+    #[serde(default = "default_table")]
+    pub table: String,
+    pub run_id: String,
+    /// Allow a run that sent nothing to remove everything (refused otherwise).
+    #[serde(default)]
+    pub allow_empty: bool,
 }
 
 fn default_table() -> String {
@@ -261,6 +280,16 @@ pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncReque
             .map_err(|err| format!("source sync lookup: {err}"))?;
         let (path, status) = match &known {
             Some(row) if row.get::<_, String>(1) == hash && !row.get::<_, bool>(2) && root.join(row.get::<_, String>(0)).exists() => {
+                if let Some(run) = req.run_id.as_deref() {
+                    client
+                        .execute(
+                            "UPDATE llmwiki_source_sync SET last_run = $5 \
+                             WHERE project_key = $1 AND connector = $2 AND table_name = $3 AND external_id = $4",
+                            &[&key, &connector, &table, &doc.id, &run],
+                        )
+                        .await
+                        .map_err(|err| format!("source sync stamp: {err}"))?;
+                }
                 outcome.results.push(SyncItemResult { id: doc.id.clone(), status: "unchanged".into(), path: Some(row.get(0)), error: None });
                 continue;
             }
@@ -279,11 +308,12 @@ pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncReque
         }
         client
             .execute(
-                "INSERT INTO llmwiki_source_sync (project_key, connector, table_name, external_id, path, content_hash, updated_at, synced_at, deleted_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7::text::timestamptz, now(), NULL) \
+                "INSERT INTO llmwiki_source_sync (project_key, connector, table_name, external_id, path, content_hash, updated_at, synced_at, deleted_at, last_run) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7::text::timestamptz, now(), NULL, $8) \
                  ON CONFLICT (project_key, connector, table_name, external_id) DO UPDATE \
-                 SET path = EXCLUDED.path, content_hash = EXCLUDED.content_hash, updated_at = EXCLUDED.updated_at, synced_at = now(), deleted_at = NULL",
-                &[&key, &connector, &table, &doc.id, &path, &hash, &parsed_time(doc.updated_at.as_deref())],
+                 SET path = EXCLUDED.path, content_hash = EXCLUDED.content_hash, updated_at = EXCLUDED.updated_at, synced_at = now(), \
+                 deleted_at = NULL, last_run = COALESCE(EXCLUDED.last_run, llmwiki_source_sync.last_run)",
+                &[&key, &connector, &table, &doc.id, &path, &hash, &parsed_time(doc.updated_at.as_deref()), &req.run_id],
             )
             .await
             .map_err(|err| format!("source sync save: {err}"))?;
@@ -310,6 +340,52 @@ pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncReque
             }
             None => outcome.results.push(SyncItemResult { id: id.clone(), status: "unknown".into(), path: None, error: None }),
         }
+    }
+    Ok(outcome)
+}
+
+/// End a full load: remove the table's records the run did not send (they
+/// are gone upstream), as `deletes` would. Refuses when the run sent nothing,
+/// unless `allow_empty`, so a failed or empty extraction cannot wipe a table.
+pub async fn finish_snapshot(project_path: &str, connector: &str, req: &SnapshotFinish) -> Result<SyncOutcome, String> {
+    check_request(connector, &SyncRequest { table: req.table.clone(), ..Default::default() })?;
+    let run = req.run_id.trim();
+    if run.is_empty() {
+        return Err("runId is required".to_string());
+    }
+    let client = active_client().await?;
+    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("source sync schema: {err}"))?;
+    let key = project_key(project_path);
+    let table = req.table.as_str();
+    let seen: i64 = client
+        .query_one(
+            "SELECT count(*) FROM llmwiki_source_sync WHERE project_key = $1 AND connector = $2 AND table_name = $3 \
+             AND last_run = $4 AND deleted_at IS NULL",
+            &[&key, &connector, &table, &run],
+        )
+        .await
+        .map_err(|err| format!("source sync snapshot: {err}"))?
+        .get(0);
+    if seen == 0 && !req.allow_empty {
+        return Err("this run sent no records; refusing to remove everything (pass allowEmpty to confirm)".to_string());
+    }
+    let gone: Vec<String> = client
+        .query(
+            "SELECT external_id FROM llmwiki_source_sync WHERE project_key = $1 AND connector = $2 AND table_name = $3 \
+             AND deleted_at IS NULL AND last_run IS DISTINCT FROM $4",
+            &[&key, &connector, &table, &run],
+        )
+        .await
+        .map_err(|err| format!("source sync snapshot: {err}"))?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let deletes = SyncRequest { table: req.table.clone(), upserts: Vec::new(), deletes: gone, run_id: None };
+    let mut outcome = SyncOutcome::default();
+    for chunk in deletes.deletes.chunks(MAX_BATCH) {
+        let part = sync_documents(project_path, connector, &SyncRequest { deletes: chunk.to_vec(), ..deletes.clone() }).await?;
+        outcome.results.extend(part.results);
+        outcome.delete.extend(part.delete);
     }
     Ok(outcome)
 }
@@ -385,6 +461,7 @@ mod tests {
             table: "pages".into(),
             upserts,
             deletes: deletes.into_iter().map(String::from).collect(),
+            run_id: None,
         };
         let first = sync_documents(&project, "notion", &batch(vec![doc("a", "Onboarding", "Day one."), doc("b", "Expenses", "30 days.")], vec![])).await.unwrap();
         assert_eq!(first.results.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(), vec!["added", "added"]);
@@ -405,8 +482,20 @@ mod tests {
 
         let back = sync_documents(&project, "notion", &batch(vec![doc("a", "Onboarding", "Day one.")], vec![])).await.unwrap();
         assert_eq!(back.results[0].status, "added", "a record deleted upstream can come back");
-        let other = sync_documents(&project, "notion", &SyncRequest { table: "databases".into(), upserts: vec![doc("a", "Other", "x")], deletes: vec![] }).await.unwrap();
+        let other = sync_documents(&project, "notion", &SyncRequest { table: "databases".into(), upserts: vec![doc("a", "Other", "x")], ..Default::default() }).await.unwrap();
         assert_eq!(other.results[0].status, "added", "ids are per table");
+
+        // A full load that no longer contains "b" removes it; "a" (sent unchanged) stays.
+        let run = |id: &str| Some(id.to_string());
+        let full = SyncRequest { table: "pages".into(), upserts: vec![doc("a", "Onboarding", "Day one.")], deletes: vec![], run_id: run("r1") };
+        assert_eq!(sync_documents(&project, "notion", &full).await.unwrap().results[0].status, "unchanged");
+        let done = finish_snapshot(&project, "notion", &SnapshotFinish { table: "pages".into(), run_id: "r1".into(), allow_empty: false }).await.unwrap();
+        assert_eq!(done.results.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), vec![("b", "deleted")]);
+        assert_eq!(done.delete.len(), 1);
+        let refused = finish_snapshot(&project, "notion", &SnapshotFinish { table: "pages".into(), run_id: "r-empty".into(), allow_empty: false }).await;
+        assert!(refused.unwrap_err().contains("refusing"), "an empty run never wipes a table");
+        let other_table = sync_documents(&project, "notion", &SyncRequest { table: "databases".into(), ..Default::default() }).await.unwrap();
+        assert!(other_table.results.is_empty(), "other tables are untouched");
         std::fs::remove_dir_all(&dir).ok();
         set_active_config(None);
     }

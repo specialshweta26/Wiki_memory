@@ -496,6 +496,7 @@
     "language": "语言",
     "languageHint": "界面语言（Wiki 内容语言以原始资料为准）",
     "categories": {
+      "connectors": "连接器",
       "memory": "记忆",
       "general": "通用",
       "llm": "LLM 模型",
@@ -1351,5 +1352,58 @@
       "usedMemory": "使用了记忆（{{count}}）",
       "usedTitle": "此回答上下文中的记忆。它们影响回答，但不是证据。"
     }
+  },
+  "connectors": {
+    "title": "连接器",
+    "subtitle": "由连接器工作进程同步到本项目的来源：新增和修改的记录会进入 Wiki，删除的记录及由其生成的内容会被移除。",
+    "workerHint": "运行需要连接器工作进程（python -m llmwiki.connector_worker）。密钥保存在其环境中：请写 \"env:名称\" 而不是令牌。",
+    "empty": "还没有连接器。",
+    "add": "添加连接器",
+    "edit": "编辑",
+    "delete": "删除",
+    "save": "保存",
+    "cancel": "取消",
+    "runNow": "立即运行",
+    "paused": "已暂停",
+    "confirmDelete": "删除连接器“{{name}}”？已同步的内容会保留在项目中。",
+    "lastRun": "上次运行 {{date}}",
+    "status": {
+      "idle": "尚未运行",
+      "running": "运行中",
+      "ok": "成功",
+      "failed": "失败",
+      "queued": "排队中"
+    },
+    "kinds": {
+      "folder": "工作进程上的文件夹",
+      "rest_api": "REST API（dlt）"
+    },
+    "modes": {
+      "documents": "文档 → Wiki",
+      "messages": "消息 → 记忆"
+    },
+    "schedules": {
+      "0": "仅手动",
+      "60": "每小时",
+      "360": "每 6 小时",
+      "1440": "每天"
+    },
+    "everyMinutes": "每 {{count}} 分钟",
+    "summary": {
+      "added": "新增",
+      "updated": "更新",
+      "unchanged": "未变",
+      "deleted": "删除"
+    },
+    "name": "名称",
+    "namePlaceholder": "团队手册",
+    "kind": "来源",
+    "mode": "成为",
+    "schedule": "计划",
+    "enabled": "已启用",
+    "folderPath": "工作进程上的文件夹路径",
+    "folderHint": "必须位于连接器工作进程的 LLM_WIKI_CONNECTOR_ROOTS 内。会同步 Markdown 和文本文件。",
+    "restConfig": "dlt rest_api 配置（JSON）",
+    "restHint": "client 和 resources 与 dlt 的 rest_api 来源相同；可选 mapping（title_column、url_column、id_column）。"
   }
 }

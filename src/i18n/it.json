@@ -496,6 +496,7 @@
     "language": "Lingua",
     "languageHint": "Lingua dell'interfaccia (i contenuti del wiki seguono la lingua del materiale di origine)",
     "categories": {
+      "connectors": "Connettori",
       "memory": "Memoria",
       "general": "Generale",
       "llm": "Modelli LLM",
@@ -1351,5 +1352,58 @@
       "usedMemory": "Memoria usata ({{count}})",
       "usedTitle": "Ricordi nel contesto di questa risposta. Orientano la risposta ma non sono prove."
     }
+  },
+  "connectors": {
+    "title": "Connettori",
+    "subtitle": "Fonti che un worker dei connettori sincronizza in questo progetto: i record nuovi e modificati entrano nel wiki, quelli eliminati vengono rimossi con ciò che ne era stato costruito.",
+    "workerHint": "Le esecuzioni richiedono il worker dei connettori (python -m llmwiki.connector_worker). I segreti restano nel suo ambiente: scrivi \"env:NOME\" invece di un token.",
+    "empty": "Ancora nessun connettore.",
+    "add": "Aggiungi connettore",
+    "edit": "Modifica",
+    "delete": "Elimina",
+    "save": "Salva",
+    "cancel": "Annulla",
+    "runNow": "Esegui ora",
+    "paused": "in pausa",
+    "confirmDelete": "Eliminare il connettore \"{{name}}\"? Ciò che ha già sincronizzato resta nel progetto.",
+    "lastRun": "Ultima esecuzione {{date}}",
+    "status": {
+      "idle": "Mai eseguito",
+      "running": "In esecuzione",
+      "ok": "OK",
+      "failed": "Non riuscito",
+      "queued": "In coda"
+    },
+    "kinds": {
+      "folder": "Cartella sul worker",
+      "rest_api": "API REST (dlt)"
+    },
+    "modes": {
+      "documents": "Documenti → wiki",
+      "messages": "Messaggi → memoria"
+    },
+    "schedules": {
+      "0": "Solo manuale",
+      "60": "Ogni ora",
+      "360": "Ogni 6 ore",
+      "1440": "Ogni giorno"
+    },
+    "everyMinutes": "Ogni {{count}} minuti",
+    "summary": {
+      "added": "aggiunti",
+      "updated": "aggiornati",
+      "unchanged": "invariati",
+      "deleted": "eliminati"
+    },
+    "name": "Nome",
+    "namePlaceholder": "Manuale del team",
+    "kind": "Fonte",
+    "mode": "Diventa",
+    "schedule": "Pianificazione",
+    "enabled": "Attivo",
+    "folderPath": "Percorso della cartella sul worker",
+    "folderHint": "Deve trovarsi dentro LLM_WIKI_CONNECTOR_ROOTS sul worker. Vengono sincronizzati file Markdown e di testo.",
+    "restConfig": "Configurazione rest_api di dlt (JSON)",
+    "restHint": "client e resources come nella sorgente rest_api di dlt; mapping facoltativo (title_column, url_column, id_column)."
   }
 }

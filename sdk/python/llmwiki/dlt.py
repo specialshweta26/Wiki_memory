@@ -180,7 +180,7 @@ def to_documents(
 
 
 def to_message_turns(rows: Iterable[Mapping[str, Any]], *, default_thread: str = "default") -> dict[str, list[dict[str, Any]]]:
-    """Group message rows by thread, oldest first: ``{thread: [{speaker, text, sentAt, userId}]}``."""
+    """Group message rows by thread, oldest first: ``{thread: [{id, speaker, text, sentAt, userId}]}``."""
     threads: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for raw in rows:
         row = dict(raw)
@@ -193,7 +193,13 @@ def to_message_turns(rows: Iterable[Mapping[str, Any]], *, default_thread: str =
         _, speaker = _first(row, MESSAGE_SPEAKER_COLUMNS)
         _, sent = _first(row, MESSAGE_TIME_COLUMNS)
         threads[str(thread or default_thread)].append(
-            {"speaker": str(speaker or "user"), "text": str(text), "sentAt": iso(sent), "userId": str(row.get("user_id") or "")}
+            {
+                "id": str(row["id"]) if row.get("id") not in (None, "") else None,
+                "speaker": str(speaker or "user"),
+                "text": str(text),
+                "sentAt": iso(sent),
+                "userId": str(row.get("user_id") or ""),
+            }
         )
     for turns in threads.values():
         turns.sort(key=lambda t: t["sentAt"] or "")
@@ -206,23 +212,53 @@ def _terminal(exc: Exception) -> bool:
     return isinstance(exc, LlmWikiError) and isinstance(status, int) and 400 <= status < 500
 
 
-def send_documents(client: MemoryClient, connector: str, table: Mapping[str, Any], rows: list[Mapping[str, Any]], **mapping: Any) -> dict[str, Any] | None:
+def sync_table_name(table: Mapping[str, Any] | None) -> str:
+    """The sync API's table name for a dlt table: lowercase letters, digits, ``_`` and ``-``."""
+    return re.sub(r"[^a-z0-9_-]+", "_", str((table or {}).get("name") or "items").lower()).strip("_") or "items"
+
+
+def send_documents(
+    client: MemoryClient,
+    connector: str,
+    table: Mapping[str, Any],
+    rows: list[Mapping[str, Any]],
+    *,
+    run_id: str | None = None,
+    **mapping: Any,
+) -> dict[str, Any] | None:
     """One batch of document rows to the sync API (what the destination calls)."""
     upserts, deletes = to_documents(rows, table, **mapping)
     if not upserts and not deletes:
         return None
-    name = re.sub(r"[^a-z0-9_-]+", "_", str(table.get("name") or "items").lower()).strip("_") or "items"
+    name = sync_table_name(table)
+    if run_id:
+        return client.sync_documents(connector, table=name, upserts=upserts, deletes=deletes, run_id=run_id)
     return client.sync_documents(connector, table=name, upserts=upserts, deletes=deletes)
 
 
-def send_messages(client: MemoryClient, connector: str, rows: list[Mapping[str, Any]], *, user_id: str = "") -> int:
-    """Add message rows to memory, a few per call per thread, each dated."""
+def deleted_message_ids(rows: Iterable[Mapping[str, Any]], table: Mapping[str, Any] | None = None) -> list[str]:
+    """Ids of message rows marked deleted (dlt's hard_delete column)."""
+    keys, deleted_column = table_keys(table)
+    return [_row_id(dict(r), keys, None) for r in rows if _is_deleted(dict(r), deleted_column) and _row_id(dict(r), keys, None)]
+
+
+def send_messages(client: MemoryClient, connector: str, rows: list[Mapping[str, Any]], *, user_id: str = "", table: Mapping[str, Any] | None = None) -> int:
+    """Add message rows to memory, a few per call per thread, each dated; forget
+    messages marked deleted together with what was learned from them."""
     calls = 0
+    gone = deleted_message_ids(rows, table)
+    if gone:
+        client.forget_messages(gone, user_id=user_id, run_id=connector)
+        calls += 1
     for thread, turns in to_message_turns(rows).items():
         for start in range(0, len(turns), MESSAGES_PER_ADD):
             part = turns[start : start + MESSAGES_PER_ADD]
             messages = [
-                {"role": t["speaker"], "content": f"[{t['sentAt']}] {t['speaker']}: {t['text']}" if t["sentAt"] else f"{t['speaker']}: {t['text']}"}
+                {
+                    "role": t["speaker"],
+                    "content": f"[{t['sentAt']}] {t['speaker']}: {t['text']}" if t["sentAt"] else f"{t['speaker']}: {t['text']}",
+                    **({"id": t["id"]} if t["id"] else {}),
+                }
                 for t in part
             ]
             owner = user_id or next((t["userId"] for t in part if t["userId"]), "")
@@ -240,6 +276,8 @@ def agilitas_mind(
     batch_size: int = 50,
     user_id: str = "",
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    run_id: str | None = None,
+    on_table: Callable[[str], None] | None = None,
     **mapping: Any,
 ) -> Any:
     """A dlt destination that syncs every batch into Agilitas-Mind.
@@ -250,6 +288,8 @@ def agilitas_mind(
     ``LLM_WIKI_API_TOKEN``. ``mapping`` passes ``id_column``,
     ``title_column`` or ``url_column`` when a source names them differently.
     ``on_result`` receives each batch's sync response (documents mode).
+    ``run_id`` stamps every record sent as part of one full load (see
+    ``sync_snapshot``); ``on_table`` is told each table name it sees.
     """
     try:
         import dlt
@@ -271,11 +311,13 @@ def agilitas_mind(
     )
     def agilitas_mind_destination(items: Any, table: Any) -> None:
         rows = [dict(item) for item in items]
+        if on_table is not None:
+            on_table(sync_table_name(table))
         try:
             if mode == "messages":
-                send_messages(target, connector, rows, user_id=user_id)
+                send_messages(target, connector, rows, user_id=user_id, table=table)
             else:
-                result = send_documents(target, connector, table, rows, **mapping)
+                result = send_documents(target, connector, table, rows, run_id=run_id, **mapping)
                 if result is not None and on_result is not None:
                     on_result(result)
         except Exception as exc:
@@ -284,3 +326,46 @@ def agilitas_mind(
             raise
 
     return agilitas_mind_destination
+
+
+def sync_snapshot(
+    data: Any,
+    *,
+    connector: str,
+    pipeline_name: str | None = None,
+    pipelines_dir: str | None = None,
+    client: MemoryClient | None = None,
+    project_id: str | None = None,
+    allow_empty: bool = False,
+    **mapping: Any,
+) -> dict[str, Any]:
+    """Load ``data`` in full and make the project match it.
+
+    For sources that yield every record each run (no incremental cursor): each
+    record is synced as usual, then for every table seen, records that were
+    not in this load are removed, as deletes are. A load that sent nothing is
+    refused by the server unless ``allow_empty``. Returns ``{table: finish
+    response}``.
+    """
+    import uuid
+
+    import dlt
+
+    target = client or MemoryClient(project_id=project_id)
+    run_id = f"run_{uuid.uuid4().hex}"
+    tables: list[str] = []
+    destination = agilitas_mind(
+        connector=connector,
+        client=target,
+        run_id=run_id,
+        on_table=lambda name: tables.append(name) if name not in tables else None,
+        **mapping,
+    )
+    kwargs: dict[str, Any] = {"destination": destination}
+    if pipelines_dir:
+        kwargs["pipelines_dir"] = pipelines_dir
+    pipeline = dlt.pipeline(pipeline_name or f"agilitas_{connector}_snapshot", **kwargs)
+    info = pipeline.run(data)
+    info.raise_on_failed_jobs()
+    return {name: target.sync_finish(connector, table=name, run_id=run_id, allow_empty=allow_empty) for name in tables}
+
