@@ -92,6 +92,33 @@ test("add and search speak camelCase and accept mem0 filters", async () => {
   assert.deepEqual(transport.calls[1].body, { query: "citations", userId: "asha", limit: 4 })
 })
 
+test("timestamp, replaced memories and event time", async () => {
+  const old = {
+    ...memory("Asha works at Acme"),
+    observedAt: "2023-05-08T13:56:00Z",
+    validFrom: "2021-09-01T00:00:00Z",
+    validTo: "2024-03-01T00:00:00Z",
+    replacedBy: 9,
+    lastAccessedAt: "2026-12-03T00:00:00Z",
+    accessCount: 2,
+  }
+  const transport = script([
+    { status: 200, body: { ok: true, projectId: "p", results: [] } },
+    { status: 200, body: { ok: true, projectId: "p", memories: [old, { ...memory("Asha works at Globex"), id: 9 }], messages: [] } },
+  ])
+  const client = new MemoryClient({ projectId: "p", fetch: transport.fetchImpl })
+  await client.add({ messages: [{ role: "user", content: "I work at Acme" }], userId: "asha", timestamp: 1683554160 })
+  assert.equal(bodyOf(transport.calls[0]).timestamp, 1683554160)
+  const found = await client.search("Where did Asha work before?", { userId: "asha", include_replaced: true })
+  assert.equal(bodyOf(transport.calls[1]).includeReplaced, true)
+  const [was, now] = found.memories
+  assert.deepEqual(
+    [was.observedAt, was.validFrom, was.validTo, was.replacedBy, was.lastAccessedAt, was.accessCount],
+    ["2023-05-08T13:56:00Z", "2021-09-01T00:00:00Z", "2024-03-01T00:00:00Z", 9, "2026-12-03T00:00:00Z", 2],
+  )
+  assert.equal(now.validTo, undefined)
+})
+
 test("literal add omits empty scope and skips infer", async () => {
   const transport = script([{ status: 200, body: { ok: true, projectId: "p", results: [] } }])
   const client = new MemoryClient({ fetch: transport.fetchImpl })

@@ -106,13 +106,16 @@ class MemoryClient:
         expires_at: str | None = None,
         metadata: dict[str, Any] | None = None,
         session_id: str | None = None,
+        timestamp: int | str | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> AddResult:
         """Store a statement, or extract memories from a conversation.
 
         Passing a string stores it as written. Passing messages extracts
-        memories when ``infer`` is true (the default).
+        memories when ``infer`` is true (the default). ``timestamp`` is when
+        it was said: unix seconds, an ISO date or time, or a written date
+        ("8 May 2023"). Without it, a leading "[date]" on a message is used.
         """
         scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
         if isinstance(messages, str) and content is None:
@@ -136,6 +139,8 @@ class MemoryClient:
             body["metadata"] = metadata
         if session_id:
             body["sessionId"] = session_id
+        if timestamp is not None and str(timestamp).strip():
+            body["timestamp"] = timestamp
         payload = self._request("POST", self._project_path(project_id, "/memories"), body=body)
         raw = payload.get("results")
         if not isinstance(raw, list):
@@ -154,9 +159,16 @@ class MemoryClient:
         run_id: str = "",
         limit: int | None = None,
         top_k: int | None = None,
+        include_replaced: bool | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> MemorySearch:
+        """Search memories and the messages as written.
+
+        ``include_replaced``: True returns replaced memories too (ranked
+        lower unless the query asks about the past), False never; by default
+        they join only for questions about the past ("before", "used to", a year).
+        """
         text = query.strip()
         if not text:
             raise ValueError("query is required")
@@ -165,6 +177,8 @@ class MemoryClient:
         cap = limit if limit is not None else top_k
         if cap is not None:
             body["limit"] = cap
+        if include_replaced is not None:
+            body["includeReplaced"] = include_replaced
         payload = self._request("POST", self._project_path(project_id, "/memories/search"), body=body)
         return MemorySearch(
             project_id=_text(payload, "projectId"),

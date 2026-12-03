@@ -65,6 +65,16 @@ A project can define its own graph model in `ontology.json` at its root:
 
 Its entity types join the built-in ones, its relations become preferred predicates, and its instructions are added to the extraction prompt. Editing the file makes the next graph build re-extract every passage with the new model.
 
+## 6b. Event time, history and recency (2026-12-03)
+
+Following the gap analysis against Mem0's memory-management guide, three changes to `commands/memory.rs`:
+
+- **Event time apart from storage time.** Memories get `observed_at` (when it was said) and `valid_from` (when it became true); messages get `observed_at`. Callers send `timestamp` (unix seconds, as Mem0 does, or any date) or `observedAt`; without one, a leading `[date]` on a message is used, else now. The extractor returns a `date` for each memory, which becomes `valid_from`. The answer step shows each memory with that date.
+- **Replaced memories stay searchable.** A replaced memory is still closed, but `valid_to` is now when its replacement became true (never before the old one started), not when the row changed. Search takes `includeReplaced`: `true` includes them at 0.6× their score (full score when the question asks about the past), `false` never, absent includes them only for questions about the past ("before", "used to", "changed", a year). The answer step always includes them and marks each "(no longer current since …)". Storage stays add-only in spirit: extraction never overwrites or deletes; it only adds and links.
+- **Recency.** Each search stamps the memories it returns (`last_accessed_at`, `access_count`). Ranking multiplies relevance by a factor from 1.2× (used today) down to 0.8× (idle for months, 30-day time constant). Preferences, procedures and corrections are never dampened. Candidates are re-ranked before the cut to `limit`, so a recent memory can move up into the results.
+
+Schema changes are `ADD COLUMN IF NOT EXISTS`, so existing databases upgrade on start; older rows fall back to `created_at` for both dates. Manual edits still overwrite text in place (history keeps the old text); making them a new version is a follow-up.
+
 ## 7. Measuring memory: LoCoMo
 
 `scripts/memory-benchmark/locomo.py` runs the public LoCoMo benchmark through the memory API:

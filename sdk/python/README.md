@@ -126,7 +126,9 @@ The tools close over the user, agent, and run, so the model cannot pass a differ
 
 ```python
 client.add([{"role": "user", "content": "I prefer page numbers."}], user_id="asha")
+client.add([{"role": "user", "content": "I moved to Pune."}], user_id="asha", timestamp=1683554160)  # when it was said
 client.search("citations", user_id="asha", top_k=5)
+client.search("Where did Asha live before?", user_id="asha", include_replaced=True)  # replaced memories too
 client.answer("How do they want citations?", user_id="asha")  # needs a chat model on the project
 client.search_sources("Nile")
 client.search_wiki("Nile")

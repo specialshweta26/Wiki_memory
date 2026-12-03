@@ -63,6 +63,17 @@ class Memory:
     expires_at: str | None = None
     replaced_by: int | None = None
     score: float | None = None
+    observed_at: str | None = None
+    """When it was said."""
+    valid_from: str | None = None
+    """When it became true. ``valid_to`` is set when it was replaced."""
+    last_accessed_at: str | None = None
+    access_count: int = 0
+
+    @property
+    def replaced(self) -> bool:
+        """Replaced by a newer memory; still returned for questions about the past."""
+        return self.valid_to is not None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Memory:
@@ -85,6 +96,10 @@ class Memory:
             expires_at=_optional_text(data, "expiresAt"),
             replaced_by=_optional_int(data, "replacedBy"),
             score=_optional_float(data, "score"),
+            observed_at=_optional_text(data, "observedAt"),
+            valid_from=_optional_text(data, "validFrom"),
+            last_accessed_at=_optional_text(data, "lastAccessedAt"),
+            access_count=_optional_int(data, "accessCount") or 0,
         )
 
 

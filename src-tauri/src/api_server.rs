@@ -3300,8 +3300,9 @@ fn handle_tenant_request(
                 let Some(llm) = tenant_llm_config(app) else {
                     return err(400, "No LLM is configured for memory extraction; send infer: false");
                 };
-                tauri::async_runtime::block_on(commands::memory::add_from_messages(
-                    &home, &req.messages, &req.scope, &req.session_id, &llm, embedding.as_ref(),
+                let observed = req.observed();
+                tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
+                    &home, &req.messages, &req.scope, &req.session_id, observed.as_deref(), &llm, embedding.as_ref(),
                 ))
             } else {
                 let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -3325,6 +3326,7 @@ fn handle_tenant_request(
                                     session_id: req.session_id.clone(),
                                     metadata: req.metadata.clone(),
                                     expires_at: req.expires_at.clone(),
+                                    observed_at: req.observed(),
                                     ..Default::default()
                                 },
                                 embedding.as_ref(),
@@ -3346,8 +3348,9 @@ fn handle_tenant_request(
                 Err(e) => return err(400, format!("Invalid JSON: {e}")),
             };
             let scope = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..req.scope };
-            match tauri::async_runtime::block_on(commands::memory::search_memories(
+            match tauri::async_runtime::block_on(commands::memory::search_memories_with(
                 &home, &req.query, &scope, req.limit.unwrap_or(10), embedding.as_ref(),
+                commands::memory::History::from_flag(req.include_replaced),
             )) {
                 Ok(memories) => ok(json!({ "ok": true, "memories": memories })),
                 Err(e) => err(500, e),
@@ -3536,6 +3539,23 @@ struct MemoryAddRequest {
     metadata: Option<Value>,
     #[serde(default)]
     expires_at: Option<String>,
+    /// When the messages were said: unix seconds (as Mem0's `timestamp`),
+    /// RFC 3339, YYYY-MM-DD or a written date. `observedAt` is the same.
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default)]
+    observed_at: Option<String>,
+}
+
+impl MemoryAddRequest {
+    /// When the messages were said, as given (`observedAt` wins over `timestamp`).
+    fn observed(&self) -> Option<String> {
+        self.observed_at.clone().filter(|s| !s.trim().is_empty()).or_else(|| match &self.timestamp {
+            Some(Value::Number(n)) => n.as_i64().map(|n| n.to_string()),
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+    }
 }
 
 fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
@@ -3553,11 +3573,13 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
         let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
             return err(400, "Configure an LLM to extract memories from messages, or send infer: false");
         };
-        tauri::async_runtime::block_on(commands::memory::add_from_messages(
+        let observed = req.observed();
+        tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
             &project.path,
             &req.messages,
             &req.scope,
             &req.session_id,
+            observed.as_deref(),
             &llm,
             embedding.as_ref(),
         ))
@@ -3583,6 +3605,7 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
                             session_id: req.session_id.clone(),
                             metadata: req.metadata.clone(),
                             expires_at: req.expires_at.clone(),
+                            observed_at: req.observed(),
                             ..Default::default()
                         },
                         embedding.as_ref(),
@@ -3607,6 +3630,10 @@ struct MemorySearchRequest {
     scope: commands::memory::MemoryScope,
     #[serde(default)]
     limit: Option<i64>,
+    /// Replaced memories: true = include (ranked lower unless the question
+    /// asks about the past), false = never, absent = only for past questions.
+    #[serde(default)]
+    include_replaced: Option<bool>,
 }
 
 fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
@@ -3627,7 +3654,14 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     // Memories (the gist) and the messages as written (the details).
     let (memories, messages) = tauri::async_runtime::block_on(async {
         tokio::join!(
-            commands::memory::search_memories(&project.path, &req.query, &req.scope, limit, embedding.as_ref()),
+            commands::memory::search_memories_with(
+                &project.path,
+                &req.query,
+                &req.scope,
+                limit,
+                embedding.as_ref(),
+                commands::memory::History::from_flag(req.include_replaced),
+            ),
             commands::conversation::search(&project.path, &req.query, &req.scope, limit, embedding.as_ref(), None)
         )
     });

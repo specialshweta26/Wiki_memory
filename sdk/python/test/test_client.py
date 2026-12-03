@@ -107,6 +107,44 @@ class ClientTests(unittest.TestCase):
         search_body = json.loads(script.calls[1].body)
         self.assertEqual(search_body, {"query": "citations", "userId": "asha", "limit": 4})
 
+    def test_timestamp_replaced_and_event_time(self):
+        script = Script(
+            [
+                (200, {"ok": True, "projectId": "p", "results": []}),
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "projectId": "p",
+                        "memories": [
+                            memory(
+                                "Asha works at Acme",
+                                observedAt="2023-05-08T13:56:00Z",
+                                validFrom="2021-09-01T00:00:00Z",
+                                validTo="2024-03-01T00:00:00Z",
+                                replacedBy=9,
+                                lastAccessedAt="2026-12-03T00:00:00Z",
+                                accessCount=2,
+                            ),
+                            memory("Asha works at Globex", id=9),
+                        ],
+                        "messages": [],
+                    },
+                ),
+            ]
+        )
+        client = MemoryClient(project_id="p", transport=script)
+        client.add([{"role": "user", "content": "I work at Acme"}], user_id="asha", timestamp=1683554160)
+        self.assertEqual(json.loads(script.calls[0].body)["timestamp"], 1683554160)
+        found = client.search("Where did Asha work before?", user_id="asha", include_replaced=True)
+        self.assertTrue(json.loads(script.calls[1].body)["includeReplaced"])
+        old, new = found.memories
+        self.assertTrue(old.replaced)
+        self.assertFalse(new.replaced)
+        self.assertEqual((old.observed_at, old.valid_from, old.valid_to), ("2023-05-08T13:56:00Z", "2021-09-01T00:00:00Z", "2024-03-01T00:00:00Z"))
+        self.assertEqual((old.last_accessed_at, old.access_count), ("2026-12-03T00:00:00Z", 2))
+        self.assertEqual(new.access_count, 0)
+
     def test_literal_add_omits_empty_scope(self):
         script = Script([(200, {"ok": True, "projectId": "p", "results": []})])
         client = MemoryClient(transport=script)

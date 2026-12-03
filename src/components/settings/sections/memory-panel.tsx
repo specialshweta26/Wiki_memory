@@ -106,7 +106,7 @@ export function MemoryPanel() {
                   <div className="text-[10px] text-muted-foreground">
                     {memory.origin === "agent_inferred" ? t("settings.sections.embedding.memoryInferred") : t("settings.sections.embedding.memoryStated")}
                     {" · "}
-                    {memory.updatedAt.slice(0, 10)}
+                    {(memory.validFrom ?? memory.updatedAt).slice(0, 10)}
                     {memory.userId && ` · ${memory.userId}`}
                     {memory.validTo && ` · ${t("settings.sections.embedding.memoryReplaced", { at: memory.validTo.slice(0, 10) })}`}
                   </div>

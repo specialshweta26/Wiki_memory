@@ -35,8 +35,10 @@ pub struct MemoryAnswer {
 }
 
 const ANSWER_SYSTEM: &str = "You answer questions about people and their past conversations, using only the \
-memories and messages given. Memories summarise what was said; messages are quoted as written, each with the \
-date it was said in brackets and the message before it.\n\
+memories and messages given. Memories summarise what was said, each with the date it happened or became true in \
+brackets; messages are quoted as written, each with the date it was said in brackets and the message before it.\n\
+- A memory marked \"no longer current\" was true until that date and then replaced: use it for questions about \
+the past, and the current memory for questions about now.\n\
 - Resolve relative dates (\"last week\", \"next month\") against the date the message was said, and give \
 absolute dates.\n\
 - Combine facts from different memories and messages when the question needs it.\n\
@@ -120,7 +122,8 @@ fn evidence_prompt(question: &str, memories: &[Memory], messages: &[Conversation
         prompt.push_str("(none)\n");
     }
     for m in memories {
-        prompt.push_str(&format!("- {}\n", m.content));
+        let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
+        prompt.push_str(&format!("- {date}{}{}\n", m.content, memory::replaced_note(m)));
     }
     prompt.push_str("\nMessages:\n");
     if messages.is_empty() {
@@ -130,7 +133,12 @@ fn evidence_prompt(question: &str, memories: &[Memory], messages: &[Conversation
         if !m.context.is_empty() {
             prompt.push_str(&format!("  (after {})\n", m.context.chars().take(200).collect::<String>()));
         }
-        prompt.push_str(&format!("- {}: {}\n", m.speaker, m.content.chars().take(800).collect::<String>()));
+        // Messages usually carry their date already; add it when they don't.
+        let date = match (&m.observed_at, memory::leading_date(&m.content)) {
+            (Some(said), None) => format!("[{}] ", memory::human_day(said)),
+            _ => String::new(),
+        };
+        prompt.push_str(&format!("- {}: {date}{}\n", m.speaker, m.content.chars().take(800).collect::<String>()));
     }
     prompt.push_str(&format!("\nQuestion: {question}\nAnswer:"));
     prompt
@@ -155,7 +163,9 @@ pub async fn answer(
     let limit = if wants_list(question) { (limit * 2).clamp(1, 80) } else { limit.clamp(1, 50) };
     let search = |q: String| async move {
         tokio::join!(
-            memory::search_memories(project_path, &q, scope, limit, embedding),
+            // Replaced memories too: the prompt marks them, and questions
+            // about the past need them.
+            memory::search_memories_with(project_path, &q, scope, limit, embedding, memory::History::All),
             conversation::search(project_path, &q, scope, limit, embedding, None)
         )
     };
@@ -216,11 +226,38 @@ mod tests {
             content: "[8 May 2023] He hid his bone in my slipper!".into(),
             context: "Caroline: What did he do?".into(),
             score: 1.0,
+            observed_at: Some("2023-05-08T13:56:00Z".into()),
         };
-        let prompt = evidence_prompt("Where did Oliver hide his bone?", &[], &[message]);
+        let prompt = evidence_prompt("Where did Oliver hide his bone?", &[], &[message.clone()]);
         assert!(prompt.contains("Memories:\n(none)"));
         assert!(prompt.contains("(after Caroline: What did he do?)"));
-        assert!(prompt.contains("- Melanie: [8 May 2023] He hid his bone in my slipper!"));
+        assert!(prompt.contains("- Melanie: [8 May 2023] He hid his bone in my slipper!"), "no second date when it has one");
+        let undated = ConversationMessage { content: "He hid his bone in my slipper!".into(), ..message };
+        let prompt = evidence_prompt("Where did Oliver hide his bone?", &[], &[undated]);
+        assert!(prompt.contains("- Melanie: [8 May 2023] He hid his bone in my slipper!"), "dated from when it was said");
         assert!(prompt.ends_with("Question: Where did Oliver hide his bone?\nAnswer:"));
+    }
+
+    #[test]
+    fn evidence_dates_memories_and_marks_replaced_ones() {
+        let memory = |id: i64, text: &str, from: &str, to: Option<&str>| Memory {
+            id, content: text.into(), kind: "fact".into(), origin: "agent_inferred".into(), user_id: String::new(),
+            agent_id: String::new(), run_id: String::new(), quote: String::new(), session_id: String::new(),
+            confidence: 0.6, metadata: serde_json::Value::Null, created_at: "2026-12-03T00:00:00Z".into(),
+            updated_at: "2026-12-03T00:00:00Z".into(), observed_at: Some(from.into()), valid_from: Some(from.into()),
+            valid_to: to.map(str::to_string), expires_at: None, replaced_by: None, last_accessed_at: None,
+            access_count: 0, score: None,
+        };
+        let prompt = evidence_prompt(
+            "Where did she work before Globex?",
+            &[
+                memory(1, "Caroline works at Acme", "2021-09-01T00:00:00Z", Some("2024-03-01T00:00:00Z")),
+                memory(2, "Caroline works at Globex", "2024-03-01T00:00:00Z", None),
+            ],
+            &[],
+        );
+        assert!(prompt.contains("- [1 September 2021] Caroline works at Acme (no longer current since 1 March 2024)"), "{prompt}");
+        assert!(prompt.contains("- [1 March 2024] Caroline works at Globex\n"), "{prompt}");
+        assert!(ANSWER_SYSTEM.contains("no longer current"));
     }
 }

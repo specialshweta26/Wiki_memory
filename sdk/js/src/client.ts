@@ -79,6 +79,7 @@ export class MemoryClient {
     if (options.metadata) body.metadata = options.metadata
     const sessionId = options.sessionId ?? options.session_id
     if (sessionId) body.sessionId = sessionId
+    if (options.timestamp !== undefined && String(options.timestamp).trim()) body.timestamp = options.timestamp
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories"), { body })
     return { projectId: text(payload, "projectId"), results: events(payload.results) }
   }
@@ -90,6 +91,8 @@ export class MemoryClient {
     const body: Record<string, unknown> = { query: trimmed, ...scopeBody(scope) }
     const limit = options.limit ?? options.topK ?? options.top_k
     if (limit !== undefined) body.limit = limit
+    const includeReplaced = options.includeReplaced ?? options.include_replaced
+    if (includeReplaced !== undefined) body.includeReplaced = includeReplaced
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories/search"), { body })
     return {
       projectId: text(payload, "projectId"),
@@ -290,9 +293,13 @@ function parseMemory(data: Record<string, unknown>): Memory {
     metadata,
     createdAt: text(data, "createdAt"),
     updatedAt: text(data, "updatedAt"),
+    observedAt: optionalText(data, "observedAt"),
+    validFrom: optionalText(data, "validFrom"),
     validTo: optionalText(data, "validTo"),
     expiresAt: optionalText(data, "expiresAt"),
     replacedBy: typeof data.replacedBy === "number" ? data.replacedBy : undefined,
+    lastAccessedAt: optionalText(data, "lastAccessedAt"),
+    accessCount: typeof data.accessCount === "number" ? data.accessCount : undefined,
     score: typeof data.score === "number" ? data.score : undefined,
   }
 }

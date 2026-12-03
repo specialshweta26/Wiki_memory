@@ -5,16 +5,23 @@
 //!
 //! - Memories are fallible context, never document evidence.
 //! - Every change is recorded in `llmwiki_memory_history`. A replaced memory
-//!   is closed (`valid_to`) instead of deleted, so past answers can still be
-//!   explained.
+//!   is closed (`valid_to`, set to when its replacement became true) instead
+//!   of deleted. It stays searchable: questions about the past rank it
+//!   normally, other searches rank it lower or (`History::Current`) skip it.
+//! - Time is kept apart from storage time: `observed_at` is when something
+//!   was said, `valid_from` when it became true.
+//! - Ranking fuses vector and keyword matches (RRF), then applies a gentle
+//!   recency factor from `last_accessed_at` (never to preferences,
+//!   procedures or corrections).
 //! - Deleting a memory removes its text everywhere (right to erasure). The
 //!   history keeps only an event row without content.
 //! - Writing with `infer` runs one additive LLM extraction. It sees the most
 //!   similar existing memories under small integer ids, so the model cannot
 //!   invent ids, and may only ADD or REPLACE.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_postgres::Client;
@@ -29,6 +36,18 @@ const MAX_MEMORY_CHARS: usize = 1_000;
 const CONTEXT_MEMORIES: i64 = 8;
 /// Vector matches below this cosine similarity are not related enough.
 const MIN_SIMILARITY: f64 = 0.2;
+/// Candidates fetched from each search signal before re-ranking.
+const CANDIDATES: i64 = 40;
+/// A replaced memory ranks at this share of its score, unless the question
+/// asks about the past.
+const REPLACED_WEIGHT: f64 = 0.6;
+/// Recency: a memory used today ranks up to DECAY_MAX times its score, one
+/// idle for months down to DECAY_MIN times (a gentle rerank, never a delete).
+const DECAY_MIN: f64 = 0.8;
+const DECAY_MAX: f64 = 1.2;
+const DECAY_DAYS: f64 = 30.0;
+/// Kinds that stay true until replaced; recency never dampens them.
+const EVERGREEN_KINDS: &[&str] = &["preference", "procedure", "correction"];
 
 pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction", "event"];
 
@@ -71,6 +90,13 @@ CREATE TABLE IF NOT EXISTS llmwiki_memory_history (
     at          timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS llmwiki_memory_history_memory ON llmwiki_memory_history (memory_id, at);
+-- Event time, separate from when the row was stored: observed_at is when it
+-- was said, valid_from when it became true; valid_to (on replacement) is
+-- when it stopped being true. last_accessed_at drives recency ranking.
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS observed_at timestamptz;
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS valid_from timestamptz;
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS last_accessed_at timestamptz;
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS access_count integer NOT NULL DEFAULT 0;
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -123,14 +149,66 @@ pub struct Memory {
     pub metadata: Value,
     pub created_at: String,
     pub updated_at: String,
+    /// When it was said (the message date; storage time for older rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// When it became true (the event date when the conversation gives one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    /// Set when replaced: when it stopped being true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at: Option<String>,
+    #[serde(default)]
+    pub access_count: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+}
+
+impl Memory {
+    /// Replaced by a newer memory (kept for history and past questions).
+    pub fn is_replaced(&self) -> bool {
+        self.valid_to.is_some()
+    }
+}
+
+/// Which memories a search considers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum History {
+    /// Current memories, plus replaced ones when the question asks about
+    /// the past ("before", "used to", "in 2022").
+    #[default]
+    Auto,
+    /// Current memories only.
+    Current,
+    /// Current and replaced; replaced ones rank lower unless the question
+    /// asks about the past.
+    All,
+}
+
+impl History {
+    /// `includeReplaced` on the API: true = All, false = Current, absent = Auto.
+    pub fn from_flag(flag: Option<bool>) -> Self {
+        match flag {
+            Some(true) => History::All,
+            Some(false) => History::Current,
+            None => History::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SearchOpts {
+    /// Also match by keywords alone (off for the extractor's candidate list).
+    keyword: bool,
+    history: History,
+    /// Record the access of returned memories (recency ranking).
+    touch: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -152,6 +230,12 @@ pub struct NewMemory {
     /// RFC 3339 timestamp or YYYY-MM-DD.
     #[serde(default)]
     pub expires_at: Option<String>,
+    /// When it was said (any format `parse_when` reads); default now.
+    #[serde(default)]
+    pub observed_at: Option<String>,
+    /// When it became true; default `observed_at`.
+    #[serde(default)]
+    pub valid_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -187,7 +271,14 @@ const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_
      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), replaced_by";
+     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), replaced_by, \
+     to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+     to_char(COALESCE(valid_from, observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+     to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), access_count, \
+     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8";
+
+/// Column of SELECT_COLUMNS holding days since the memory was last used.
+const IDLE_DAYS_COLUMN: usize = 20;
 
 fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
     Memory {
@@ -207,8 +298,86 @@ fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
         valid_to: row.get(13),
         expires_at: row.get(14),
         replaced_by: row.get(15),
+        observed_at: row.get(16),
+        valid_from: row.get(17),
+        last_accessed_at: row.get(18),
+        access_count: row.get(19),
         score: None,
     }
+}
+
+// ── Time ────────────────────────────────────────────────────────────────
+
+/// A point in time from what callers send: unix seconds (or milliseconds),
+/// RFC 3339, YYYY-MM-DD, or a written date with an optional time, as in
+/// "1:56 pm on 8 May, 2023", "8 May 2023" or "May 8, 2023".
+pub fn parse_when(value: &str) -> Option<DateTime<Utc>> {
+    let value = value.trim().trim_matches(|c| c == '[' || c == ']').trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(n) = value.parse::<i64>() {
+        let secs = if n.abs() >= 100_000_000_000 { n / 1000 } else { n };
+        return DateTime::from_timestamp(secs, 0);
+    }
+    if let Ok(t) = DateTime::parse_from_rfc3339(value) {
+        return Some(t.with_timezone(&Utc));
+    }
+    // "1:56 pm on 8 May, 2023": a time, then the date.
+    let (time, date) = match value.split_once(" on ") {
+        Some((time, date)) => (NaiveTime::parse_from_str(&time.trim().to_uppercase(), "%I:%M %p").ok(), date.trim()),
+        None => (None, value),
+    };
+    let date = date.replace(',', ", ").split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
+    const FORMATS: &[&str] = &["%Y-%m-%d", "%d %B, %Y", "%d %B %Y", "%d %b, %Y", "%d %b %Y", "%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y"];
+    let day = FORMATS.iter().find_map(|f| NaiveDate::parse_from_str(&date, f).ok())?;
+    let at = day.and_time(time.unwrap_or(NaiveTime::MIN));
+    Some(Utc.from_utc_datetime(&at))
+}
+
+/// The date at the start of a message ("[8 May 2023] I went …"), if any.
+pub fn leading_date(content: &str) -> Option<DateTime<Utc>> {
+    let rest = content.trim_start().strip_prefix('[')?;
+    let (inside, _) = rest.split_once(']')?;
+    parse_when(inside)
+}
+
+/// When a batch of messages was said: the latest leading date among them.
+pub fn observed_from_messages(messages: &[ChatMessage]) -> Option<DateTime<Utc>> {
+    messages.iter().filter_map(|m| leading_date(&m.content)).max()
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Readable day for prompts: "8 May 2023".
+pub fn human_day(iso: &str) -> String {
+    parse_when(iso).map(|t| t.format("%-d %B %Y").to_string()).unwrap_or_else(|| iso.chars().take(10).collect())
+}
+
+/// Recency multiplier for a memory idle for `idle_days`: DECAY_MAX when
+/// just used, falling toward DECAY_MIN. Evergreen kinds are never dampened.
+fn recency_factor(kind: &str, idle_days: f64) -> f64 {
+    let idle = idle_days.max(0.0);
+    let factor = DECAY_MIN + (DECAY_MAX - DECAY_MIN) * (-idle / DECAY_DAYS).exp();
+    if EVERGREEN_KINDS.contains(&kind) { factor.max(1.0) } else { factor }
+}
+
+/// Whether a question asks about an earlier state of things, so replaced
+/// memories count fully: "before", "used to", "previously", a year.
+pub fn asks_about_past(question: &str) -> bool {
+    let q = format!(" {} ", question.to_lowercase().replace(['?', ',', '.', '!'], " "));
+    const CUES: &[&str] = &[
+        " before ", " previously ", " previous ", " used to ", " formerly ", " former ", " earlier ", " originally ",
+        " at first ", " in the past ", " back then ", " back in ", " no longer ", " anymore ", " any more ", " old ",
+        " change ", " changed ", " changes ", " switch ", " switched ", " moved from ", " until ", " history ",
+    ];
+    if CUES.iter().any(|cue| q.contains(cue)) {
+        return true;
+    }
+    // A year: "in 2022", "2019".
+    q.split_whitespace().any(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && (w.starts_with("19") || w.starts_with("20")))
 }
 
 fn normalize_kind(kind: Option<&str>) -> String {
@@ -304,6 +473,8 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
         _ => "user_stated",
     };
     let confidence: f32 = if origin == "user_stated" { 0.9 } else { 0.6 };
+    let observed_at = input.observed_at.as_deref().and_then(parse_when).map(rfc3339);
+    let valid_from = input.valid_from.as_deref().and_then(parse_when).map(rfc3339).or_else(|| observed_at.clone());
     let vector = embed_one(&content, embedding).await;
 
     if let Some(existing) = find_duplicate(client, key, &input.scope, &content, vector.as_ref()).await? {
@@ -323,8 +494,9 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz) RETURNING id",
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now())) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -341,6 +513,8 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
                 &dims,
                 &literal,
                 &expires_at,
+                &observed_at,
+                &valid_from,
             ],
         )
         .await
@@ -401,11 +575,14 @@ fn exact_or_empty(value: &str, params: &mut Vec<String>, first: usize) -> String
     }
 }
 
-/// Close a memory and point it at its replacement (kept in history).
+/// Close a memory and point it at its replacement (kept in history and
+/// still searchable). It stopped being true when the replacement became
+/// true, and never before it started.
 async fn close_memory(client: &Client, key: &str, old_id: i64, new_id: Option<i64>, actor: &str) -> Result<Option<String>, String> {
     let row = client
         .query_opt(
-            "UPDATE llmwiki_memories SET valid_to = now(), replaced_by = $3, updated_at = now() \
+            "UPDATE llmwiki_memories SET valid_to = GREATEST(COALESCE(valid_from, observed_at, created_at), \
+             COALESCE((SELECT n.valid_from FROM llmwiki_memories n WHERE n.id = $3), now())), replaced_by = $3, updated_at = now() \
              WHERE id = $1 AND project_key = $2 AND valid_to IS NULL RETURNING content",
             &[&old_id, &key, &new_id],
         )
@@ -426,9 +603,10 @@ const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the convers
 - Only what the conversation states or the person confirms. Never invent.\n\
 - Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
 - kind is one of: fact, preference, procedure, project_context, correction, event.\n\
+- date: when the event happened or the fact became true, as YYYY-MM-DD, when the conversation tells you (resolved as above). Omit it otherwise.\n\
 - If a new memory contradicts or updates an existing one, set \"replaces\" to that existing memory's number.\n\
 - If nothing is worth remembering, return {\"memories\": []}.\n\
-Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"replaces\": 2}]}";
+Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"date\": \"2023-05-07\", \"replaces\": 2}]}";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 struct Extracted {
@@ -437,6 +615,9 @@ struct Extracted {
     kind: Option<String>,
     #[serde(default)]
     replaces: Option<i64>,
+    /// When it happened or became true (YYYY-MM-DD); unreadable dates are dropped.
+    #[serde(default)]
+    date: Option<String>,
 }
 
 fn extraction_prompt(messages: &[ChatMessage], existing: &[(i64, String)]) -> String {
@@ -469,13 +650,15 @@ fn parse_extracted(raw: &str, existing_count: usize) -> Result<Vec<Extracted>, S
             if m.replaces.is_some_and(|n| n < 1 || n as usize > existing_count) {
                 m.replaces = None;
             }
+            m.date = m.date.as_deref().and_then(parse_when).map(rfc3339);
             m
         })
         .collect())
 }
 
 /// Extract memories from messages with the LLM and store them. Existing
-/// memories that the new ones replace are closed, with history.
+/// memories that the new ones replace are closed, with history. When the
+/// messages were said comes from a leading "[date]" on them, else now.
 pub async fn add_from_messages(
     project_path: &str,
     messages: &[ChatMessage],
@@ -484,18 +667,35 @@ pub async fn add_from_messages(
     llm: &LlmConfig,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<Vec<MemoryEvent>, String> {
+    add_from_messages_at(project_path, messages, scope, session_id, None, llm, embedding).await
+}
+
+/// `add_from_messages` with when the messages were said (`observed_at`, any
+/// format `parse_when` reads). Without it, a leading "[date]" on the
+/// messages is used, else now.
+pub async fn add_from_messages_at(
+    project_path: &str,
+    messages: &[ChatMessage],
+    scope: &MemoryScope,
+    session_id: &str,
+    observed_at: Option<&str>,
+    llm: &LlmConfig,
+    embedding: Option<&SearchEmbeddingConfig>,
+) -> Result<Vec<MemoryEvent>, String> {
     if messages.is_empty() {
         return Ok(Vec::new());
     }
+    let observed = observed_at.and_then(parse_when).or_else(|| observed_from_messages(messages)).map(rfc3339);
     // The messages as written stay searchable next to what is extracted.
-    if let Err(err) = crate::commands::conversation::record(project_path, messages, scope, session_id, embedding).await {
+    if let Err(err) = crate::commands::conversation::record(project_path, messages, scope, session_id, observed.as_deref(), embedding).await {
         eprintln!("[Memory] keeping the conversation failed: {err}");
     }
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
     let joined = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
-    let similar = search_with_client(&client, &key, &joined, scope, 10, embedding, false).await?;
+    let opts = SearchOpts { keyword: false, history: History::Current, touch: false };
+    let similar = search_with_client(&client, &key, &joined, scope, 10, embedding, opts).await?;
     let existing: Vec<(i64, String)> = similar.into_iter().map(|m| (m.id, m.content)).collect();
     let llm_client = LlmClient::new(llm.clone())?;
     let raw = llm_client.generate_text(EXTRACTION_SYSTEM, &extraction_prompt(messages, &existing), &[]).await?;
@@ -518,6 +718,8 @@ pub async fn add_from_messages(
                 scope: scope.clone(),
                 quote: quote.clone(),
                 session_id: session_id.to_string(),
+                observed_at: observed.clone(),
+                valid_from: item.date,
                 ..Default::default()
             },
             embedding,
@@ -540,8 +742,10 @@ pub async fn add_from_messages(
 
 // ── Read ────────────────────────────────────────────────────────────────
 
-/// Active, unexpired memories in scope, ranked by vector + keyword (RRF).
-/// Without a usable embedding, keyword only.
+/// Unexpired memories in scope, ranked by vector + keyword (RRF) and
+/// recency. Replaced memories join when the question asks about the past
+/// (`History::Auto`). Without a usable embedding, keyword only.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn search_memories(
     project_path: &str,
     query: &str,
@@ -549,9 +753,22 @@ pub async fn search_memories(
     limit: i64,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<Vec<Memory>, String> {
+    search_memories_with(project_path, query, scope, limit, embedding, History::Auto).await
+}
+
+/// `search_memories` choosing which memories count (`History`).
+pub async fn search_memories_with(
+    project_path: &str,
+    query: &str,
+    scope: &MemoryScope,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    history: History,
+) -> Result<Vec<Memory>, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    search_with_client(&client, &project_key(project_path), query, scope, limit, embedding, true).await
+    let opts = SearchOpts { keyword: true, history, touch: true };
+    search_with_client(&client, &project_key(project_path), query, scope, limit, embedding, opts).await
 }
 
 async fn search_with_client(
@@ -561,14 +778,19 @@ async fn search_with_client(
     scope: &MemoryScope,
     limit: i64,
     embedding: Option<&SearchEmbeddingConfig>,
-    include_keyword_only: bool,
+    opts: SearchOpts,
 ) -> Result<Vec<Memory>, String> {
     let limit = limit.clamp(1, 100);
+    let past = asks_about_past(query);
+    let with_replaced = match opts.history {
+        History::Current => false,
+        History::Auto => past,
+        History::All => true,
+    };
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
-    let base = format!(
-        "project_key = $1 AND valid_to IS NULL AND (expires_at IS NULL OR expires_at > now()){filter}"
-    );
+    let current = if with_replaced { "" } else { " AND valid_to IS NULL" };
+    let base = format!("project_key = $1{current} AND (expires_at IS NULL OR expires_at > now()){filter}");
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
     let vector = embed_one(query, embedding).await;
     if let Some((model, dims, literal)) = vector.as_ref() {
@@ -576,7 +798,7 @@ async fn search_with_client(
         let sql = format!(
             "SELECT id FROM llmwiki_memories WHERE {base} AND embedding_model = ${} AND dims = ${} \
              AND 1 - (embedding::text::vector <=> ${n4}::text::vector) >= {MIN_SIMILARITY} \
-             ORDER BY embedding::text::vector <=> ${n4}::text::vector LIMIT 40",
+             ORDER BY embedding::text::vector <=> ${n4}::text::vector LIMIT {CANDIDATES}",
             n + 2, n + 3, n4 = n + 4
         );
         let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -591,12 +813,12 @@ async fn search_with_client(
             *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
-    if include_keyword_only || vector.is_none() {
+    if opts.keyword || vector.is_none() {
         if let Some(tsquery) = crate::commands::source_index::build_tsquery(query) {
             let n = params.len();
             let sql = format!(
                 "SELECT id FROM llmwiki_memories, to_tsquery('simple', ${}) q WHERE {base} AND tsv @@ q \
-                 ORDER BY ts_rank_cd(tsv, q) DESC LIMIT 40",
+                 ORDER BY ts_rank_cd(tsv, q) DESC LIMIT {CANDIDATES}",
                 n + 2
             );
             let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -613,11 +835,9 @@ async fn search_with_client(
     if fused.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ranked: Vec<(i64, f64)> = fused.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(limit as usize);
-    let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
-    let scores: HashMap<i64, f64> = ranked.into_iter().collect();
+    // Re-rank every candidate before cutting to `limit`: relevance (RRF)
+    // times recency, and replaced memories lower unless the past is asked.
+    let ids: Vec<i64> = fused.keys().copied().collect();
     let rows = client
         .query(&format!("SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE id = ANY($1)"), &[&ids])
         .await
@@ -626,12 +846,35 @@ async fn search_with_client(
         .iter()
         .map(|row| {
             let mut memory = row_to_memory(row);
-            memory.score = scores.get(&memory.id).copied();
+            let relevance = fused.get(&memory.id).copied().unwrap_or(0.0);
+            let idle_days: f64 = row.get(IDLE_DAYS_COLUMN);
+            memory.score = Some(final_score(relevance, &memory.kind, idle_days, memory.is_replaced(), past));
             memory
         })
         .collect();
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(limit as usize);
+    if opts.touch && !out.is_empty() {
+        let used: Vec<i64> = out.iter().map(|m| m.id).collect();
+        // Recency only; a failed stamp must not fail the search.
+        if let Err(err) = client
+            .execute(
+                "UPDATE llmwiki_memories SET last_accessed_at = now(), access_count = access_count + 1 WHERE id = ANY($1)",
+                &[&used],
+            )
+            .await
+        {
+            eprintln!("[Memory] access stamp failed: {err}");
+        }
+    }
     Ok(out)
+}
+
+/// Ranking score: relevance (RRF) × recency factor, × REPLACED_WEIGHT for a
+/// replaced memory unless the question asks about the past.
+fn final_score(relevance: f64, kind: &str, idle_days: f64, replaced: bool, past: bool) -> f64 {
+    let weight = if replaced && !past { REPLACED_WEIGHT } else { 1.0 };
+    relevance * recency_factor(kind, idle_days) * weight
 }
 
 /// Memories in scope, newest first. `include_closed` adds replaced ones.
@@ -838,7 +1081,8 @@ pub async fn context_memories(
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
-    let mut out = search_with_client(&client, &key, query, scope, CONTEXT_MEMORIES, embedding, true).await?;
+    let opts = SearchOpts { keyword: true, history: History::Auto, touch: true };
+    let mut out = search_with_client(&client, &key, query, scope, CONTEXT_MEMORIES, embedding, opts).await?;
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -920,9 +1164,17 @@ pub fn memory_prompt_block(memories: &[Memory]) -> Option<String> {
          never cite memory as a source, and if a memory conflicts with a document, say so and trust the document):\n",
     );
     for memory in memories {
-        block.push_str(&format!("- [{}] {}\n", memory.kind.replace('_', " "), memory.content));
+        block.push_str(&format!("- [{}] {}{}\n", memory.kind.replace('_', " "), memory.content, replaced_note(memory)));
     }
     Some(block)
+}
+
+/// " (no longer current since 7 May 2023)" for a replaced memory, else "".
+pub fn replaced_note(memory: &Memory) -> String {
+    match &memory.valid_to {
+        Some(until) => format!(" (no longer current since {})", human_day(until)),
+        None => String::new(),
+    }
 }
 
 // ── Tauri commands (desktop and web bridge) ─────────────────────────────
@@ -1009,6 +1261,81 @@ mod tests {
         assert!(block);
     }
 
+    #[test]
+    fn reads_the_dates_callers_send() {
+        let day = |s: &str| parse_when(s).map(rfc3339);
+        assert_eq!(day("1683554160").as_deref(), Some("2023-05-08T13:56:00Z"), "unix seconds");
+        assert_eq!(day("1683554160000").as_deref(), Some("2023-05-08T13:56:00Z"), "unix milliseconds");
+        assert_eq!(day("2023-05-08T13:56:00+00:00").as_deref(), Some("2023-05-08T13:56:00Z"));
+        assert_eq!(day("2023-05-08").as_deref(), Some("2023-05-08T00:00:00Z"));
+        assert_eq!(day("1:56 pm on 8 May, 2023").as_deref(), Some("2023-05-08T13:56:00Z"), "LoCoMo style");
+        assert_eq!(day("10:04 AM on 25 May 2023").as_deref(), Some("2023-05-25T10:04:00Z"));
+        assert_eq!(day("8 May 2023").as_deref(), Some("2023-05-08T00:00:00Z"));
+        assert_eq!(day("May 8, 2023").as_deref(), Some("2023-05-08T00:00:00Z"));
+        assert_eq!(day("8 Sept 2023"), None, "unreadable dates are not guessed");
+        assert_eq!(day("soon"), None);
+        assert_eq!(leading_date("[8 May 2023] I went to a support group yesterday").map(rfc3339).as_deref(), Some("2023-05-08T00:00:00Z"));
+        assert_eq!(leading_date("No date here [8 May 2023]"), None, "only a date at the start counts");
+        let msg = |c: &str| ChatMessage { role: "Caroline".into(), content: c.into() };
+        let latest = observed_from_messages(&[msg("[8 May 2023] hi"), msg("[9 May 2023] again"), msg("no date")]);
+        assert_eq!(latest.map(rfc3339).as_deref(), Some("2023-05-09T00:00:00Z"));
+        assert_eq!(human_day("2023-05-07T00:00:00Z"), "7 May 2023");
+    }
+
+    #[test]
+    fn recency_is_gentle_and_spares_standing_preferences() {
+        assert!((recency_factor("fact", 0.0) - DECAY_MAX).abs() < 1e-9, "just used");
+        let month = recency_factor("fact", 30.0);
+        assert!(month < DECAY_MAX && month > DECAY_MIN, "{month}");
+        assert!((recency_factor("fact", 3650.0) - DECAY_MIN).abs() < 1e-3, "never below the floor");
+        assert!(recency_factor("fact", -5.0) <= DECAY_MAX, "clock skew is not a boost");
+        for kind in EVERGREEN_KINDS {
+            assert!(recency_factor(kind, 3650.0) >= 1.0, "{kind} is never dampened");
+        }
+        // A strong old match still beats a weak fresh one.
+        let strong_idle = final_score(1.0 / 61.0, "fact", 365.0, false, false);
+        let weak_fresh = final_score(1.0 / 70.0, "fact", 0.0, false, false);
+        assert!(weak_fresh > strong_idle * 0.9, "recency matters…");
+        assert!(final_score(1.0 / 61.0, "fact", 365.0, false, false) > final_score(1.0 / 120.0, "fact", 0.0, false, false), "…but relevance leads");
+    }
+
+    #[test]
+    fn replaced_memories_rank_lower_unless_the_past_is_asked() {
+        let current = final_score(0.02, "fact", 1.0, false, false);
+        let replaced = final_score(0.02, "fact", 1.0, true, false);
+        assert!((replaced / current - REPLACED_WEIGHT).abs() < 1e-9);
+        assert_eq!(final_score(0.02, "fact", 1.0, true, true), current, "full weight for past questions");
+        assert!(asks_about_past("Where did Caroline live before she moved?"));
+        assert!(asks_about_past("What did she use to eat for breakfast?") || asks_about_past("What did she used to eat?"));
+        assert!(asks_about_past("Which team was he on in 2022?"));
+        assert!(asks_about_past("Has her job changed?"));
+        assert!(!asks_about_past("Where does Caroline work?"));
+        assert!(!asks_about_past("When did Melanie go camping?"), "a past-tense event is not a question about an earlier state");
+        assert_eq!(History::from_flag(Some(true)), History::All);
+        assert_eq!(History::from_flag(Some(false)), History::Current);
+        assert_eq!(History::from_flag(None), History::Auto);
+        let mut m = Memory {
+            id: 1, content: "User works at Acme".into(), kind: "fact".into(), origin: "user_stated".into(),
+            user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
+            session_id: String::new(), confidence: 0.9, metadata: Value::Null, created_at: String::new(),
+            updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, score: None,
+        };
+        assert_eq!(replaced_note(&m), "");
+        m.valid_to = Some("2024-03-01T00:00:00Z".into());
+        assert_eq!(replaced_note(&m), " (no longer current since 1 March 2024)");
+        assert!(memory_prompt_block(&[m]).unwrap().contains("User works at Acme (no longer current since 1 March 2024)"));
+    }
+
+    #[test]
+    fn extracted_dates_are_read_or_dropped() {
+        let raw = r#"{"memories":[{"text":"Caroline went to a support group","kind":"event","date":"2023-05-07"},
+            {"text":"Caroline likes hiking","date":"sometime"}]}"#;
+        let items = parse_extracted(raw, 0).unwrap();
+        assert_eq!(items[0].date.as_deref(), Some("2023-05-07T00:00:00Z"));
+        assert_eq!(items[1].date, None, "an unreadable date is dropped, not stored");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn memory_lifecycle_against_postgres() {
@@ -1058,6 +1385,51 @@ mod tests {
         let closed = all.iter().find(|m| m.id == first.id).unwrap();
         assert_eq!(closed.replaced_by, Some(newer.id));
         assert!(closed.valid_to.is_some());
+
+        // Event time: when it was said and when it became true, apart from storage time.
+        let job = add_memory(
+            &project,
+            NewMemory {
+                observed_at: Some("1:56 pm on 8 May, 2023".into()),
+                valid_from: Some("2021-09-01".into()),
+                ..add("User works at Acme as an analyst", &asha, "fact")
+            },
+            Some(&embedding),
+        )
+        .await
+        .unwrap();
+        let stored = get_memory(&project, job.id).await.unwrap().unwrap();
+        assert_eq!(stored.observed_at.as_deref(), Some("2023-05-08T13:56:00Z"));
+        assert_eq!(stored.valid_from.as_deref(), Some("2021-09-01T00:00:00Z"));
+        let new_job = add_memory(
+            &project,
+            NewMemory { observed_at: Some("2024-03-10".into()), valid_from: Some("2024-03-01".into()), ..add("User works at Globex as a manager", &asha, "fact") },
+            Some(&embedding),
+        )
+        .await
+        .unwrap();
+        close_memory(&client, &key, job.id, Some(new_job.id), "agent_inferred").await.unwrap();
+        let old_job = get_memory(&project, job.id).await.unwrap().unwrap();
+        assert_eq!(old_job.valid_to.as_deref(), Some("2024-03-01T00:00:00Z"), "true until its replacement became true");
+
+        // Replaced memories stay searchable: never with Current, ranked lower
+        // with All, and joining Auto only for questions about the past.
+        let ids = |found: &[Memory]| found.iter().map(|m| m.id).collect::<Vec<_>>();
+        let now_q = search_memories_with(&project, "Where does the user work Acme Globex", &asha, 10, Some(&embedding), History::Current).await.unwrap();
+        assert!(!ids(&now_q).contains(&job.id) && ids(&now_q).contains(&new_job.id), "{now_q:?}");
+        let auto_now = search_memories(&project, "Where does the user work Acme Globex", &asha, 10, Some(&embedding)).await.unwrap();
+        assert!(!ids(&auto_now).contains(&job.id), "present questions see the current state");
+        let auto_past = search_memories(&project, "Where did the user work before Globex? Acme", &asha, 10, Some(&embedding)).await.unwrap();
+        let found_old = auto_past.iter().find(|m| m.id == job.id).expect("past questions find the replaced memory");
+        assert!(found_old.is_replaced());
+        let all_q = search_memories_with(&project, "user work Acme Globex", &asha, 10, Some(&embedding), History::All).await.unwrap();
+        assert!(ids(&all_q).contains(&job.id) && ids(&all_q).contains(&new_job.id));
+
+        // Recency: what a search returns is stamped as used.
+        let used = get_memory(&project, new_job.id).await.unwrap().unwrap();
+        assert!(used.last_accessed_at.is_some() && used.access_count >= 3, "{used:?}");
+        let unused = add_memory(&project, add("User keeps bees on the balcony", &asha, "fact"), Some(&embedding)).await.unwrap();
+        assert_eq!(get_memory(&project, unused.id).await.unwrap().unwrap().access_count, 0);
 
         // Expired memories are not retrieved.
         add_memory(&project, NewMemory { expires_at: Some("2020-01-01".into()), ..add("User has a library card valid until 2020", &asha, "fact") }, Some(&embedding)).await.unwrap();

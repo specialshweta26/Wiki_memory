@@ -12,9 +12,16 @@ export interface Memory {
   metadata: Record<string, unknown>
   createdAt: string
   updatedAt: string
+  /** When it was said. */
+  observedAt?: string
+  /** When it became true. */
+  validFrom?: string
+  /** Set when replaced: when it stopped being true. */
   validTo?: string
   expiresAt?: string
   replacedBy?: number
+  lastAccessedAt?: string
+  accessCount?: number
   score?: number
 }
 
@@ -143,10 +150,16 @@ export interface AddInput extends ScopeInput {
   metadata?: Record<string, unknown>
   sessionId?: string
   session_id?: string
+  /** When it was said: unix seconds, an ISO date or time, or "8 May 2023". */
+  timestamp?: number | string
 }
 
 export interface SearchInput extends ScopeInput {
   limit?: number
   topK?: number
   top_k?: number
+  /** Replaced memories: true = include (ranked lower unless the query asks
+   * about the past), false = never, absent = only for questions about the past. */
+  includeReplaced?: boolean
+  include_replaced?: boolean
 }

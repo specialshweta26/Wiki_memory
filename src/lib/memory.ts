@@ -14,9 +14,16 @@ export interface AgentMemory {
   confidence: number
   createdAt: string
   updatedAt: string
+  /** When it was said. */
+  observedAt?: string
+  /** When it became true. */
+  validFrom?: string
+  /** Set when replaced: when it stopped being true. */
   validTo?: string
   expiresAt?: string
   replacedBy?: number
+  lastAccessedAt?: string
+  accessCount?: number
 }
 
 export interface MemoryHistoryEntry {

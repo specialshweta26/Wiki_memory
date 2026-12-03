@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_conversation_messages (
 );
 CREATE INDEX IF NOT EXISTS llmwiki_conversation_messages_scope ON llmwiki_conversation_messages (project_key, user_id, agent_id, run_id);
 CREATE INDEX IF NOT EXISTS llmwiki_conversation_messages_tsv ON llmwiki_conversation_messages USING gin (tsv);
+-- When the message was said (from a leading "[date]" or the caller's
+-- timestamp), apart from when it was stored.
+ALTER TABLE llmwiki_conversation_messages ADD COLUMN IF NOT EXISTS observed_at timestamptz;
 "#;
 
 const RRF_K: f64 = 60.0;
@@ -56,6 +59,9 @@ pub struct ConversationMessage {
     /// The message before it ("speaker: text"), for understanding replies.
     pub context: String,
     pub score: f64,
+    /// When it was said (storage time for messages kept before this existed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
 }
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -73,12 +79,14 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
 }
 
 /// Keep the messages people wrote (not the assistant's replies, which come
-/// from documents). Returns how many were new.
+/// from documents). Returns how many were new. Each message is dated by its
+/// own leading "[date]", else `observed_at` (RFC 3339), else now.
 pub async fn record(
     project_path: &str,
     messages: &[ChatMessage],
     scope: &MemoryScope,
     session_id: &str,
+    observed_at: Option<&str>,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<usize, String> {
     let client = active_client().await?;
@@ -94,12 +102,17 @@ pub async fn record(
         .map_err(|err| format!("conversation lookup failed: {err}"))?
         .get(0);
     let mut rows: Vec<(i32, String, String, String)> = Vec::new();
+    let mut dates: Vec<Option<String>> = Vec::new();
     let mut previous = String::new();
     for (i, message) in messages.iter().enumerate() {
         let content: String = message.content.trim().chars().take(4_000).collect();
         let line = format!("{}: {}", message.role, content.chars().take(500).collect::<String>());
         if !content.is_empty() && message.role != "assistant" && message.role != "system" {
+            let said = crate::commands::memory::leading_date(&content)
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .or_else(|| observed_at.map(str::to_string));
             rows.push((start + i as i32 + 1, message.role.clone(), content, previous.clone()));
+            dates.push(said);
         }
         previous = line;
     }
@@ -129,11 +142,12 @@ pub async fn record(
         let n = client
             .execute(
                 "INSERT INTO llmwiki_conversation_messages (project_key, user_id, agent_id, run_id, session_id, position, speaker, content, context, \
-                 content_hash, embedding_model, dims, embedding) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::vector) \
+                 content_hash, embedding_model, dims, embedding, observed_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::vector,COALESCE($14::text::timestamptz, now())) \
                  ON CONFLICT (project_key, user_id, agent_id, run_id, session_id, content_hash) DO NOTHING",
                 &[
                     &key, &scope.user_id, &scope.agent_id, &scope.run_id, &session_id, position, speaker, content, context,
-                    &md5_hex(&format!("{speaker}\u{1f}{content}")), &model, &dims, &literal,
+                    &md5_hex(&format!("{speaker}\u{1f}{content}")), &model, &dims, &literal, &dates[i],
                 ],
             )
             .await
@@ -220,7 +234,9 @@ pub async fn search(
     let scores: HashMap<i64, f64> = ranked.into_iter().collect();
     let rows = client
         .query(
-            "SELECT id, session_id, speaker, content, context FROM llmwiki_conversation_messages WHERE id = ANY($1)",
+            "SELECT id, session_id, speaker, content, context, \
+             to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+             FROM llmwiki_conversation_messages WHERE id = ANY($1)",
             &[&ids],
         )
         .await
@@ -236,6 +252,7 @@ pub async fn search(
                 content: row.get(3),
                 context: row.get(4),
                 score: scores.get(&id).copied().unwrap_or(0.0),
+                observed_at: row.get(5),
             }
         })
         .collect();
@@ -294,15 +311,18 @@ mod tests {
         let said = [
             msg("Melanie", "Oliver is such a funny dog."),
             msg("Caroline", "What did he do this time?"),
-            msg("Melanie", "He hid his bone in my slipper!"),
+            msg("Melanie", "[1:56 pm on 9 May, 2023] He hid his bone in my slipper!"),
             msg("assistant", "Assistant replies are not kept."),
         ];
-        assert_eq!(record(&project, &said, &asha, "s1", None).await.unwrap(), 3);
-        assert_eq!(record(&project, &said, &asha, "s1", None).await.unwrap(), 0, "the same messages are kept once");
+        assert_eq!(record(&project, &said, &asha, "s1", Some("2023-05-08T00:00:00Z"), None).await.unwrap(), 3);
+        assert_eq!(record(&project, &said, &asha, "s1", None, None).await.unwrap(), 0, "the same messages are kept once");
         let found = search(&project, "Where was the bone hidden? slipper", &asha, 5, None, None).await.unwrap();
         let top = &found[0];
         assert!(top.content.contains("slipper"), "{found:?}");
         assert!(top.context.contains("What did he do"), "the message before travels with it");
+        assert_eq!(top.observed_at.as_deref(), Some("2023-05-09T13:56:00Z"), "a message's own date wins");
+        let funny = search(&project, "funny dog Oliver", &asha, 5, None, None).await.unwrap();
+        assert_eq!(funny[0].observed_at.as_deref(), Some("2023-05-08T00:00:00Z"), "else the caller's date");
         assert!(search(&project, "assistant replies", &asha, 5, None, None).await.unwrap().is_empty());
         assert!(search(&project, "bone slipper", &ravi, 5, None, None).await.unwrap().is_empty(), "other people never see them");
         assert!(search(&project, "bone slipper", &asha, 5, None, Some("s1")).await.unwrap().is_empty(), "the current conversation can be left out");
