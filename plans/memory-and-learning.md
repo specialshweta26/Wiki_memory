@@ -75,6 +75,20 @@ Following the gap analysis against Mem0's memory-management guide, three changes
 
 Schema changes are `ADD COLUMN IF NOT EXISTS`, so existing databases upgrade on start; older rows fall back to `created_at` for both dates. Manual edits still overwrite text in place (history keeps the old text); making them a new version is a follow-up.
 
+## 6c. Entities, profiles, trust, async adds, expiry and budgets (2026-12-03)
+
+The rest of the gap analysis (items 4–10), in `commands/memory.rs`, `memory_profile.rs` and `memory_events.rs`:
+
+- **Entity signal.** Memories store `entities` (lowercased names): the extractor names who and what each memory is about, and the content's own names are always added (`memory::entity_keys`, the name finder the answer step already used). Search fuses a third ranked list, memories sharing names with the query, with the vector and keyword lists. A duplicate's CONFIRM merges new names into the existing memory.
+- **Contradictions beyond the top 10.** Before extraction the model now sees the 10 most similar memories plus up to 10 more about the people and things the new messages name, so "Caroline left Acme" finds "Caroline works at Acme" even when it is not among the closest matches.
+- **Trust in ranking.** Stated memories (confidence 0.9) rank at 1.08×, inferred ones (0.6) at 1.02×; corrections ×1.1 more.
+- **Profile.** `GET …/memories/profile?userId=…` folds the scope's current memories (up to 300) into a Markdown profile (Who, Work and projects, People, Preferences and standing instructions, Plans, Recent events). It is cached with a fingerprint of those memories and rebuilt by the model only on the next read after one changes (`refresh=true` forces it). Delete-all drops the cached profile.
+- **Async add.** `POST …/memories` with `async: true` answers at once with `eventId` and status PENDING; `GET …/memories/events/{id}` reports SUCCEEDED with the usual results, or FAILED with the error. Only the event's owner can read it; finished events are kept 7 days.
+- **Default expiry per kind**, opt-in: `LLM_WIKI_MEMORY_TTL={"project_context": 180}` (days). Unset, nothing expires by default — hiding memories silently is worse than keeping them.
+- **Search budget and reranker.** `maxTokens` caps the returned text (≈4 characters per token; memories first, then messages, best first, the best item always kept). `rerank: true` reorders the best 40 memories with the configured reranker, blending its order into the scores (its top item gains up to 2×).
+
+Not done: running LongMemEval and BEAM (gap 11), and making manual edits a new version.
+
 ## 7. Measuring memory: LoCoMo
 
 `scripts/memory-benchmark/locomo.py` runs the public LoCoMo benchmark through the memory API:

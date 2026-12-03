@@ -22,6 +22,8 @@ export interface Memory {
   replacedBy?: number
   lastAccessedAt?: string
   accessCount?: number
+  /** Who and what it is about (lowercased names). */
+  entities?: string[]
   score?: number
 }
 
@@ -58,6 +60,27 @@ export interface MemorySearch {
 export interface AddResult {
   projectId: string
   results: MemoryEvent[]
+  /** Set for `async: true` adds: poll `client.event(eventId)`. */
+  eventId?: string
+  status: string
+}
+
+/** How an `async: true` add ended. */
+export interface MemoryEventStatus {
+  id: string
+  status: "PENDING" | "SUCCEEDED" | "FAILED" | string
+  results: MemoryEvent[]
+  error?: string
+  createdAt: string
+  finishedAt?: string
+}
+
+/** A person's memories folded into one Markdown profile. */
+export interface MemoryProfile {
+  content: string
+  memoryCount: number
+  builtAt: string
+  cached: boolean
 }
 
 export interface MemoryAnswer {
@@ -152,6 +175,8 @@ export interface AddInput extends ScopeInput {
   session_id?: string
   /** When it was said: unix seconds, an ISO date or time, or "8 May 2023". */
   timestamp?: number | string
+  /** Return at once with an event id; extraction runs on the server. */
+  async?: boolean
 }
 
 export interface SearchInput extends ScopeInput {
@@ -162,4 +187,9 @@ export interface SearchInput extends ScopeInput {
    * about the past), false = never, absent = only for questions about the past. */
   includeReplaced?: boolean
   include_replaced?: boolean
+  /** Cap on the text returned, in tokens: memories first, then messages. */
+  maxTokens?: number
+  max_tokens?: number
+  /** Reorder memories with the server's reranker, if configured. */
+  rerank?: boolean
 }

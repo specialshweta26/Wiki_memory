@@ -47,34 +47,12 @@ most likely answer, starting with \"Likely\", and a few words of why.\n\
 - Say you do not know only when nothing given relates to the question.\n\
 - Answer briefly: a few words or one sentence.";
 
-const QUESTION_WORDS: &[&str] = &[
-    "What", "When", "Where", "Who", "Whom", "Whose", "Which", "Why", "How", "Did", "Does", "Do", "Is", "Are", "Was",
-    "Were", "Has", "Have", "Had", "Would", "Could", "Should", "Can", "Will", "Might", "May", "I", "The", "A", "An",
-    "In", "On", "At", "For", "And", "Or", "But", "If", "After", "Before", "Since", "During", "January", "February",
-    "March", "April", "June", "July", "August", "September", "October", "November", "December", "Monday",
-    "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
-];
-
-/// Names in a question: capitalised words that are not question words,
-/// months or days, in order, without repeats ("Jon", "Gina").
-fn names(question: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’')) {
-        let word = word.trim_end_matches("'s").trim_end_matches("’s");
-        let capital = word.chars().next().is_some_and(|c| c.is_uppercase());
-        if capital && word.chars().count() > 1 && !QUESTION_WORDS.contains(&word) && !out.iter().any(|n| n == word) {
-            out.push(word.to_string());
-        }
-    }
-    out
-}
-
 /// The searches for a question: the question itself, and when it names
 /// several people or things, the question once per name with the other
 /// names left out.
 fn plan_queries(question: &str) -> Vec<String> {
     let mut queries = vec![question.trim().to_string()];
-    let names = names(question);
+    let names = memory::names(question);
     if names.len() >= 2 {
         for name in names.iter().take(MAX_QUERIES) {
             let mut q = question.to_string();
@@ -192,13 +170,13 @@ mod tests {
 
     #[test]
     fn splits_questions_that_name_several_people() {
-        assert_eq!(names("What did Jon and Gina both do after losing their jobs in March?"), vec!["Jon", "Gina"]);
+        assert_eq!(memory::names("What did Jon and Gina both do after losing their jobs in March?"), vec!["Jon", "Gina"]);
         let q = plan_queries("What did Jon and Gina both do after losing their jobs?");
         assert_eq!(q.len(), 3, "{q:?}");
         assert!(q[1].contains("Jon") && !q[1].contains("Gina"), "{q:?}");
         assert!(q[2].contains("Gina") && !q[2].contains("Jon"), "{q:?}");
         assert_eq!(plan_queries("Where did Oliver hide his bone?").len(), 1);
-        assert_eq!(names("When did Melanie's kids visit Paris?"), vec!["Melanie", "Paris"]);
+        assert_eq!(memory::names("When did Melanie's kids visit Paris?"), vec!["Melanie", "Paris"]);
     }
 
     #[test]
@@ -246,7 +224,7 @@ mod tests {
             confidence: 0.6, metadata: serde_json::Value::Null, created_at: "2026-12-03T00:00:00Z".into(),
             updated_at: "2026-12-03T00:00:00Z".into(), observed_at: Some(from.into()), valid_from: Some(from.into()),
             valid_to: to.map(str::to_string), expires_at: None, replaced_by: None, last_accessed_at: None,
-            access_count: 0, score: None,
+            access_count: 0, entities: vec![], score: None,
         };
         let prompt = evidence_prompt(
             "Where did she work before Globex?",

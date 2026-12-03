@@ -9,6 +9,8 @@ import type {
   Memory,
   MemoryAnswer,
   MemoryEvent,
+  MemoryEventStatus,
+  MemoryProfile,
   MemorySearch,
   PastMessage,
   ScopeInput,
@@ -80,8 +82,48 @@ export class MemoryClient {
     const sessionId = options.sessionId ?? options.session_id
     if (sessionId) body.sessionId = sessionId
     if (options.timestamp !== undefined && String(options.timestamp).trim()) body.timestamp = options.timestamp
+    if (options.async) body.async = true
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories"), { body })
-    return { projectId: text(payload, "projectId"), results: events(payload.results) }
+    return {
+      projectId: text(payload, "projectId"),
+      results: events(payload.results),
+      eventId: optionalText(payload, "eventId"),
+      status: text(payload, "status") || "SUCCEEDED",
+    }
+  }
+
+  /** How an `async: true` add ended: PENDING, SUCCEEDED (with results) or FAILED. */
+  async event(eventId: string, options: ScopeInput = {}): Promise<MemoryEventStatus> {
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/events/${encodeURIComponent(eventId)}`))
+    if (!isRecord(payload.event)) throw new LlmWikiError("memory event response is missing event")
+    const event = payload.event
+    return {
+      id: text(event, "id"),
+      status: text(event, "status"),
+      results: Array.isArray(event.results) ? events(event.results) : [],
+      error: optionalText(event, "error"),
+      createdAt: text(event, "createdAt"),
+      finishedAt: optionalText(event, "finishedAt"),
+    }
+  }
+
+  /** The scope's current memories folded into one profile; rebuilt only when they changed. */
+  async profile(options: ScopeInput & { refresh?: boolean } = {}): Promise<MemoryProfile> {
+    const scope = resolveScope(options, this.projectId)
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(scopeBody(scope))) params.set(key, value)
+    if (options.refresh) params.set("refresh", "true")
+    const query = params.toString()
+    const payload = await this.request("GET", `${projectPath(scope.projectId, "/memories/profile")}${query ? `?${query}` : ""}`)
+    if (!isRecord(payload.profile)) throw new LlmWikiError("memory profile response is missing profile")
+    const profile = payload.profile
+    return {
+      content: text(profile, "content"),
+      memoryCount: typeof profile.memoryCount === "number" ? profile.memoryCount : 0,
+      builtAt: text(profile, "builtAt"),
+      cached: profile.cached === true,
+    }
   }
 
   async search(query: string, options: SearchInput = {}): Promise<MemorySearch> {
@@ -93,6 +135,9 @@ export class MemoryClient {
     if (limit !== undefined) body.limit = limit
     const includeReplaced = options.includeReplaced ?? options.include_replaced
     if (includeReplaced !== undefined) body.includeReplaced = includeReplaced
+    const maxTokens = options.maxTokens ?? options.max_tokens
+    if (maxTokens !== undefined) body.maxTokens = maxTokens
+    if (options.rerank !== undefined) body.rerank = options.rerank
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories/search"), { body })
     return {
       projectId: text(payload, "projectId"),
@@ -300,6 +345,7 @@ function parseMemory(data: Record<string, unknown>): Memory {
     replacedBy: typeof data.replacedBy === "number" ? data.replacedBy : undefined,
     lastAccessedAt: optionalText(data, "lastAccessedAt"),
     accessCount: typeof data.accessCount === "number" ? data.accessCount : undefined,
+    entities: Array.isArray(data.entities) ? data.entities.filter((e): e is string => typeof e === "string") : undefined,
     score: typeof data.score === "number" ? data.score : undefined,
   }
 }

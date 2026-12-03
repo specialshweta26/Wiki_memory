@@ -69,6 +69,8 @@ class Memory:
     """When it became true. ``valid_to`` is set when it was replaced."""
     last_accessed_at: str | None = None
     access_count: int = 0
+    entities: list[str] = field(default_factory=list)
+    """Who and what it is about (lowercased names)."""
 
     @property
     def replaced(self) -> bool:
@@ -100,6 +102,7 @@ class Memory:
             valid_from=_optional_text(data, "validFrom"),
             last_accessed_at=_optional_text(data, "lastAccessedAt"),
             access_count=_optional_int(data, "accessCount") or 0,
+            entities=[str(e) for e in data.get("entities") or [] if isinstance(e, str)],
         )
 
 
@@ -171,6 +174,52 @@ class MemorySearch:
 class AddResult:
     project_id: str
     results: list[MemoryEvent]
+    event_id: str | None = None
+    """Set for ``async_=True`` adds: poll ``client.event(event_id)``."""
+    status: str = "SUCCEEDED"
+
+
+@dataclass
+class MemoryEventStatus:
+    """How an ``async_=True`` add ended: PENDING, SUCCEEDED or FAILED."""
+
+    id: str
+    status: str
+    results: list[MemoryEvent] = field(default_factory=list)
+    error: str | None = None
+    created_at: str = ""
+    finished_at: str | None = None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> MemoryEventStatus:
+        raw = data.get("results")
+        return cls(
+            id=_text(data, "id"),
+            status=_text(data, "status"),
+            results=[MemoryEvent.from_json(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else [],
+            error=_optional_text(data, "error"),
+            created_at=_text(data, "createdAt"),
+            finished_at=_optional_text(data, "finishedAt"),
+        )
+
+
+@dataclass
+class MemoryProfile:
+    """A person's memories folded into one Markdown profile."""
+
+    content: str
+    memory_count: int = 0
+    built_at: str = ""
+    cached: bool = False
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> MemoryProfile:
+        return cls(
+            content=_text(data, "content"),
+            memory_count=_optional_int(data, "memoryCount") or 0,
+            built_at=_text(data, "builtAt"),
+            cached=bool(data.get("cached")),
+        )
 
 
 @dataclass

@@ -145,6 +145,44 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((old.last_accessed_at, old.access_count), ("2026-12-03T00:00:00Z", 2))
         self.assertEqual(new.access_count, 0)
 
+    def test_async_add_event_profile_budget_and_entities(self):
+        script = Script(
+            [
+                (200, {"ok": True, "projectId": "p", "eventId": "evt_1", "status": "PENDING", "results": []}),
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "event": {
+                            "id": "evt_1",
+                            "status": "SUCCEEDED",
+                            "results": [{"id": 4, "memory": "Asha moved to Pune", "event": "ADD"}],
+                            "createdAt": "2026-12-03T00:00:00Z",
+                            "finishedAt": "2026-12-03T00:00:02Z",
+                        },
+                    },
+                ),
+                (200, {"ok": True, "profile": {"content": "**Who**\nAsha, analyst in Pune.", "memoryCount": 3, "builtAt": "2026-12-03T00:00:03Z", "cached": False}}),
+                (200, {"ok": True, "projectId": "p", "memories": [memory(entities=["asha", "pune"])], "messages": []}),
+            ]
+        )
+        client = MemoryClient(project_id="p", transport=script)
+        added = client.add([{"role": "user", "content": "I moved to Pune"}], user_id="asha", async_=True)
+        self.assertEqual((added.event_id, added.status), ("evt_1", "PENDING"))
+        self.assertTrue(json.loads(script.calls[0].body)["async"])
+        done = client.event("evt_1")
+        self.assertTrue(script.calls[1].url.endswith("/projects/p/memories/events/evt_1"), script.calls[1].url)
+        self.assertEqual((done.status, done.results[0].memory), ("SUCCEEDED", "Asha moved to Pune"))
+        profile = client.profile(user_id="asha", refresh=True)
+        self.assertIn("/memories/profile?", script.calls[2].url)
+        self.assertIn("userId=asha", script.calls[2].url)
+        self.assertIn("refresh=true", script.calls[2].url)
+        self.assertEqual((profile.memory_count, profile.cached), (3, False))
+        found = client.search("Where does Asha live?", user_id="asha", max_tokens=200, rerank=True)
+        body = json.loads(script.calls[3].body)
+        self.assertEqual((body["maxTokens"], body["rerank"]), (200, True))
+        self.assertEqual(found.memories[0].entities, ["asha", "pune"])
+
     def test_literal_add_omits_empty_scope(self):
         script = Script([(200, {"ok": True, "projectId": "p", "results": []})])
         client = MemoryClient(transport=script)

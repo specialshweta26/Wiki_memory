@@ -19,7 +19,7 @@
 //!   similar existing memories under small integer ids, so the model cannot
 //!   invent ids, and may only ADD or REPLACE.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,11 @@ const DECAY_MAX: f64 = 1.2;
 const DECAY_DAYS: f64 = 30.0;
 /// Kinds that stay true until replaced; recency never dampens them.
 const EVERGREEN_KINDS: &[&str] = &["preference", "procedure", "correction"];
+/// Corrections are what the person explicitly fixed: rank them a little higher.
+const CORRECTION_BOOST: f64 = 1.1;
+/// Memories sharing a name with new messages, added to the extractor's view
+/// beyond the most similar ones, so contradictions further away are seen.
+const ENTITY_CANDIDATES: i64 = 10;
 
 pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction", "event"];
 
@@ -97,6 +102,9 @@ ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS observed_at timestamptz;
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS valid_from timestamptz;
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS last_accessed_at timestamptz;
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS access_count integer NOT NULL DEFAULT 0;
+-- Who and what a memory is about (lowercased names), a third ranking signal.
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS entities text[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS llmwiki_memories_entities ON llmwiki_memories USING gin (entities);
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -166,6 +174,9 @@ pub struct Memory {
     pub last_accessed_at: Option<String>,
     #[serde(default)]
     pub access_count: i32,
+    /// Who and what it is about (lowercased names).
+    #[serde(default)]
+    pub entities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
 }
@@ -202,13 +213,15 @@ impl History {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct SearchOpts {
     /// Also match by keywords alone (off for the extractor's candidate list).
     keyword: bool,
     history: History,
     /// Record the access of returned memories (recency ranking).
     touch: bool,
+    /// Reorder the best candidates with the configured reranker, if any.
+    rerank: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -236,6 +249,9 @@ pub struct NewMemory {
     /// When it became true; default `observed_at`.
     #[serde(default)]
     pub valid_from: Option<String>,
+    /// Who and what it is about; the content's own names are always added.
+    #[serde(default)]
+    pub entities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -275,7 +291,7 @@ const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_
      to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(COALESCE(valid_from, observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), access_count, \
-     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8";
+     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities";
 
 /// Column of SELECT_COLUMNS holding days since the memory was last used.
 const IDLE_DAYS_COLUMN: usize = 20;
@@ -302,8 +318,61 @@ fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
         valid_from: row.get(17),
         last_accessed_at: row.get(18),
         access_count: row.get(19),
+        entities: row.get(21),
         score: None,
     }
+}
+
+// ── Entities ────────────────────────────────────────────────────────────
+
+const QUESTION_WORDS: &[&str] = &[
+    "What", "When", "Where", "Who", "Whom", "Whose", "Which", "Why", "How", "Did", "Does", "Do", "Is", "Are", "Was",
+    "Were", "Has", "Have", "Had", "Would", "Could", "Should", "Can", "Will", "Might", "May", "I", "The", "A", "An",
+    "In", "On", "At", "For", "And", "Or", "But", "If", "After", "Before", "Since", "During", "January", "February",
+    "March", "April", "June", "July", "August", "September", "October", "November", "December", "Monday",
+    "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
+
+/// Names in a question: capitalised words that are not question words,
+/// months or days, in order, without repeats ("Jon", "Gina").
+pub fn names(question: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’')) {
+        let word = word.trim_end_matches("'s").trim_end_matches("’s");
+        let capital = word.chars().next().is_some_and(|c| c.is_uppercase());
+        if capital && word.chars().count() > 1 && !QUESTION_WORDS.contains(&word) && !out.iter().any(|n| n == word) {
+            out.push(word.to_string());
+        }
+    }
+    out
+}
+
+/// Entity keys of a text for matching: its names, lowercased, without the
+/// placeholder speakers "User" and "Assistant".
+pub fn entity_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for name in names(text) {
+        let key = name.to_lowercase();
+        if key != "user" && key != "assistant" && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Merge entity lists (extractor's and the text's own), lowercased, at most 12.
+fn merge_entities(lists: &[&[String]]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for list in lists {
+        for entity in *list {
+            let key = entity.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if !key.is_empty() && key.chars().count() <= 80 && key != "user" && key != "assistant" && !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+    out.truncate(12);
+    out
 }
 
 // ── Time ────────────────────────────────────────────────────────────────
@@ -423,6 +492,30 @@ fn parse_expiry(value: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(if date_only { format!("{value}T23:59:59Z") } else { value.to_string() }))
 }
 
+/// Default lifetime per kind, opt-in: `LLM_WIKI_MEMORY_TTL={"project_context": 180, "event": 365}`
+/// (days). Kinds not listed, and every kind when unset, never expire by default.
+fn memory_ttl_days() -> &'static HashMap<String, i64> {
+    static TTL: std::sync::OnceLock<HashMap<String, i64>> = std::sync::OnceLock::new();
+    TTL.get_or_init(|| parse_ttl(std::env::var("LLM_WIKI_MEMORY_TTL").ok().as_deref()))
+}
+
+fn parse_ttl(raw: Option<&str>) -> HashMap<String, i64> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else { return HashMap::new() };
+    match serde_json::from_str::<HashMap<String, i64>>(raw) {
+        Ok(map) => map.into_iter().filter(|(kind, days)| KINDS.contains(&kind.as_str()) && *days > 0).collect(),
+        Err(err) => {
+            eprintln!("[Memory] LLM_WIKI_MEMORY_TTL ignored: {err}");
+            HashMap::new()
+        }
+    }
+}
+
+/// When a new memory of `kind` expires by default (RFC 3339), if configured.
+fn default_expiry(kind: &str) -> Option<String> {
+    let days = *memory_ttl_days().get(kind)?;
+    Some(rfc3339(Utc::now() + chrono::Duration::days(days)))
+}
+
 async fn record(client: &Client, key: &str, memory_id: i64, event: &str, old: Option<&str>, new: Option<&str>, actor: &str) -> Result<(), String> {
     client
         .execute(
@@ -475,11 +568,17 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let confidence: f32 = if origin == "user_stated" { 0.9 } else { 0.6 };
     let observed_at = input.observed_at.as_deref().and_then(parse_when).map(rfc3339);
     let valid_from = input.valid_from.as_deref().and_then(parse_when).map(rfc3339).or_else(|| observed_at.clone());
+    let entities = merge_entities(&[&input.entities, &entity_keys(&content)]);
+    let expires_at = expires_at.or_else(|| default_expiry(&kind));
     let vector = embed_one(&content, embedding).await;
 
     if let Some(existing) = find_duplicate(client, key, &input.scope, &content, vector.as_ref()).await? {
         client
-            .execute("UPDATE llmwiki_memories SET updated_at = now() WHERE id = $1", &[&existing.0])
+            .execute(
+                "UPDATE llmwiki_memories SET updated_at = now(), \
+                 entities = ARRAY(SELECT DISTINCT e FROM unnest(entities || $2::text[]) AS e) WHERE id = $1",
+                &[&existing.0, &entities],
+            )
             .await
             .map_err(|err| db("memory refresh", err))?;
         record(client, key, existing.0, "CONFIRM", None, None, origin).await?;
@@ -494,9 +593,9 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
-             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now())) RETURNING id",
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -515,6 +614,7 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
                 &expires_at,
                 &observed_at,
                 &valid_from,
+                &entities,
             ],
         )
         .await
@@ -604,9 +704,10 @@ const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the convers
 - Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
 - kind is one of: fact, preference, procedure, project_context, correction, event.\n\
 - date: when the event happened or the fact became true, as YYYY-MM-DD, when the conversation tells you (resolved as above). Omit it otherwise.\n\
-- If a new memory contradicts or updates an existing one, set \"replaces\" to that existing memory's number.\n\
+- entities: the people, places, organisations and things the memory is about, as named (\"Caroline\", \"Acme\", \"Boston marathon\").\n\
+- Set \"replaces\" to an existing memory's number only when the new memory makes it no longer true (a changed job, home, plan, relationship or preference). A new fact about the same people that leaves the old one true is a separate memory without \"replaces\".\n\
 - If nothing is worth remembering, return {\"memories\": []}.\n\
-Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"date\": \"2023-05-07\", \"replaces\": 2}]}";
+Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"date\": \"2023-05-07\", \"entities\": [\"Caroline\"], \"replaces\": 2}]}";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 struct Extracted {
@@ -618,6 +719,9 @@ struct Extracted {
     /// When it happened or became true (YYYY-MM-DD); unreadable dates are dropped.
     #[serde(default)]
     date: Option<String>,
+    /// Who and what it is about.
+    #[serde(default)]
+    entities: Vec<String>,
 }
 
 fn extraction_prompt(messages: &[ChatMessage], existing: &[(i64, String)]) -> String {
@@ -694,9 +798,16 @@ pub async fn add_from_messages_at(
     ensure_schema(&client).await?;
     let key = project_key(project_path);
     let joined = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
-    let opts = SearchOpts { keyword: false, history: History::Current, touch: false };
+    let opts = SearchOpts { keyword: false, history: History::Current, touch: false, ..Default::default() };
     let similar = search_with_client(&client, &key, &joined, scope, 10, embedding, opts).await?;
-    let existing: Vec<(i64, String)> = similar.into_iter().map(|m| (m.id, m.content)).collect();
+    let mut existing: Vec<(i64, String)> = similar.into_iter().map(|m| (m.id, m.content)).collect();
+    // Also what is known about the people and things named, so a
+    // contradiction with a less similar memory is still seen.
+    for (id, content) in entity_memories(&client, &key, scope, &entity_keys(&joined), ENTITY_CANDIDATES).await? {
+        if !existing.iter().any(|(e, _)| *e == id) {
+            existing.push((id, content));
+        }
+    }
     let llm_client = LlmClient::new(llm.clone())?;
     let raw = llm_client.generate_text(EXTRACTION_SYSTEM, &extraction_prompt(messages, &existing), &[]).await?;
     let extracted = parse_extracted(&raw, existing.len())?;
@@ -720,6 +831,7 @@ pub async fn add_from_messages_at(
                 session_id: session_id.to_string(),
                 observed_at: observed.clone(),
                 valid_from: item.date,
+                entities: item.entities,
                 ..Default::default()
             },
             embedding,
@@ -765,9 +877,22 @@ pub async fn search_memories_with(
     embedding: Option<&SearchEmbeddingConfig>,
     history: History,
 ) -> Result<Vec<Memory>, String> {
+    search_memories_opts(project_path, query, scope, limit, embedding, history, false).await
+}
+
+/// `search_memories_with`, optionally reordered by the configured reranker.
+pub async fn search_memories_opts(
+    project_path: &str,
+    query: &str,
+    scope: &MemoryScope,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    history: History,
+    rerank: bool,
+) -> Result<Vec<Memory>, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    let opts = SearchOpts { keyword: true, history, touch: true };
+    let opts = SearchOpts { keyword: true, history, touch: true, rerank };
     search_with_client(&client, &project_key(project_path), query, scope, limit, embedding, opts).await
 }
 
@@ -832,6 +957,26 @@ async fn search_with_client(
             }
         }
     }
+    // Third signal: memories about the people and things the query names.
+    let names = entity_keys(query);
+    if !names.is_empty() {
+        let n = params.len();
+        let sql = format!(
+            "SELECT id FROM llmwiki_memories WHERE {base} AND entities && ${n2}::text[] \
+             ORDER BY cardinality(ARRAY(SELECT unnest(entities) INTERSECT SELECT unnest(${n2}::text[]))) DESC, updated_at DESC \
+             LIMIT {CANDIDATES}",
+            n2 = n + 2
+        );
+        let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+        for p in &params {
+            refs.push(p);
+        }
+        refs.push(&names);
+        let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("memory entity search", err))?;
+        for (rank, row) in rows.iter().enumerate() {
+            *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
     if fused.is_empty() {
         return Ok(Vec::new());
     }
@@ -848,11 +993,14 @@ async fn search_with_client(
             let mut memory = row_to_memory(row);
             let relevance = fused.get(&memory.id).copied().unwrap_or(0.0);
             let idle_days: f64 = row.get(IDLE_DAYS_COLUMN);
-            memory.score = Some(final_score(relevance, &memory.kind, idle_days, memory.is_replaced(), past));
+            memory.score = Some(final_score(relevance, &memory.kind, memory.confidence, idle_days, memory.is_replaced(), past));
             memory
         })
         .collect();
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    if opts.rerank {
+        rerank_memories(query, &mut out).await;
+    }
     out.truncate(limit as usize);
     if opts.touch && !out.is_empty() {
         let used: Vec<i64> = out.iter().map(|m| m.id).collect();
@@ -870,11 +1018,67 @@ async fn search_with_client(
     Ok(out)
 }
 
-/// Ranking score: relevance (RRF) × recency factor, × REPLACED_WEIGHT for a
+/// Ranking score: relevance (RRF) × recency × trust, × REPLACED_WEIGHT for a
 /// replaced memory unless the question asks about the past.
-fn final_score(relevance: f64, kind: &str, idle_days: f64, replaced: bool, past: bool) -> f64 {
+fn final_score(relevance: f64, kind: &str, confidence: f32, idle_days: f64, replaced: bool, past: bool) -> f64 {
     let weight = if replaced && !past { REPLACED_WEIGHT } else { 1.0 };
-    relevance * recency_factor(kind, idle_days) * weight
+    relevance * recency_factor(kind, idle_days) * trust_factor(kind, confidence) * weight
+}
+
+/// Stated memories (confidence 0.9) rank a little above inferred ones (0.6):
+/// 1.08× and 1.02×. Corrections, which the person made on purpose, ×1.1 more.
+fn trust_factor(kind: &str, confidence: f32) -> f64 {
+    let base = 0.9 + 0.2 * f64::from(confidence.clamp(0.0, 1.0));
+    if kind == "correction" { base * CORRECTION_BOOST } else { base }
+}
+
+/// Reorder the best candidates with the configured reranker (a cross-encoder
+/// reads query and memory together). Scores are blended, not replaced: the
+/// reranker's top item gains up to 2×, so the order follows it while scores
+/// stay comparable. No reranker, or an error, leaves the order unchanged.
+async fn rerank_memories(query: &str, memories: &mut Vec<Memory>) {
+    let Some(cfg) = crate::commands::source_index::active_config().and_then(|c| c.reranker).filter(|r| r.usable()) else {
+        return;
+    };
+    let take = memories.len().min(crate::commands::rerank::RERANK_CANDIDATES);
+    if take < 2 {
+        return;
+    }
+    let documents: Vec<String> = memories[..take].iter().map(|m| m.content.clone()).collect();
+    match crate::commands::rerank::rerank(&cfg, query, &documents).await {
+        Ok(order) => {
+            for (rank, index) in order.iter().enumerate() {
+                if let Some(memory) = memories.get_mut(*index) {
+                    let boost = 1.0 + (take - rank.min(take)) as f64 / take as f64;
+                    memory.score = memory.score.map(|s| s * boost);
+                }
+            }
+            memories.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        Err(err) => eprintln!("[Memory] rerank skipped: {err}"),
+    }
+}
+
+/// Current memories in scope about any of `names`, newest first.
+async fn entity_memories(client: &Client, key: &str, scope: &MemoryScope, names: &[String], limit: i64) -> Result<Vec<(i64, String)>, String> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = names.to_vec();
+    let mut params: Vec<String> = Vec::new();
+    let filter = scope_filter(scope, 2, &mut params);
+    let n2 = params.len() + 2;
+    let sql = format!(
+        "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL \
+         AND (expires_at IS NULL OR expires_at > now()){filter} AND entities && ${n2}::text[] ORDER BY updated_at DESC LIMIT {limit}"
+    );
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in &params {
+        refs.push(p);
+    }
+    refs.push(&names);
+    let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("memory entity lookup", err))?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// Memories in scope, newest first. `include_closed` adds replaced ones.
@@ -973,6 +1177,7 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
 /// Delete every memory in scope (all of the project when the scope is empty).
 pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, String> {
     crate::commands::conversation::delete_all(project_path, scope).await?;
+    crate::commands::memory_profile::delete_profiles(project_path, scope).await?;
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
@@ -1081,7 +1286,7 @@ pub async fn context_memories(
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
-    let opts = SearchOpts { keyword: true, history: History::Auto, touch: true };
+    let opts = SearchOpts { keyword: true, history: History::Auto, touch: true, rerank: false };
     let mut out = search_with_client(&client, &key, query, scope, CONTEXT_MEMORIES, embedding, opts).await?;
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
@@ -1293,18 +1498,18 @@ mod tests {
             assert!(recency_factor(kind, 3650.0) >= 1.0, "{kind} is never dampened");
         }
         // A strong old match still beats a weak fresh one.
-        let strong_idle = final_score(1.0 / 61.0, "fact", 365.0, false, false);
-        let weak_fresh = final_score(1.0 / 70.0, "fact", 0.0, false, false);
+        let strong_idle = final_score(1.0 / 61.0, "fact", 0.9, 365.0, false, false);
+        let weak_fresh = final_score(1.0 / 70.0, "fact", 0.9, 0.0, false, false);
         assert!(weak_fresh > strong_idle * 0.9, "recency matters…");
-        assert!(final_score(1.0 / 61.0, "fact", 365.0, false, false) > final_score(1.0 / 120.0, "fact", 0.0, false, false), "…but relevance leads");
+        assert!(final_score(1.0 / 61.0, "fact", 0.9, 365.0, false, false) > final_score(1.0 / 120.0, "fact", 0.9, 0.0, false, false), "…but relevance leads");
     }
 
     #[test]
     fn replaced_memories_rank_lower_unless_the_past_is_asked() {
-        let current = final_score(0.02, "fact", 1.0, false, false);
-        let replaced = final_score(0.02, "fact", 1.0, true, false);
+        let current = final_score(0.02, "fact", 0.9, 1.0, false, false);
+        let replaced = final_score(0.02, "fact", 0.9, 1.0, true, false);
         assert!((replaced / current - REPLACED_WEIGHT).abs() < 1e-9);
-        assert_eq!(final_score(0.02, "fact", 1.0, true, true), current, "full weight for past questions");
+        assert_eq!(final_score(0.02, "fact", 0.9, 1.0, true, true), current, "full weight for past questions");
         assert!(asks_about_past("Where did Caroline live before she moved?"));
         assert!(asks_about_past("What did she use to eat for breakfast?") || asks_about_past("What did she used to eat?"));
         assert!(asks_about_past("Which team was he on in 2022?"));
@@ -1319,12 +1524,43 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.9, metadata: Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
-            replaced_by: None, last_accessed_at: None, access_count: 0, score: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], score: None,
         };
         assert_eq!(replaced_note(&m), "");
         m.valid_to = Some("2024-03-01T00:00:00Z".into());
         assert_eq!(replaced_note(&m), " (no longer current since 1 March 2024)");
         assert!(memory_prompt_block(&[m]).unwrap().contains("User works at Acme (no longer current since 1 March 2024)"));
+    }
+
+    #[test]
+    fn entities_come_from_names_and_the_extractor() {
+        assert_eq!(entity_keys("User met Priya Nair at Acme in Boston last May"), vec!["priya", "nair", "acme", "boston"]);
+        assert_eq!(entity_keys("[8 May 2023] Caroline: I went to the LGBTQ support group"), vec!["caroline", "lgbtq"]);
+        assert!(entity_keys("where does the user work?").is_empty());
+        let merged = merge_entities(&[&["Caroline".to_string(), "Boston  Marathon".to_string()], &["caroline".to_string(), "User".to_string()]]);
+        assert_eq!(merged, vec!["caroline", "boston marathon"], "lowercased, deduplicated, placeholders dropped");
+        let raw = r#"{"memories":[{"text":"Caroline joined Globex","entities":["Caroline","Globex"]}]}"#;
+        assert_eq!(parse_extracted(raw, 0).unwrap()[0].entities, vec!["Caroline", "Globex"]);
+    }
+
+    #[test]
+    fn trust_weights_stated_over_inferred_and_boosts_corrections() {
+        let stated = trust_factor("fact", 0.9);
+        let inferred = trust_factor("fact", 0.6);
+        assert!((stated - 1.08).abs() < 1e-6 && (inferred - 1.02).abs() < 1e-6, "{stated} {inferred}");
+        assert!((trust_factor("correction", 0.9) / stated - CORRECTION_BOOST).abs() < 1e-9);
+        assert!(trust_factor("fact", 7.0) <= 1.1 + 1e-9, "confidence is clamped");
+        assert!(final_score(0.02, "fact", 0.9, 1.0, false, false) > final_score(0.02, "fact", 0.6, 1.0, false, false));
+    }
+
+    #[test]
+    fn default_expiry_is_opt_in_per_kind() {
+        assert!(parse_ttl(None).is_empty(), "nothing expires unless configured");
+        let ttl = parse_ttl(Some(r#"{"project_context": 180, "event": 0, "nonsense": 9}"#));
+        assert_eq!(ttl.get("project_context"), Some(&180));
+        assert!(!ttl.contains_key("event"), "zero days means never");
+        assert!(!ttl.contains_key("nonsense"), "unknown kinds are ignored");
+        assert!(parse_ttl(Some("not json")).is_empty());
     }
 
     #[test]
@@ -1424,6 +1660,43 @@ mod tests {
         assert!(found_old.is_replaced());
         let all_q = search_memories_with(&project, "user work Acme Globex", &asha, 10, Some(&embedding), History::All).await.unwrap();
         assert!(ids(&all_q).contains(&job.id) && ids(&all_q).contains(&new_job.id));
+
+        // Entities: stored from the content and the caller, used to find memories by name.
+        let met = add_memory(
+            &project,
+            NewMemory { entities: vec!["Priya Nair".into()], ..add("User met Priya at the robotics fair", &asha, "event") },
+            Some(&embedding),
+        )
+        .await
+        .unwrap();
+        let stored = get_memory(&project, met.id).await.unwrap().unwrap();
+        assert!(stored.entities.contains(&"priya nair".to_string()) && stored.entities.contains(&"priya".to_string()), "{:?}", stored.entities);
+        let by_name = entity_memories(&client, &key, &asha, &["priya".to_string()], 10).await.unwrap();
+        assert_eq!(by_name.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![met.id]);
+        assert!(entity_memories(&client, &key, &ravi, &["priya".to_string()], 10).await.unwrap().is_empty(), "scoped");
+        let found = search_memories(&project, "What do I know about Priya?", &asha, 5, Some(&embedding)).await.unwrap();
+        assert_eq!(found.first().map(|m| m.id), Some(met.id));
+
+        // Profile: empty without memories, needs an LLM to build, cached afterwards.
+        let nobody = MemoryScope { user_id: "nobody".into(), ..Default::default() };
+        let empty = crate::commands::memory_profile::profile(&project, &nobody, None, false).await.unwrap();
+        assert_eq!((empty.content.as_str(), empty.memory_count), ("", 0));
+        let needs_llm = crate::commands::memory_profile::profile(&project, &asha, None, false).await.unwrap_err();
+        assert!(needs_llm.contains("Configure an LLM"), "{needs_llm}");
+
+        // Async events: only their owner sees them.
+        let event = crate::commands::memory_events::create(&project, "asha").await.unwrap();
+        let pending = crate::commands::memory_events::get(&project, &event, "asha").await.unwrap().unwrap();
+        assert_eq!(pending.status, "PENDING");
+        assert!(crate::commands::memory_events::get(&project, &event, "ravi").await.unwrap().is_none());
+        let outcome: Result<Vec<MemoryEvent>, String> = Ok(vec![MemoryEvent { id: 1, memory: "m".into(), event: "ADD".into(), previous: None }]);
+        crate::commands::memory_events::finish(&event, &outcome).await.unwrap();
+        let done = crate::commands::memory_events::get(&project, &event, "asha").await.unwrap().unwrap();
+        assert_eq!(done.status, "SUCCEEDED");
+        assert_eq!(done.results[0]["event"], "ADD");
+        crate::commands::memory_events::finish(&event, &Err("model timed out".into())).await.unwrap();
+        let failed = crate::commands::memory_events::get(&project, &event, "asha").await.unwrap().unwrap();
+        assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("FAILED", Some("model timed out")));
 
         // Recency: what a search returns is stamped as used.
         let used = get_memory(&project, new_job.id).await.unwrap().unwrap();

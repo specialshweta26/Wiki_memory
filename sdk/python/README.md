@@ -129,6 +129,10 @@ client.add([{"role": "user", "content": "I prefer page numbers."}], user_id="ash
 client.add([{"role": "user", "content": "I moved to Pune."}], user_id="asha", timestamp=1683554160)  # when it was said
 client.search("citations", user_id="asha", top_k=5)
 client.search("Where did Asha live before?", user_id="asha", include_replaced=True)  # replaced memories too
+client.search("trip plans", user_id="asha", max_tokens=500, rerank=True)  # token budget, server reranker
+added = client.add([{"role": "user", "content": "I start at Globex on Monday."}], user_id="asha", async_=True)
+client.event(added.event_id).status  # PENDING, then SUCCEEDED with results
+client.profile(user_id="asha").content  # Markdown profile, rebuilt only when memories change
 client.answer("How do they want citations?", user_id="asha")  # needs a chat model on the project
 client.search_sources("Nile")
 client.search_wiki("Nile")

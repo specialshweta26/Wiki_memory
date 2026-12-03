@@ -16,6 +16,8 @@ export type {
   Memory,
   MemoryAnswer,
   MemoryEvent,
+  MemoryEventStatus,
+  MemoryProfile,
   MemorySearch,
   PastMessage,
   ScopeInput,

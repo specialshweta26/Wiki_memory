@@ -460,6 +460,8 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Delete, ["projects", project_id, "memories"]) => handle_memory_delete_all(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "search"]) => handle_memory_search(host, project_id, body),
         (&Method::Post, ["projects", project_id, "memories", "answer"]) => handle_memory_answer(host, project_id, body),
+        (&Method::Get, ["projects", project_id, "memories", "profile"]) => handle_memory_profile(host, project_id, query),
+        (&Method::Get, ["projects", project_id, "memories", "events", event_id]) => handle_memory_event(host, project_id, event_id),
         (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
             handle_memory_update(host, project_id, memory_id, body)
@@ -3301,6 +3303,15 @@ fn handle_tenant_request(
                     return err(400, "No LLM is configured for memory extraction; send infer: false");
                 };
                 let observed = req.observed();
+                if req.run_async {
+                    return match start_async_add(
+                        home.clone(), identity.user.id.clone(), req.messages.clone(), req.scope.clone(),
+                        req.session_id.clone(), observed, llm, embedding.clone(),
+                    ) {
+                        Ok(event_id) => ok(json!({ "ok": true, "eventId": event_id, "status": "PENDING", "results": [] })),
+                        Err(e) => err(500, e),
+                    };
+                }
                 tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
                     &home, &req.messages, &req.scope, &req.session_id, observed.as_deref(), &llm, embedding.as_ref(),
                 ))
@@ -3348,11 +3359,31 @@ fn handle_tenant_request(
                 Err(e) => return err(400, format!("Invalid JSON: {e}")),
             };
             let scope = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..req.scope };
-            match tauri::async_runtime::block_on(commands::memory::search_memories_with(
+            match tauri::async_runtime::block_on(commands::memory::search_memories_opts(
                 &home, &req.query, &scope, req.limit.unwrap_or(10), embedding.as_ref(),
-                commands::memory::History::from_flag(req.include_replaced),
+                commands::memory::History::from_flag(req.include_replaced), req.rerank.unwrap_or(false),
             )) {
-                Ok(memories) => ok(json!({ "ok": true, "memories": memories })),
+                Ok(memories) => {
+                    let (memories, _) = fit_budget(memories, req.max_tokens.map(|t| t.saturating_mul(4)), true, |m| m.content.chars().count());
+                    ok(json!({ "ok": true, "memories": memories }))
+                }
+                Err(e) => err(500, e),
+            }
+        }
+        (&Method::Get, ["memories", "profile"]) => {
+            let scope = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..memory_scope_from_query(query) };
+            let refresh = parse_query(query).get("refresh").is_some_and(|v| v == "1" || v == "true");
+            let llm = tenant_llm_config(app);
+            match tauri::async_runtime::block_on(commands::memory_profile::profile(&home, &scope, llm.as_ref(), refresh)) {
+                Ok(profile) => ok(json!({ "ok": true, "profile": profile })),
+                Err(e) if e.contains("Configure an LLM") => err(400, e),
+                Err(e) => err(500, e),
+            }
+        }
+        (&Method::Get, ["memories", "events", event_id]) => {
+            match tauri::async_runtime::block_on(commands::memory_events::get(&home, event_id, &identity.user.id)) {
+                Ok(Some(event)) => ok(json!({ "ok": true, "event": event })),
+                Ok(None) => err(404, format!("Unknown event: {event_id}")),
                 Err(e) => err(500, e),
             }
         }
@@ -3545,6 +3576,10 @@ struct MemoryAddRequest {
     timestamp: Option<Value>,
     #[serde(default)]
     observed_at: Option<String>,
+    /// Extract in the background: answer at once with an event id
+    /// (`GET …/memories/events/{id}` reports the outcome).
+    #[serde(default, rename = "async")]
+    run_async: bool,
 }
 
 impl MemoryAddRequest {
@@ -3574,6 +3609,15 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
             return err(400, "Configure an LLM to extract memories from messages, or send infer: false");
         };
         let observed = req.observed();
+        if req.run_async {
+            let owner = host.memory_scope(Default::default()).user_id;
+            return match start_async_add(
+                project.path.clone(), owner, req.messages.clone(), req.scope.clone(), req.session_id.clone(), observed, llm, embedding,
+            ) {
+                Ok(event_id) => ok(json!({ "ok": true, "projectId": project.id, "eventId": event_id, "status": "PENDING", "results": [] })),
+                Err(e) => err(500, e),
+            };
+        }
         tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
             &project.path,
             &req.messages,
@@ -3634,6 +3678,56 @@ struct MemorySearchRequest {
     /// asks about the past), false = never, absent = only for past questions.
     #[serde(default)]
     include_replaced: Option<bool>,
+    /// Cap on the text returned, in tokens (about 4 characters each):
+    /// memories first, then messages, best first.
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    /// Reorder memories with the configured reranker.
+    #[serde(default)]
+    rerank: Option<bool>,
+}
+
+/// Keep items, best first, while their text fits `max_tokens` (≈4 chars per
+/// token). With `keep_first`, the best item is kept even when it alone is
+/// over budget (so a search never comes back empty). Returns what is kept
+/// and the characters left for the next list.
+fn fit_budget<T>(items: Vec<T>, budget_chars: Option<usize>, keep_first: bool, text: impl Fn(&T) -> usize) -> (Vec<T>, Option<usize>) {
+    let Some(mut left) = budget_chars else { return (items, None) };
+    let mut kept = Vec::new();
+    for item in items {
+        let size = text(&item);
+        if size > left && !(keep_first && kept.is_empty()) {
+            break;
+        }
+        left = left.saturating_sub(size);
+        kept.push(item);
+    }
+    (kept, Some(left))
+}
+
+/// Start a background add; the response carries the event id.
+fn start_async_add(
+    project_path: String,
+    owner: String,
+    messages: Vec<commands::memory::ChatMessage>,
+    scope: commands::memory::MemoryScope,
+    session_id: String,
+    observed: Option<String>,
+    llm: agent::provider::LlmConfig,
+    embedding: Option<commands::search::SearchEmbeddingConfig>,
+) -> Result<String, String> {
+    let event_id = tauri::async_runtime::block_on(commands::memory_events::create(&project_path, &owner))?;
+    let id = event_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = commands::memory::add_from_messages_at(
+            &project_path, &messages, &scope, &session_id, observed.as_deref(), &llm, embedding.as_ref(),
+        )
+        .await;
+        if let Err(err) = commands::memory_events::finish(&id, &result).await {
+            eprintln!("[Memory] recording event {id} failed: {err}");
+        }
+    });
+    Ok(event_id)
 }
 
 fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
@@ -3654,24 +3748,57 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     // Memories (the gist) and the messages as written (the details).
     let (memories, messages) = tauri::async_runtime::block_on(async {
         tokio::join!(
-            commands::memory::search_memories_with(
+            commands::memory::search_memories_opts(
                 &project.path,
                 &req.query,
                 &req.scope,
                 limit,
                 embedding.as_ref(),
                 commands::memory::History::from_flag(req.include_replaced),
+                req.rerank.unwrap_or(false),
             ),
             commands::conversation::search(&project.path, &req.query, &req.scope, limit, embedding.as_ref(), None)
         )
     });
     match memories {
-        Ok(memories) => ok(json!({
-            "ok": true,
-            "projectId": project.id,
-            "memories": memories,
-            "messages": messages.unwrap_or_default(),
-        })),
+        Ok(memories) => {
+            let budget = req.max_tokens.map(|t| t.saturating_mul(4));
+            let (memories, left) = fit_budget(memories, budget, true, |m| m.content.chars().count());
+            // The "never empty" rule counts once across both lists.
+            let (messages, _) = fit_budget(messages.unwrap_or_default(), left, memories.is_empty(), |m| m.content.chars().count());
+            ok(json!({ "ok": true, "projectId": project.id, "memories": memories, "messages": messages }))
+        }
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/memories/profile?userId=&agentId=&runId=&refresh=true`: the scope's
+/// memories folded into one profile, rebuilt only when they changed.
+fn handle_memory_profile(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let scope = host.memory_scope(memory_scope_from_query(query));
+    let refresh = parse_query(query).get("refresh").is_some_and(|v| v == "1" || v == "true");
+    let llm = host.runtime_config(Some(&project.id)).llm;
+    match tauri::async_runtime::block_on(commands::memory_profile::profile(&project.path, &scope, llm.as_ref(), refresh)) {
+        Ok(profile) => ok(json!({ "ok": true, "projectId": project.id, "profile": profile })),
+        Err(e) if e.contains("Configure an LLM") => err(400, e),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/memories/events/{id}`: how an `async` add ended.
+fn handle_memory_event(host: &dyn ApiHost, project_id: &str, event_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let owner = host.memory_scope(Default::default()).user_id;
+    match tauri::async_runtime::block_on(commands::memory_events::get(&project.path, event_id, &owner)) {
+        Ok(Some(event)) => ok(json!({ "ok": true, "projectId": project.id, "event": event })),
+        Ok(None) => err(404, format!("Unknown event: {event_id}")),
         Err(e) => err(500, e),
     }
 }
@@ -4014,6 +4141,24 @@ fn load_source_watch_config(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn memory_search_budget_keeps_best_items_that_fit() {
+        let items = vec!["a".repeat(30), "b".repeat(50), "c".repeat(10)];
+        let (kept, left) = fit_budget(items.clone(), Some(85), true, |s| s.len());
+        assert_eq!(kept.len(), 2, "stops at the first item that does not fit, keeping order");
+        assert_eq!(left, Some(5));
+        let (none_left, _) = fit_budget(items.clone(), Some(0), true, |s| s.len());
+        assert_eq!(none_left.len(), 1, "the best item is returned when nothing else was");
+        let (second_list, _) = fit_budget(items.clone(), Some(5), false, |s| s.len());
+        assert!(second_list.is_empty(), "a later list never goes over the budget");
+        assert_eq!(fit_budget(items, None, true, |s| s.len()).0.len(), 3, "no budget, no cut");
+        let req: MemoryAddRequest = serde_json::from_str(r#"{"messages":[],"async":true,"timestamp":1683554160}"#).unwrap();
+        assert!(req.run_async);
+        assert_eq!(req.observed().as_deref(), Some("1683554160"));
+        let search: MemorySearchRequest = serde_json::from_str(r#"{"query":"q","maxTokens":200,"rerank":true}"#).unwrap();
+        assert_eq!((search.max_tokens, search.rerank), (Some(200), Some(true)));
+    }
 
     fn test_project_dir() -> PathBuf {
         // Per-process atomic sequence appended to the timestamp so two

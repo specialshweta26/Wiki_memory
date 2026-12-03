@@ -119,6 +119,40 @@ test("timestamp, replaced memories and event time", async () => {
   assert.equal(now.validTo, undefined)
 })
 
+test("async add, event, profile, budget, rerank and entities", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, projectId: "p", eventId: "evt_1", status: "PENDING", results: [] } },
+    {
+      status: 200,
+      body: {
+        ok: true,
+        event: {
+          id: "evt_1",
+          status: "SUCCEEDED",
+          results: [{ id: 4, memory: "Asha moved to Pune", event: "ADD" }],
+          createdAt: "2026-12-03T00:00:00Z",
+          finishedAt: "2026-12-03T00:00:02Z",
+        },
+      },
+    },
+    { status: 200, body: { ok: true, profile: { content: "**Who**\nAsha", memoryCount: 3, builtAt: "2026-12-03T00:00:03Z", cached: true } } },
+    { status: 200, body: { ok: true, projectId: "p", memories: [{ ...memory(), entities: ["asha", "pune"] }], messages: [] } },
+  ])
+  const client = new MemoryClient({ projectId: "p", fetch: transport.fetchImpl })
+  const added = await client.add({ messages: [{ role: "user", content: "I moved to Pune" }], userId: "asha", async: true })
+  assert.deepEqual([added.eventId, added.status], ["evt_1", "PENDING"])
+  assert.equal(bodyOf(transport.calls[0]).async, true)
+  const done = await client.event("evt_1")
+  assert.ok(transport.calls[1].url.endsWith("/projects/p/memories/events/evt_1"), transport.calls[1].url)
+  assert.deepEqual([done.status, done.results[0].memory], ["SUCCEEDED", "Asha moved to Pune"])
+  const profile = await client.profile({ userId: "asha", refresh: true })
+  assert.ok(transport.calls[2].url.includes("/memories/profile?userId=asha&refresh=true"), transport.calls[2].url)
+  assert.deepEqual([profile.memoryCount, profile.cached], [3, true])
+  const found = await client.search("Where does Asha live?", { userId: "asha", max_tokens: 200, rerank: true })
+  assert.deepEqual([bodyOf(transport.calls[3]).maxTokens, bodyOf(transport.calls[3]).rerank], [200, true])
+  assert.deepEqual(found.memories[0].entities, ["asha", "pune"])
+})
+
 test("literal add omits empty scope and skips infer", async () => {
   const transport = script([{ status: 200, body: { ok: true, projectId: "p", results: [] } }])
   const client = new MemoryClient({ fetch: transport.fetchImpl })

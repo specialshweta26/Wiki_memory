@@ -15,6 +15,8 @@ pub mod fs;
 pub mod knowledge_graph;
 pub mod memory;
 pub mod memory_answer;
+pub mod memory_events;
+pub mod memory_profile;
 pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;

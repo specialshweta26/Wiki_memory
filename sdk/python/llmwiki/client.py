@@ -24,6 +24,8 @@ from llmwiki.types import (
     Memory,
     MemoryAnswer,
     MemoryEvent,
+    MemoryEventStatus,
+    MemoryProfile,
     MemorySearch,
     PastMessage,
     SourcePassage,
@@ -107,6 +109,7 @@ class MemoryClient:
         metadata: dict[str, Any] | None = None,
         session_id: str | None = None,
         timestamp: int | str | None = None,
+        async_: bool = False,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> AddResult:
@@ -116,6 +119,8 @@ class MemoryClient:
         memories when ``infer`` is true (the default). ``timestamp`` is when
         it was said: unix seconds, an ISO date or time, or a written date
         ("8 May 2023"). Without it, a leading "[date]" on a message is used.
+        ``async_=True`` returns at once with ``event_id``; extraction runs on
+        the server and ``client.event(event_id)`` reports how it ended.
         """
         scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
         if isinstance(messages, str) and content is None:
@@ -141,14 +146,53 @@ class MemoryClient:
             body["sessionId"] = session_id
         if timestamp is not None and str(timestamp).strip():
             body["timestamp"] = timestamp
+        if async_:
+            body["async"] = True
         payload = self._request("POST", self._project_path(project_id, "/memories"), body=body)
         raw = payload.get("results")
         if not isinstance(raw, list):
             raise LlmWikiError("memory add response is missing results")
+        event_id = payload.get("eventId")
         return AddResult(
             project_id=_text(payload, "projectId"),
             results=[MemoryEvent.from_json(item) for item in raw if isinstance(item, dict)],
+            event_id=event_id if isinstance(event_id, str) else None,
+            status=_text(payload, "status") or "SUCCEEDED",
         )
+
+    def event(self, event_id: str, *, project_id: str | None = None) -> MemoryEventStatus:
+        """How an ``async_=True`` add ended: PENDING, SUCCEEDED (with results) or FAILED."""
+        payload = self._request("GET", self._project_path(project_id, f"/memories/events/{urllib.parse.quote(event_id, safe='')}"))
+        raw = payload.get("event")
+        if not isinstance(raw, dict):
+            raise LlmWikiError("memory event response is missing event")
+        return MemoryEventStatus.from_json(raw)
+
+    def profile(
+        self,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        refresh: bool = False,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> MemoryProfile:
+        """The scope's current memories folded into one Markdown profile.
+
+        Rebuilt by the server's model only when a memory changed since the
+        last build (or with ``refresh=True``); otherwise served from cache.
+        """
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        params = {k: v for k, v in _scope_body(scope).items() if v}
+        if refresh:
+            params["refresh"] = "true"
+        path = "/memories/profile" + (f"?{urllib.parse.urlencode(params)}" if params else "")
+        payload = self._request("GET", self._project_path(project_id, path))
+        raw = payload.get("profile")
+        if not isinstance(raw, dict):
+            raise LlmWikiError("memory profile response is missing profile")
+        return MemoryProfile.from_json(raw)
 
     def search(
         self,
@@ -160,6 +204,8 @@ class MemoryClient:
         limit: int | None = None,
         top_k: int | None = None,
         include_replaced: bool | None = None,
+        max_tokens: int | None = None,
+        rerank: bool | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> MemorySearch:
@@ -168,6 +214,8 @@ class MemoryClient:
         ``include_replaced``: True returns replaced memories too (ranked
         lower unless the query asks about the past), False never; by default
         they join only for questions about the past ("before", "used to", a year).
+        ``max_tokens`` caps the text returned (memories first, then messages);
+        ``rerank`` reorders memories with the server's reranker, if configured.
         """
         text = query.strip()
         if not text:
@@ -179,6 +227,10 @@ class MemoryClient:
             body["limit"] = cap
         if include_replaced is not None:
             body["includeReplaced"] = include_replaced
+        if max_tokens is not None:
+            body["maxTokens"] = max_tokens
+        if rerank is not None:
+            body["rerank"] = rerank
         payload = self._request("POST", self._project_path(project_id, "/memories/search"), body=body)
         return MemorySearch(
             project_id=_text(payload, "projectId"),
