@@ -1,6 +1,6 @@
 # Evaluation and benchmarking guide
 
-How LLM Wiki's search, answers and memory are measured, how to run every test, how to compare fairly with other systems, and what the results have been so far.
+How Agilitas-Mind's search, answers and memory are measured, how to run every test, how to compare fairly with other systems, and what the results have been so far.
 
 **Contents**
 1. [Principles](#1-principles)
@@ -180,7 +180,7 @@ python3 scripts/memory-benchmark/locomo.py $D --project $P --convs 8 --ingest-fr
 
 **Install it apart from the project:** a separate Python environment (for example `uv venv --python 3.12` in a scratch folder, then `uv pip install cognee`; tested with 1.6.11), with its data folders pointed at scratch space.
 
-**Configure it like LLM Wiki:** the same chat model (`LLM_MODEL=openai/gpt-6-luna`) and embedding model (`EMBEDDING_MODEL=openai/text-embedding-3-large`, `EMBEDDING_DIMENSIONS=3072`). Use single-user mode (`ENABLE_BACKEND_ACCESS_CONTROL=false`) and `CACHING=false`. Set `SYSTEM_ROOT_DIRECTORY` and `DATA_ROOT_DIRECTORY` to scratch folders.
+**Configure it like Agilitas-Mind:** the same chat model (`LLM_MODEL=openai/gpt-6-luna`) and embedding model (`EMBEDDING_MODEL=openai/text-embedding-3-large`, `EMBEDDING_DIMENSIONS=3072`). Use single-user mode (`ENABLE_BACKEND_ACCESS_CONTROL=false`) and `CACHING=false`. Set `SYSTEM_ROOT_DIRECTORY` and `DATA_ROOT_DIRECTORY` to scratch folders.
 
 **Memory (LoCoMo):**
 
@@ -199,9 +199,9 @@ python scripts/memory-benchmark/locomo_cognee.py answer locomo10.json --convs 10
 - **Choosing the mode:** try Cognee's main modes on two conversations, and report its best.
 
 **Documents (suites A and B):**
-- Give the other system the same extracted text LLM Wiki indexed (`raw/sources/.cache/*.txt`), so PDF parsing doesn't decide the result.
+- Give the other system the same extracted text Agilitas-Mind indexed (`raw/sources/.cache/*.txt`), so PDF parsing doesn't decide the result.
 - Score its passage search with the same rank rule.
-- Compare at matched passage sizes as well as at its default. Larger passages make "contains the expected text" easier: Cognee's default passages were about 17,000 characters, against LLM Wiki's 5,800.
+- Compare at matched passage sizes as well as at its default. Larger passages make "contains the expected text" easier: Cognee's default passages were about 17,000 characters, against Agilitas-Mind's 5,800.
 
 ## 9. Automated tests
 
@@ -294,7 +294,7 @@ Record results in `plans/` (for example `plans/memory-and-learning.md`, `plans/c
 | No planning call; more evidence for list questions | 233 | 0.628 | 0.952 | 0.923 | 0.833 | 0.833 | 2.9 s |
 | **Same, all ten conversations** | 1,540 | 0.606 | 0.875 | 0.573 | 0.895 | **0.818** | **3.2 s** |
 
-The last change made answers 35% faster (4.9 s → 3.2 s on all ten) with accuracy unchanged within noise (0.823 → 0.818). Its gains on two conversations (0.811 → 0.833) did not hold on all ten, which is why ten-conversation runs are the ones to report. Against Cognee on the same 1,540 questions: 1,139 right in both, 111 only LLM Wiki, 82 only Cognee, 197 neither.
+The last change made answers 35% faster (4.9 s → 3.2 s on all ten) with accuracy unchanged within noise (0.823 → 0.818). Its gains on two conversations (0.811 → 0.833) did not hold on all ten, which is why ten-conversation runs are the ones to report. Against Cognee on the same 1,540 questions: 1,139 right in both, 111 only Agilitas-Mind, 82 only Cognee, 197 neither.
 
 Vendors' own LoCoMo figures, for context only (different setups and judges): Cognee 0.91, Mem0 about 0.67.
 

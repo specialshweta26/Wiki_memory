@@ -67,7 +67,7 @@ function LoginForm({ onSignedIn }: { onSignedIn: () => void }) {
         }}
       >
         <div>
-          <h1 className="text-xl font-semibold">LLM Wiki</h1>
+          <h1 className="text-xl font-semibold">Agilitas-Mind</h1>
           <p className="text-sm text-muted-foreground">Sign in to your organization's knowledge base.</p>
         </div>
         <label className="block space-y-1 text-sm">
@@ -141,7 +141,7 @@ function AcceptInvite({ token }: { token: string }) {
         }}
       >
         <div>
-          <h1 className="text-xl font-semibold">Join {invite?.orgName ?? "LLM Wiki"}</h1>
+          <h1 className="text-xl font-semibold">Join {invite?.orgName ?? "Agilitas-Mind"}</h1>
           <p className="text-sm text-muted-foreground">
             {invite ? `You were invited as ${invite.email}. Choose your name and a password.` : error ? "" : "Checking your invitation…"}
           </p>

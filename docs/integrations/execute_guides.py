@@ -1,4 +1,4 @@
-"""Execute the integration guides against a running LLM Wiki server.
+"""Execute the integration guides against a running Agilitas-Mind server.
 
     LLM_WIKI_API_TOKEN=lwk_... LLM_WIKI_PROJECT_ID=prj_... \\
       python docs/integrations/execute_guides.py

@@ -1,7 +1,7 @@
 [project]
 name = "llmwiki"
 version = "0.1.0"
-description = "Python client for LLM Wiki memory, source search, and knowledge graph."
+description = "Python client for Agilitas-Mind memory, source search, and knowledge graph."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "GPL-3.0-or-later" }

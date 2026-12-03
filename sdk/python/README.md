@@ -2,7 +2,7 @@
 
 Full setup, code, and a recorded run for each framework: [docs/integrations](../../docs/integrations/README.md).
 
-Python client for the LLM Wiki memory API. It follows the same loop as the Mem0 framework guides: search before the model runs, then add the turn. Wiki search, source passages, and the knowledge graph are separate calls so document evidence stays citable.
+Python client for the Agilitas-Mind memory API. It follows the same loop as the Mem0 framework guides: search before the model runs, then add the turn. Wiki search, source passages, and the knowledge graph are separate calls so document evidence stays citable.
 
 The desktop app must be running with the local HTTP API enabled, or you point the client at a hosted server.
 

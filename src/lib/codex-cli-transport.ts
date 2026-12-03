@@ -184,7 +184,7 @@ export async function streamCodexCli(
           finishWith(() =>
             onError(new Error(
               [
-                `Codex CLI did not report completion within the ${limit} timeout, so LLM Wiki stopped waiting.`,
+                `Codex CLI did not report completion within the ${limit} timeout, so Agilitas-Mind stopped waiting.`,
                 "Raise the Codex CLI timeout for this preset in Settings",
                 "(1-240 minutes), or shorten the prompt.",
                 details ? `\n\n— ${label} —\n${details}` : "",

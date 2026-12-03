@@ -1,6 +1,6 @@
 # Vercel AI SDK
 
-`chatTurn` is the memory loop for a Vercel AI SDK app: search, call `generateText`, store the turn. The Vercel model stays yours. LLM Wiki supplies the system block and the memory write.
+`chatTurn` is the memory loop for a Vercel AI SDK app: search, call `generateText`, store the turn. The Vercel model stays yours. Agilitas-Mind supplies the system block and the memory write.
 
 ## Overview
 

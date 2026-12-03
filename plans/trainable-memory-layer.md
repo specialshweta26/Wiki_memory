@@ -4,7 +4,7 @@ Goal: an enterprise-grade layer that sits behind any LLM and gives it
 (1) the organisation's knowledge from documents, (2) memory of users,
 teams and conversations, and (3) the ability to improve from the
 organisation's own data — connected through one temporal knowledge graph,
-permission-aware, and benchmarked. Builds on LLM Wiki and extends
+permission-aware, and benchmarked. Builds on Agilitas-Mind and extends
 `plans/agent-memory.md`.
 
 ## 1. What SapientPriors discloses
@@ -40,7 +40,7 @@ enterprise needs most.
 
 ## 3. Core idea: one temporal knowledge graph, four layers
 
-Today's LLM Wiki graph links wiki pages with bare `[[links]]`; nodes are
+Today's Agilitas-Mind graph links wiki pages with bare `[[links]]`; nodes are
 summaries and edges carry no facts, so the graph cannot answer detailed
 questions. The enterprise graph fixes that by making **every fact an edge
 with evidence**:

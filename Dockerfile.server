@@ -1,4 +1,4 @@
-# LLM Wiki web server (no desktop app). Build:
+# Agilitas-Mind web server (no desktop app). Build:
 #   docker build -f Dockerfile.server -t llm-wiki-server .
 # Run with docker-compose.server.yml (server + Postgres with pgvector).
 

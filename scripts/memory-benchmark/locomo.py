@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LoCoMo memory benchmark for LLM Wiki's memory API.
+"""LoCoMo memory benchmark for Agilitas-Mind's memory API.
 
 Feeds each LoCoMo conversation session to `POST .../memories` (the model
 extracts memories; the messages are also kept as written), then answers every

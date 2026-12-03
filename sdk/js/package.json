@@ -1,7 +1,7 @@
 {
   "name": "llm-wiki-client",
   "version": "0.1.0",
-  "description": "TypeScript client for LLM Wiki memory, source search, and knowledge graph.",
+  "description": "TypeScript client for Agilitas-Mind memory, source search, and knowledge graph.",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

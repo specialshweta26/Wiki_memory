@@ -1,4 +1,4 @@
-"""LoCoMo through Cognee, judged exactly like LLM Wiki's run.
+"""LoCoMo through Cognee, judged exactly like Agilitas-Mind's run.
 
 Needs a Python environment with `pip install cognee` (tested with 1.6.11) and
 Cognee's usual settings in the environment (LLM_API_KEY, LLM_MODEL,
@@ -11,7 +11,7 @@ Each conversation is one Cognee dataset; each session is one document with
 the session date on every message. Cognee's defaults build the graph
 (cognify). Answers come from cognee.search with the chosen mode on that
 conversation's dataset; the judge prompt and model are imported from
-LLM Wiki's scripts/memory-benchmark/locomo.py.
+Agilitas-Mind's scripts/memory-benchmark/locomo.py.
 """
 import argparse
 import asyncio

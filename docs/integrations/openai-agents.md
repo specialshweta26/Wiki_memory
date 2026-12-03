@@ -1,6 +1,6 @@
 # OpenAI Agents SDK
 
-Attach LLM Wiki memory to an OpenAI Agent. The tools close over `user_id`, `agent_id`, and `run_id`, so a tool call cannot write another user's memory by passing a different id.
+Attach Agilitas-Mind memory to an OpenAI Agent. The tools close over `user_id`, `agent_id`, and `run_id`, so a tool call cannot write another user's memory by passing a different id.
 
 ## Overview
 
@@ -14,7 +14,7 @@ Attach LLM Wiki memory to an OpenAI Agent. The tools close over `user_id`, `agen
 pip install -e "sdk/python[openai-agents]"
 ```
 
-`Runner.run` needs `OPENAI_API_KEY`. The tool bodies talk only to LLM Wiki.
+`Runner.run` needs `OPENAI_API_KEY`. The tool bodies talk only to Agilitas-Mind.
 
 ## Agent
 
@@ -42,7 +42,7 @@ The tools are `search_memory`, `save_memory`, `search_sources`, `search_wiki`, a
 
 ## Call a tool without a model
 
-The Agents SDK invokes a tool through `on_invoke_tool(ctx, json)`. This is the path `Runner` uses. It is how you can test the tool against LLM Wiki without an OpenAI call.
+The Agents SDK invokes a tool through `on_invoke_tool(ctx, json)`. This is the path `Runner` uses. It is how you can test the tool against Agilitas-Mind without an OpenAI call.
 
 ```python
 import asyncio

@@ -1,26 +1,65 @@
-# LLM Wiki
+# Agilitas-Mind
 
 <p align="center">
-  <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="LLM Wiki Logo">
+  <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="Agilitas-Mind Logo">
 </p>
 
 <p align="center">
-  <strong>A personal knowledge base that builds itself.</strong><br>
-  LLM reads your documents, builds a structured wiki, and keeps it current.
+  <strong>A knowledge base and agent memory that build themselves.</strong><br>
+  An LLM reads your documents, builds a structured wiki, keeps it current, and remembers what your agents learn.
 </p>
 
 <p align="center">
+  <a href="#whats-new-in-agilitas-mind">What's new</a> •
+  <a href="#memory-benchmark-locomo">Benchmark</a> •
   <a href="#what-is-this">What is this?</a> •
   <a href="#what-we-changed--added">Features</a> •
-  <a href="#tech-stack">Tech Stack</a> •
   <a href="#installation">Installation</a> •
   <a href="#credits">Credits</a> •
   <a href="#license">License</a>
 </p>
 
-<p align="center">
-  English | <a href="README_CN.md">中文</a> | <a href="README_JA.md">日本語</a> | <a href="README_KO.md">한국어</a>
-</p>
+---
+
+## What's new in Agilitas-Mind
+
+Agilitas-Mind is a fork of [LLM Wiki](https://github.com/nashsu/llm_wiki) by nash_su. This fork adds a memory layer for
+agents, a team web app, and a measured comparison with other memory systems. The changes applied and committed in this
+repository:
+
+| Change | What it means |
+|---|---|
+| **Renamed to Agilitas-Mind** | The app, window and tray titles, web app, browser clipper, MCP server and SDK messages, docs and every translation now say Agilitas-Mind. The in-app update check and About page point to this repository. |
+| **Repository cleanup** | Removed a committed Python build folder (`sdk/python/llmwiki.egg-info`, now git-ignored), an unused screenshot, a one-off Ollama debug script, the superseded `cloud-storage/` prototype (the server's `LLM_WIKI_STORAGE` replaces it), and the Chinese, Japanese and Korean READMEs, which described the old product. |
+| **LoCoMo comparison with Mem0 and Cognee** | All three systems run through Mem0's own benchmark harness with identical settings. Results [below](#memory-benchmark-locomo) and in [`evals/locomo-comparison`](evals/locomo-comparison/README.md). |
+| **Agent memory** | `POST /projects/{id}/memories` learns from conversations; search returns extracted memories next to the messages as written; `memories/answer` answers multi-session and date questions. |
+| **Agent SDKs and framework guides** | Python and TypeScript clients with `AgentMemory` and tools for LangChain, LangGraph, OpenAI Agents, CrewAI, Mastra and raw model clients ([guides](docs/integrations/README.md)). |
+| **Team web app** | `llm-wiki-server` serves the app to a browser with sign-in, organizations, Postgres/pgvector and per-person `lwk_` agent keys ([see below](#team-web-app)). |
+| **Evidence map** | The knowledge graph is grouped into fields, clusters and categories, with each source document as its own area. |
+
+**Names kept for compatibility.** Renaming these would break existing installs, saved projects, API clients and
+deployments, so they keep their original spelling: `LLM_WIKI_*` environment variables, the `X-LLM-Wiki-Token` header,
+`lwk_` API keys, the `.llm-wiki/` folder inside every project, the app id `com.llmwiki.app` (where your settings are
+stored), the `llmwiki` Python package and `llm-wiki-client` npm package, the `llm-wiki` MCP server id, and the
+`llm-wiki` / `llm-wiki-server` binaries.
+
+## Memory benchmark (LoCoMo)
+
+All 10 LoCoMo conversations, 1,540 questions, run with
+[Mem0's open benchmark harness](https://github.com/mem0ai/memory-benchmarks). Every system got the same dated messages
+in 2-message add calls, gpt-4o-mini for extraction, answers and judging, text-embedding-3-small, and the same
+8,000-character answer context. J score is the share of answers the judge marks correct.
+
+| System | Single-hop | Multi-hop | Open-domain | Temporal | Overall | Retrieval latency p50 | p95 |
+|---|---|---|---|---|---|---|---|
+| Mem0 (OSS 2.2.1) | 92.4 | **93.3** | 81.2 | 72.9 | 87.8 | **604 ms** | 7,904 ms |
+| **Agilitas-Mind (web app)** | **94.5** | 90.1 | **83.3** | **88.5** | **91.8** | 614 ms | **884 ms** |
+| Cognee (1.6.11) | 89.9 | 83.3 | 76.0 | 83.5 | 86.5 | 1,286 ms | 4,707 ms |
+
+One run per system. Mem0's self-hosted version resolves "yesterday" against the clock at ingest time rather than the
+message date, which explains most of its Temporal gap. Latency was measured while other conversations were still being
+ingested. Method, caveats, scripts, the harness patch and every per-question output:
+[`evals/locomo-comparison`](evals/locomo-comparison/README.md).
 
 ---
 
@@ -51,20 +90,22 @@
 - **Async Review System** — LLM flags items for human judgment, predefined actions, pre-generated search queries
 - **Chrome Web Clipper** — one-click web page capture with auto-ingest into knowledge base
 - **Local HTTP API + MCP Server + AI Agent Skill** — built-in `127.0.0.1:19828` JSON API and bundled MCP server for hybrid search, file read, graph traversal, and source rescan; ready-made [agent skill](https://github.com/nashsu/llm_wiki_skill) installs into Claude Code / Codex with one command (`npx skills add …`)
+- **Agent Memory** — memories extracted from conversations, searched next to the messages as written, with an answer step for multi-session and date questions ([benchmark](#memory-benchmark-locomo))
+- **Team Web App** — the same app in a browser for an organization, with sign-in, shared projects, Postgres/pgvector and per-person agent keys
 
 ## What is this?
 
-LLM Wiki is a cross-platform desktop application that turns your documents into an organized, interlinked knowledge base — automatically. Instead of traditional RAG (retrieve-and-answer from scratch every time), the LLM **incrementally builds and maintains a persistent wiki** from your sources. Knowledge is compiled once and kept current, not re-derived on every query.
-
-This project is based on [Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) — a methodology for building personal knowledge bases using LLMs. llm_wiki is created and maintained by [nash_su](https://x.com/nash_su), who implemented the core ideas as a full desktop application with significant enhancements.
+Agilitas-Mind is a cross-platform desktop application and team web app that turns your documents into an organized, interlinked knowledge base — automatically. Instead of traditional RAG (retrieve-and-answer from scratch every time), the LLM **incrementally builds and maintains a persistent wiki** from your sources. Knowledge is compiled once and kept current, not re-derived on every query. Agents connected to it also get a long-term memory of what each user told them.
 
 <p align="center">
-  <img src="assets/llm_wiki_arch.jpg" width="100%" alt="LLM Wiki Architecture">
+  <img src="assets/llm_wiki_arch.jpg" width="100%" alt="Agilitas-Mind Architecture">
 </p>
 
 ## Credits
 
-The foundational methodology comes from **Andrej Karpathy**'s [llm-wiki.md](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f), which describes the pattern of using LLMs to incrementally build and maintain a personal wiki. The original document is an abstract design pattern; this project is a concrete implementation with substantial extensions.
+- **Andrej Karpathy** — the foundational methodology, the [LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (copied here as [`llm-wiki.md`](llm-wiki.md)), which describes using LLMs to incrementally build and maintain a personal wiki.
+- **nash_su** — [LLM Wiki](https://github.com/nashsu/llm_wiki), the desktop application this project is forked from, which implemented the pattern with the features described below. Copyright notices are kept in [LICENSE](LICENSE).
+- **Agilitas-Mind** adds the agent memory layer, team web app, SDKs and benchmarks listed in [What's new](#whats-new-in-agilitas-mind).
 
 ## What We Kept from the Original
 
@@ -332,7 +373,7 @@ The original focuses on text/markdown. We support structured extraction preservi
 | Video/Audio | Built-in player |
 | Web clips | Readability.js + Turndown.js → clean Markdown |
 
-> MinerU is optional. Use MinerU Cloud, an official Local API endpoint, or Local Pipeline mode for complex PDFs. Local modes keep processing on your machine, and extracted images are stored in the project-managed `wiki/media` directory. If MinerU fails, LLM Wiki falls back to the built-in parser.
+> MinerU is optional. Use MinerU Cloud, an official Local API endpoint, or Local Pipeline mode for complex PDFs. Local modes keep processing on your machine, and extracted images are stored in the project-managed `wiki/media` directory. If MinerU fails, Agilitas-Mind falls back to the built-in parser.
 
 ### 16. File Deletion with Cascade Cleanup
 
@@ -397,7 +438,7 @@ The original is platform-agnostic (abstract pattern). We handle concrete cross-p
 
 ### Pre-built Binaries
 
-Download from [Releases](https://github.com/nashsu/llm_wiki/releases):
+Download from [Releases](https://github.com/specialshweta26/Wiki_memory/releases) (built by the GitHub Actions workflow on a version tag):
 - **macOS**: `.dmg` (Apple Silicon)
 - **Windows**: `.msi`
 - **Linux**: `.deb` / `.AppImage`
@@ -409,8 +450,8 @@ Download from [Releases](https://github.com/nashsu/llm_wiki/releases):
 #   macOS:  brew install protobuf
 #   Linux:  sudo apt install protobuf-compiler
 #   Windows: choco install protoc
-git clone https://github.com/nashsu/llm_wiki.git
-cd llm_wiki
+git clone https://github.com/specialshweta26/Wiki_memory.git
+cd Wiki_memory
 npm install
 npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist is bundled as a Tauri resource
 npm run tauri dev      # Development
@@ -424,6 +465,21 @@ npm run tauri build    # Production build
 3. Click "Load unpacked"
 4. Select the `extension/` directory
 5. Clip the current page with `Alt+Shift+L` (`Command+Shift+L` on macOS). Customize it at `chrome://extensions/shortcuts`.
+
+### Team Web App
+
+The same app runs in a browser for a team: `llm-wiki-server` (Rust) serves the web build, signs people in, keeps
+organizations and shared projects, and stores memories and search vectors in Postgres with pgvector. Wikis are built
+on the server by the ingest worker, so imports continue after the browser closes.
+
+```bash
+cp server.example.env server.env      # models, embedding, first admin, worker token
+docker compose -f docker-compose.server.yml up -d --build
+# open http://localhost:8080 and sign in as the admin
+```
+
+Agents call the server through `/api/v1/agent/…` with a personal `lwk_` key (account badge → **API keys for agents**).
+To deploy on Google Cloud, see [`deploy/gcp`](deploy/gcp/README.md).
 
 ## Quick Start
 
@@ -439,7 +495,7 @@ npm run tauri build    # Production build
 
 ## Local HTTP API + MCP Server + AI Agent Skill
 
-LLM Wiki ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-protected, `127.0.0.1`-only) so external tools — including AI agents like **Claude Code**, **Codex**, or any HTTP-capable script — can query your wiki:
+Agilitas-Mind ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-protected, `127.0.0.1`-only) so external tools — including AI agents like **Claude Code**, **Codex**, or any HTTP-capable script — can query your wiki:
 
 - `GET /api/v1/health` — server status (no auth)
 - `GET /api/v1/projects` — list projects
@@ -455,20 +511,20 @@ LLM Wiki ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-prot
 
 Enable the API, generate a token, and choose whether local unauthenticated access is allowed in **Settings → API + MCP**.
 
-For MCP-compatible clients, LLM Wiki also includes a local MCP server in `mcp-server/`. After building it with `npm run mcp:build`, **Settings → API + MCP** shows a copyable MCP client configuration with the correct local path for your machine. The MCP tools call the same API surface, so agent clients can list projects, read files, export unresolved Review items, run hybrid search, inspect the graph, trigger source rescans, and call the same Rust backend Agent chat endpoint without custom HTTP glue code.
+For MCP-compatible clients, Agilitas-Mind also includes a local MCP server in `mcp-server/`. After building it with `npm run mcp:build`, **Settings → API + MCP** shows a copyable MCP client configuration with the correct local path for your machine. The MCP tools call the same API surface, so agent clients can list projects, read files, export unresolved Review items, run hybrid search, inspect the graph, trigger source rescans, and call the same Rust backend Agent chat endpoint without custom HTTP glue code.
 
 ### Plug your AI agent in with one command
 
-A ready-made **agent skill** for LLM Wiki lives in its own repo. Install it into Claude Code / Codex / any skills-compatible runtime:
+The upstream project's ready-made **agent skill** works with Agilitas-Mind unchanged, since the local API keeps the same routes. Install it into Claude Code / Codex / any skills-compatible runtime:
 
 ```bash
 npx skills add https://github.com/nashsu/llm_wiki_skill.git --skill llm-wiki
 ```
 
-After install, the agent can answer prompts like "what does my LLM Wiki say about X", "search my 知识库 for Y", "show the neighborhood of node Z in my wiki graph", and "rescan my wiki sources" by talking to your locally-running app — read-only by default, citing wiki page paths so you can verify in-app.
+After install, the agent can answer prompts like "what does my wiki say about X", "search my 知识库 for Y", "show the neighborhood of node Z in my wiki graph", and "rescan my wiki sources" by talking to your locally-running app — read-only by default, citing wiki page paths so you can verify in-app.
 
-- **Skill repo**: <https://github.com/nashsu/llm_wiki_skill>
-- **Trigger discipline**: it intentionally does **not** trigger on generic "search my notes" / "check my Obsidian / Notion / Logseq" — only when you explicitly name LLM Wiki / `my wiki` / `知识库`.
+- **Skill repo**: <https://github.com/nashsu/llm_wiki_skill> (maintained upstream)
+- **Trigger discipline**: it intentionally does **not** trigger on generic "search my notes" / "check my Obsidian / Notion / Logseq" — only when you explicitly name the wiki (`LLM Wiki`, `my wiki`, `知识库`).
 
 ## Project Structure
 
@@ -506,16 +562,6 @@ pip install -e sdk/python
 npm install ./sdk/js
 ```
 
-## Star History
-
-<a href="https://www.star-history.com/?repos=nashsu%2Fllm_wiki&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=nashsu/llm_wiki&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=nashsu/llm_wiki&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=nashsu/llm_wiki&type=date&legend=top-left" />
- </picture>
-</a>
-
 ## License
 
-This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
+Agilitas-Mind is licensed under the **GNU General Public License v3.0**, as is LLM Wiki, which it is forked from — see [LICENSE](LICENSE) for details.

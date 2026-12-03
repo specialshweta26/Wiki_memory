@@ -1,6 +1,6 @@
 # Integrations
 
-LLM Wiki is the memory layer for an agent. The framework still owns the conversation and the model. This app stores what the user told the agent, recalls it on the next turn, and keeps document evidence on separate calls so a preference is never cited as a source.
+Agilitas-Mind is the memory layer for an agent. The framework still owns the conversation and the model. This app stores what the user told the agent, recalls it on the next turn, and keeps document evidence on separate calls so a preference is never cited as a source.
 
 Every guide uses the same loop:
 

@@ -2,7 +2,7 @@
 
 Full setup, code, and a recorded run for Vercel AI SDK and Mastra: [docs/integrations](../../docs/integrations/README.md).
 
-TypeScript client for the LLM Wiki memory API. `chatTurn` is the Mem0-style loop: search memories, call your model, then store the turn. Source passages, wiki pages, and knowledge-graph facts are separate so they can be cited.
+TypeScript client for the Agilitas-Mind memory API. `chatTurn` is the Mem0-style loop: search memories, call your model, then store the turn. Source passages, wiki pages, and knowledge-graph facts are separate so they can be cited.
 
 ```bash
 npm install ./sdk/js

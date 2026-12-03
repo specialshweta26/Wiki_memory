@@ -1,5 +1,5 @@
 /**
- * Real local-API tests against a running LLM Wiki desktop app.
+ * Real local-API tests against a running Agilitas-Mind desktop app.
  *
  * These tests intentionally perform real HTTP calls to
  * http://127.0.0.1:19828/api/v1 and use a real project id. They are gated
@@ -240,13 +240,13 @@ function appStateCandidates(): string[] {
   if (process.platform === "darwin") {
     candidates.push(
       path.join(home, "Library/Application Support/com.llmwiki.app/app-state.json"),
-      path.join(home, "Library/Application Support/LLM Wiki/app-state.json"),
+      path.join(home, "Library/Application Support/Agilitas-Mind/app-state.json"),
     )
   } else if (process.platform === "win32") {
     const appData = process.env.APPDATA ?? path.join(home, "AppData/Roaming")
     candidates.push(
       path.join(appData, "com.llmwiki.app/app-state.json"),
-      path.join(appData, "LLM Wiki/app-state.json"),
+      path.join(appData, "Agilitas-Mind/app-state.json"),
     )
   } else {
     candidates.push(
@@ -329,7 +329,7 @@ describe.skipIf(!ENABLED)("local API v1 against real project", () => {
     try {
       initialHealth = await waitForHealth(() => true, "server reachable", 2_000)
     } catch (err) {
-      serverUnavailableReason = `App is not running or the local API is unreachable at ${BASE_URL}. Launch LLM Wiki first, then re-run. ${String(err)}`
+      serverUnavailableReason = `App is not running or the local API is unreachable at ${BASE_URL}. Launch Agilitas-Mind first, then re-run. ${String(err)}`
       return
     }
     appStatePath = await resolveAppStatePath()

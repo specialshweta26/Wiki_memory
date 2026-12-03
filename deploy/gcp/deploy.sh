@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup of LLM Wiki on Google Cloud (re-runnable; existing
+# One-time setup of Agilitas-Mind on Google Cloud (re-runnable; existing
 # resources are kept). Creates billable resources: run it only when you
 # mean to.
 #
@@ -58,7 +58,7 @@ put_secret llm-wiki-embedding < "$EMBEDDING_JSON"
 
 echo "== Service account"
 g iam service-accounts describe "$SA" >/dev/null 2>&1 \
-  || g iam service-accounts create llm-wiki-vm --display-name "LLM Wiki VM"
+  || g iam service-accounts create llm-wiki-vm --display-name "Agilitas-Mind VM"
 for s in llm-wiki-db-password llm-wiki-admin-password llm-wiki-worker-token llm-wiki-llm llm-wiki-embedding; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:${SA}" --role roles/secretmanager.secretAccessor >/dev/null
 done

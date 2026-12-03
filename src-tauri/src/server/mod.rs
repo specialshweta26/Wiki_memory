@@ -228,7 +228,7 @@ pub fn run() -> Result<(), String> {
         eprintln!("[server] warning: LLM_WIKI_EMBEDDING is not set; search falls back to keywords");
     }
     let server = Arc::new(tiny_http::Server::http(&config.bind).map_err(|e| format!("cannot listen on {}: {e}", config.bind))?);
-    eprintln!("[server] LLM Wiki listening on http://{} (web files: {})", config.bind, config.web_dir.display());
+    eprintln!("[server] Agilitas-Mind listening on http://{} (web files: {})", config.bind, config.web_dir.display());
     let mut threads = Vec::new();
     for _ in 0..config.workers.max(2) {
         let server = server.clone();

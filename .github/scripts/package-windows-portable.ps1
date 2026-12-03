@@ -10,8 +10,8 @@ $ExePath = Join-Path $RepoRoot "src-tauri/target/release/llm-wiki.exe"
 $PdfiumPath = Join-Path $RepoRoot "src-tauri/pdfium/pdfium.dll"
 $McpRoot = Join-Path $RepoRoot "mcp-server"
 $DistRoot = Join-Path $RepoRoot "dist-portable"
-$PortableRoot = Join-Path $DistRoot "LLM-Wiki-$Version-windows-x64-portable"
-$ZipPath = Join-Path $DistRoot "LLM-Wiki-$Version-windows-x64-portable.zip"
+$PortableRoot = Join-Path $DistRoot "Agilitas-Mind-$Version-windows-x64-portable"
+$ZipPath = Join-Path $DistRoot "Agilitas-Mind-$Version-windows-x64-portable.zip"
 
 if (!(Test-Path $ExePath)) {
   throw "Tauri executable was not found at $ExePath"
@@ -37,7 +37,7 @@ if (Test-Path $ZipPath) {
 }
 New-Item -ItemType Directory -Force $PortableRoot | Out-Null
 
-Copy-Item $ExePath (Join-Path $PortableRoot "LLM Wiki.exe")
+Copy-Item $ExePath (Join-Path $PortableRoot "Agilitas-Mind.exe")
 
 New-Item -ItemType Directory -Force (Join-Path $PortableRoot "pdfium") | Out-Null
 Copy-Item $PdfiumPath (Join-Path $PortableRoot "pdfium/pdfium.dll")
@@ -49,11 +49,11 @@ Copy-Item -Recurse (Join-Path $McpRoot "dist") (Join-Path $PortableMcpRoot "dist
 Copy-Item -Recurse (Join-Path $McpRoot "node_modules") (Join-Path $PortableMcpRoot "node_modules")
 
 @"
-LLM Wiki Windows Portable
+Agilitas-Mind Windows Portable
 
-Run "LLM Wiki.exe" from this folder. Keep the pdfium/ and mcp-server/ folders next to the executable.
+Run "Agilitas-Mind.exe" from this folder. Keep the pdfium/ and mcp-server/ folders next to the executable.
 
-This portable package does not install start-menu shortcuts or auto-update hooks. It still stores app data in the normal LLM Wiki application data directory.
+This portable package does not install start-menu shortcuts or auto-update hooks. It still stores app data in the normal Agilitas-Mind application data directory.
 "@ | Set-Content -Encoding UTF8 (Join-Path $PortableRoot "README-portable.txt")
 
 Compress-Archive -Path (Join-Path $PortableRoot "*") -DestinationPath $ZipPath -CompressionLevel Optimal

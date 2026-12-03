@@ -358,11 +358,11 @@ async fn resolve_codex_working_directory(value: Option<String>) -> Result<PathBu
     let index_path = path.join("wiki").join("index.md");
     let index_meta = tokio::fs::metadata(&index_path).await.map_err(|e| {
         eprintln!("[codex-cli] failed to read wiki/index.md metadata for {raw}: {e}");
-        format!("Codex CLI working directory must be an LLM Wiki project containing wiki/index.md: {raw}")
+        format!("Codex CLI working directory must be an Agilitas-Mind project containing wiki/index.md: {raw}")
     })?;
     if !index_meta.is_file() {
         return Err(format!(
-            "Codex CLI working directory must be an LLM Wiki project containing wiki/index.md: {raw}"
+            "Codex CLI working directory must be an Agilitas-Mind project containing wiki/index.md: {raw}"
         ));
     }
     tokio::fs::canonicalize(path)

@@ -1,6 +1,6 @@
 # LangGraph
 
-Add a memory node to a LangGraph. The node reads the latest user message, recalls LLM Wiki memories, calls the graph's model, and returns the assistant message for the graph to append.
+Add a memory node to a LangGraph. The node reads the latest user message, recalls Agilitas-Mind memories, calls the graph's model, and returns the assistant message for the graph to append.
 
 ## Overview
 

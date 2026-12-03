@@ -1,6 +1,6 @@
 {
   "app": {
-    "title": "LLM Wiki",
+    "title": "Agilitas-Mind",
     "subtitle": "Costruisci e mantieni la tua knowledge base personale con gli LLM"
   },
   "common": {
@@ -516,15 +516,15 @@
         "title": "Generale",
         "description": "Comportamento all'avvio e gestione della finestra dell'app desktop.",
         "autostart": "Avvia all'accensione del sistema",
-        "autostartHint": "Avvia LLM Wiki automaticamente dopo l'accesso a questo computer.",
+        "autostartHint": "Avvia Agilitas-Mind automaticamente dopo l'accesso a questo computer.",
         "closeBehavior": "Alla chiusura della finestra",
         "closeBehaviorHint": "Questa impostazione vale quando clicchi il pulsante di chiusura nella barra del titolo. Dal menu nell'area di notifica puoi comunque uscire dall'app.",
         "closeAsk": "Chiedi ogni volta",
         "closeAskHint": "Mostra una conferma. Annulla nasconde la finestra e mantiene attive le funzioni in background.",
         "closeMinimize": "Nascondi la finestra",
-        "closeMinimizeHint": "Mantieni LLM Wiki in esecuzione in background quando chiudi la finestra. Su macOS corrisponde al normale comportamento del pulsante rosso di chiusura. Se su Linux l'area di notifica non è disponibile, la finestra viene ridotta a icona invece che nascosta.",
+        "closeMinimizeHint": "Mantieni Agilitas-Mind in esecuzione in background quando chiudi la finestra. Su macOS corrisponde al normale comportamento del pulsante rosso di chiusura. Se su Linux l'area di notifica non è disponibile, la finestra viene ridotta a icona invece che nascosta.",
         "closeExit": "Esci dall'app",
-        "closeExitHint": "Chiudi subito LLM Wiki quando chiudi la finestra."
+        "closeExitHint": "Chiudi subito Agilitas-Mind quando chiudi la finestra."
       },
       "skills": {
         "title": "Skill",
@@ -594,7 +594,7 @@
         "providerTests": "Test del provider",
         "providerTestsHint": "Il test di connessione verifica che l'endpoint risponda. Il test funzionale chiede al modello di seguire una piccola istruzione.",
         "localCliIsolation": "Isola la configurazione della CLI locale",
-        "localCliIsolationHint": "Opzionale per Claude Code e Codex CLI. Se attivo, LLM Wiki chiede alla CLI di ignorare regole, configurazioni, MCP e strumenti a livello utente dove è supportato. È un isolamento della configurazione, non una sandbox di processo: la CLI continua a usare le tue credenziali di login locali e l'accesso alla rete. Lascialo disattivo se ti affidi intenzionalmente alla tua configurazione CLI locale.",
+        "localCliIsolationHint": "Opzionale per Claude Code e Codex CLI. Se attivo, Agilitas-Mind chiede alla CLI di ignorare regole, configurazioni, MCP e strumenti a livello utente dove è supportato. È un isolamento della configurazione, non una sandbox di processo: la CLI continua a usare le tue credenziali di login locali e l'accesso alla rete. Lascialo disattivo se ti affidi intenzionalmente alla tua configurazione CLI locale.",
         "localCliIsolationOn": "Isolamento attivo: regole CLI utente, MCP/strumenti e sessioni salvate sono disattivati dove la CLI lo supporta. Credenziali locali e accesso alla rete restano gestiti dalla CLI stessa.",
         "localCliIsolationOff": "Isolamento disattivo: questo provider può usare la tua normale configurazione CLI locale.",
         "codexCliTimeout": "Timeout della CLI Codex",
@@ -778,7 +778,7 @@
       },
       "webSearch": {
         "title": "Fonti di informazione esterne",
-        "description": "Configura le fonti di informazione esterne utilizzabili da LLM Wiki.",
+        "description": "Configura le fonti di informazione esterne utilizzabili da Agilitas-Mind.",
         "deepResearchSources": "Modalità fonti per la Deep Research",
         "deepResearchSourcesHint": "La ricerca web usa il provider online selezionato. AnyTXT cerca nei file locali indicizzati tramite ATGUI.exe su questa macchina.",
         "sourceWeb": "Ricerca web",
@@ -877,8 +877,8 @@
         "description": "Monitora automaticamente una cartella e importa i file nuovi o modificati a intervalli regolari.",
         "enable": "Attiva l'importazione pianificata",
         "directory": "Cartella da monitorare",
-        "directoryHelp": "Scegli una cartella esterna al progetto LLM Wiki attuale. Le cartelle di progetto come raw, raw/sources, wiki e .llm-wiki vengono saltate perché già gestite dal monitoraggio della cartella fonti.",
-        "managedPathWarning": "Questo percorso è dentro il progetto LLM Wiki attuale ed è già gestito dal monitoraggio della cartella fonti. Scegli una cartella esterna per evitare scansioni duplicate.",
+        "directoryHelp": "Scegli una cartella esterna al progetto Agilitas-Mind attuale. Le cartelle di progetto come raw, raw/sources, wiki e .llm-wiki vengono saltate perché già gestite dal monitoraggio della cartella fonti.",
+        "managedPathWarning": "Questo percorso è dentro il progetto Agilitas-Mind attuale ed è già gestito dal monitoraggio della cartella fonti. Scegli una cartella esterna per evitare scansioni duplicate.",
         "privacyNotice": "I file della cartella selezionata possono essere copiati in questo progetto e inviati all'LLM configurato durante l'elaborazione. I file rimossi non vengono eliminati automaticamente dal progetto.",
         "browse": "Sfoglia",
         "selectDirectory": "Seleziona la cartella da monitorare",
@@ -891,7 +891,7 @@
       },
       "apiServer": {
         "title": "API + MCP",
-        "description": "Esponi LLM Wiki ai tuoi strumenti tramite l'API HTTP locale e, se vuoi, tramite il server MCP incluso per i client agent.",
+        "description": "Esponi Agilitas-Mind ai tuoi strumenti tramite l'API HTTP locale e, se vuoi, tramite il server MCP incluso per i client agent.",
         "enable": "Attiva l'API HTTP locale",
         "enableHint": "Disattivala per far restituire 503 a ogni endpoint diverso da /health, anche con un token configurato. Utile come interruttore di emergenza senza dover rimuovere il token.",
         "status": "Stato",
@@ -914,7 +914,7 @@
         "mcpEnableHint": "MCP usa l'API locale e le stesse regole sul token. Tieni attiva l'API HTTP, poi collega un client MCP al server Node incluso.",
         "mcpUsage": "Uso di MCP",
         "mcpUsageHint": "Compila una volta con `npm run mcp:build`, poi configura il tuo client MCP per avviare il server qui sotto. Usa LLM_WIKI_API_TOKEN a meno che non sia attivo l'accesso senza autenticazione.",
-        "mcpPathUnavailable": "Entry point del server MCP non trovato. Esegui `npm run mcp:build` dal repository di LLM Wiki, poi riapri le Impostazioni.",
+        "mcpPathUnavailable": "Entry point del server MCP non trovato. Esegui `npm run mcp:build` dal repository di Agilitas-Mind, poi riapri le Impostazioni.",
         "token": "Token di accesso",
         "tokenHint": "Invialo come `Authorization: Bearer <token>` oppure `X-LLM-Wiki-Token: <token>`. Gli endpoint di lettura possono ometterlo quando l'accesso senza autenticazione è attivo, ma chat Agent, annullamento e indicizzazione pagina richiedono sempre un token. LLM_WIKI_API_TOKEN ha la precedenza.",
         "tokenPlaceholder": "Incolla un token esistente o clicca su Genera",

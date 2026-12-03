@@ -1,4 +1,4 @@
-# LLM Wiki on Google Cloud
+# Agilitas-Mind on Google Cloud
 
 One VM runs the server, Postgres (pgvector) and Caddy (HTTPS). Files and the
 database live on a persistent disk, and are backed up to Cloud Storage every

@@ -1,6 +1,6 @@
 # LangChain
 
-Build a travel agent with LangChain for the conversation and LLM Wiki for memory. The chain reads what this user already said, answers, then stores the turn. The same client can hand the model tools when the agent should decide when to look something up.
+Build a travel agent with LangChain for the conversation and Agilitas-Mind for memory. The chain reads what this user already said, answers, then stores the turn. The same client can hand the model tools when the agent should decide when to look something up.
 
 ## Overview
 

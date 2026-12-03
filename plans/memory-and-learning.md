@@ -2,7 +2,7 @@
 
 How to run every test and benchmark mentioned here: [evals/README.md](../evals/README.md).
 
-What LLM Wiki now learns from use, how it is kept private, and how it is measured. These close the gaps listed against Cognee in [cognee-comparison.md](cognee-comparison.md).
+What Agilitas-Mind now learns from use, how it is kept private, and how it is measured. These close the gaps listed against Cognee in [cognee-comparison.md](cognee-comparison.md).
 
 ## 1. Conversations become knowledge
 
@@ -97,12 +97,12 @@ Category 5 (adversarial) is skipped, as usual. Results on the first two conversa
 
 | | Multi-hop (282) | Time (321) | Open-domain (96) | Single-hop (841) | **Overall** | Median answer |
 |---|---|---|---|---|---|---|
-| **LLM Wiki** | 0.610 | **0.857** | **0.615** | **0.906** | **0.823** | 4.9 s |
+| **Agilitas-Mind** | 0.610 | **0.857** | **0.615** | **0.906** | **0.823** | 4.9 s |
 | Cognee, hybrid completion | **0.613** | 0.819 | 0.521 | 0.886 | 0.799 | **2.3 s** |
 
 **After removing the planning call and widening list questions** (all ten conversations): **0.818** overall (multi-hop 0.606, time 0.875, open-domain 0.573, single-hop 0.895), median answer **3.2 s** (was 4.9 s). Accuracy is unchanged within noise, and answers are 35% faster; Cognee answers in 2.3 s.
 
-Of the questions both systems answered (first comparison), 1,143 were right in both, 114 only in LLM Wiki, 78 only in Cognee, and 194 in neither. LLM Wiki is ahead on time, inference and single-fact questions; Cognee is level on multi-hop and twice as fast. On these settings Cognee scores 0.80, not its published 0.91, which comes from its own setup and judge.
+Of the questions both systems answered (first comparison), 1,143 were right in both, 114 only in Agilitas-Mind, 78 only in Cognee, and 194 in neither. Agilitas-Mind is ahead on time, inference and single-fact questions; Cognee is level on multi-hop and twice as fast. On these settings Cognee scores 0.80, not its published 0.91, which comes from its own setup and judge.
 
 Memory search takes about 0.7 to 0.9 s (median); the full answer step about 4 s (median 4.3 s, including the planning call). With the raw messages, answers that said "the memories don't say" fell from 51 to 5 of 233. Giving each answer 40 memories instead of 20 made no difference (0.571).
 

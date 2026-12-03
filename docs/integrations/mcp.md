@@ -1,6 +1,6 @@
 # MCP
 
-Any MCP client gets LLM Wiki memory through the `llm_wiki_memory` tool. Cursor, Claude, and other agents use this when you do not want a framework SDK. The tool calls the same memory routes as `MemoryClient`.
+Any MCP client gets Agilitas-Mind memory through the `llm_wiki_memory` tool. Cursor, Claude, and other agents use this when you do not want a framework SDK. The tool calls the same memory routes as `MemoryClient`.
 
 ## Overview
 

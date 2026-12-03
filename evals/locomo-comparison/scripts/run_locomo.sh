@@ -8,7 +8,7 @@
 #   BENCH                  path to the patched memory-benchmarks checkout (required)
 #   PYTHON                 Python with the harness requirements (default: python3)
 #   OPENAI_API_KEY         from $BENCH/.env or the environment
-#   LLM_WIKI_API_BASE_URL  LLM Wiki web app server (default http://127.0.0.1:8080)
+#   LLM_WIKI_API_BASE_URL  Agilitas-Mind web app server (default http://127.0.0.1:8080)
 #   LLM_WIKI_API_TOKEN     an lwk_ agent key for that server (wiki backend)
 #   LLM_WIKI_PROJECT_ID    project to store benchmark memories in (default "current")
 #   COGNEE_ENV             env file for the Cognee container (default: scripts/cognee.env)

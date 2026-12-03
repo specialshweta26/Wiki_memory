@@ -347,7 +347,7 @@ test("API errors include status and server message", async () => {
   )
 
   const client = new LlmWikiApiClient({ fetchImpl })
-  await assert.rejects(() => client.projects(), /LLM Wiki API 401: Unauthorized/)
+  await assert.rejects(() => client.projects(), /Agilitas-Mind API 401: Unauthorized/)
 })
 
 test("memory calls use the scoped memory routes and methods", async () => {

@@ -1,7 +1,7 @@
 [package]
 name = "llm-wiki"
 version = "0.6.13"
-description = "LLM Wiki - A personal knowledge base for LLM concepts"
+description = "Agilitas-Mind - A personal knowledge base for LLM concepts"
 authors = []
 edition = "2021"
 # AnyDoc and its archive/spreadsheet dependencies require Rust 1.88. Declaring

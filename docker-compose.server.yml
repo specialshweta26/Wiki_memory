@@ -1,4 +1,4 @@
-# LLM Wiki for a team: web app + server + Postgres (pgvector).
+# Agilitas-Mind for a team: web app + server + Postgres (pgvector).
 #   cp server.example.env server.env   # fill in models and the admin account
 #   docker compose -f docker-compose.server.yml up -d --build
 # Then open http://localhost:8080 and sign in as the admin.

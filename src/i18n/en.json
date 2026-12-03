@@ -1,6 +1,6 @@
 {
   "app": {
-    "title": "LLM Wiki",
+    "title": "Agilitas-Mind",
     "subtitle": "Build and maintain your personal knowledge base with LLMs"
   },
   "common": {
@@ -516,15 +516,15 @@
         "title": "General",
         "description": "Startup and window behavior for the desktop app.",
         "autostart": "Launch at system startup",
-        "autostartHint": "Starts LLM Wiki automatically after you sign in to this computer.",
+        "autostartHint": "Starts Agilitas-Mind automatically after you sign in to this computer.",
         "closeBehavior": "When closing the window",
         "closeBehaviorHint": "This setting applies when you click the title-bar close button. The tray menu can still quit the app directly.",
         "closeAsk": "Ask every time",
         "closeAskHint": "Show a confirmation. Cancel hides the window and keeps background features running.",
         "closeMinimize": "Hide window",
-        "closeMinimizeHint": "Keep LLM Wiki running in the background when the window closes. On macOS this matches the normal red close button behavior. If a Linux tray is unavailable, the window is minimized instead of hidden.",
+        "closeMinimizeHint": "Keep Agilitas-Mind running in the background when the window closes. On macOS this matches the normal red close button behavior. If a Linux tray is unavailable, the window is minimized instead of hidden.",
         "closeExit": "Quit app",
-        "closeExitHint": "Exit LLM Wiki immediately when the window closes."
+        "closeExitHint": "Exit Agilitas-Mind immediately when the window closes."
       },
       "skills": {
         "title": "Skills",
@@ -594,7 +594,7 @@
         "providerTests": "Provider tests",
         "providerTestsHint": "Connection test verifies the endpoint can respond. Functional test asks the model to follow a tiny instruction.",
         "localCliIsolation": "Isolate local CLI configuration",
-        "localCliIsolationHint": "Optional for Claude Code and Codex CLI. When enabled, LLM Wiki asks the CLI to ignore user-level rules/config/MCP/tools where supported. This is configuration isolation, not a process sandbox: the CLI still uses your local login credentials and network access. Leave off if you intentionally rely on your local CLI setup.",
+        "localCliIsolationHint": "Optional for Claude Code and Codex CLI. When enabled, Agilitas-Mind asks the CLI to ignore user-level rules/config/MCP/tools where supported. This is configuration isolation, not a process sandbox: the CLI still uses your local login credentials and network access. Leave off if you intentionally rely on your local CLI setup.",
         "localCliIsolationOn": "Isolation on: user CLI rules, MCP/tools, and persisted sessions are disabled where the CLI supports it. Local credentials and network access are still controlled by the CLI itself.",
         "localCliIsolationOff": "Isolation off: this provider can use your normal local CLI configuration.",
         "codexCliTimeout": "Codex CLI timeout",
@@ -778,7 +778,7 @@
       },
       "webSearch": {
         "title": "External Information Sources",
-        "description": "Configure external information sources that LLM Wiki can use.",
+        "description": "Configure external information sources that Agilitas-Mind can use.",
         "deepResearchSources": "Deep Research source mode",
         "deepResearchSourcesHint": "Web Search uses the selected online provider. AnyTXT searches local indexed files through ATGUI.exe on this machine.",
         "sourceWeb": "Web Search",
@@ -877,8 +877,8 @@
         "description": "Automatically monitor a directory and import new or modified files at regular intervals.",
         "enable": "Enable scheduled import",
         "directory": "Monitor Directory",
-        "directoryHelp": "Choose an external folder outside the current LLM Wiki project. Project folders such as raw, raw/sources, wiki, and .llm-wiki are skipped because source folder monitoring already handles them.",
-        "managedPathWarning": "This path is inside the current LLM Wiki project and is already managed by source folder monitoring. Pick an external folder to avoid duplicate scans.",
+        "directoryHelp": "Choose an external folder outside the current Agilitas-Mind project. Project folders such as raw, raw/sources, wiki, and .llm-wiki are skipped because source folder monitoring already handles them.",
+        "managedPathWarning": "This path is inside the current Agilitas-Mind project and is already managed by source folder monitoring. Pick an external folder to avoid duplicate scans.",
         "privacyNotice": "Files from the selected directory may be copied into this project and sent to your configured LLM during ingest. Removed files are not automatically deleted from the project.",
         "browse": "Browse",
         "selectDirectory": "Select Directory to Monitor",
@@ -891,7 +891,7 @@
       },
       "apiServer": {
         "title": "API + MCP",
-        "description": "Expose LLM Wiki to your own tools through the local HTTP API, and optionally through the bundled MCP server for agent clients.",
+        "description": "Expose Agilitas-Mind to your own tools through the local HTTP API, and optionally through the bundled MCP server for agent clients.",
         "enable": "Enable local HTTP API",
         "enableHint": "Disable to make every non-/health endpoint return 503 even if a token is configured. Useful as a kill-switch without unsetting the token.",
         "status": "Status",
@@ -914,7 +914,7 @@
         "mcpEnableHint": "MCP uses the local API and the same token rules. Keep the HTTP API enabled, then connect an MCP client to the bundled Node server.",
         "mcpUsage": "MCP usage",
         "mcpUsageHint": "Build once with `npm run mcp:build`, then configure your MCP client to run the server below. Use LLM_WIKI_API_TOKEN unless unauthenticated access is enabled.",
-        "mcpPathUnavailable": "MCP server entry was not found. Run `npm run mcp:build` from the LLM Wiki repository, then reopen Settings.",
+        "mcpPathUnavailable": "MCP server entry was not found. Run `npm run mcp:build` from the Agilitas-Mind repository, then reopen Settings.",
         "token": "Access token",
         "tokenHint": "Send as `Authorization: Bearer <token>` or `X-LLM-Wiki-Token: <token>`. Read endpoints may omit it when unauthenticated access is enabled, but Agent chat, cancellation, and page embedding always require it. The environment variable LLM_WIKI_API_TOKEN overrides this field if set.",
         "tokenPlaceholder": "Paste an existing token or click Generate",

@@ -223,22 +223,22 @@ export class MemoryClient {
       })
     } catch (err) {
       const where = this.hosted ? `llm-wiki-server at ${this.baseUrl}` : "the desktop app"
-      throw new LlmWikiError(`LLM Wiki API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
+      throw new LlmWikiError(`Agilitas-Mind API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
     }
     const raw = await response.text()
     let payload: Record<string, unknown>
     try {
       const parsed: unknown = raw ? JSON.parse(raw) : {}
-      payload = record(parsed, "LLM Wiki API response")
+      payload = record(parsed, "Agilitas-Mind API response")
     } catch (err) {
       throw new LlmWikiError(
-        `LLM Wiki API returned non-JSON response (${response.status}): ${raw.slice(0, 300)}`,
+        `Agilitas-Mind API returned non-JSON response (${response.status}): ${raw.slice(0, 300)}`,
         response.status,
       )
     }
     if (!response.ok || payload.ok === false) {
       const message = typeof payload.error === "string" && payload.error ? payload.error : `HTTP ${response.status}`
-      throw new LlmWikiError(`LLM Wiki API ${response.status}: ${message}`, response.status)
+      throw new LlmWikiError(`Agilitas-Mind API ${response.status}: ${message}`, response.status)
     }
     return payload
   }

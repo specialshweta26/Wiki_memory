@@ -1,10 +1,10 @@
-# Hosted multi-user LLM Wiki and a memory layer for agents
+# Hosted multi-user Agilitas-Mind and a memory layer for agents
 
 Status: plan, nothing built. Date: 2026-11-30.
 
 ## 1. Recommendation in short
 
-- Turn LLM Wiki into a hosted server that many users share. Each organization gets
+- Turn Agilitas-Mind into a hosted server that many users share. Each organization gets
   **shared knowledge bases** (company policies, product docs), and each user gets a
   **personal knowledge base**. Every question searches both, and each answer says
   which one a passage came from.
@@ -52,7 +52,7 @@ Status: plan, nothing built. Date: 2026-11-30.
 
 ### 2.3 Where mem0 is weak, and where we're strong
 
-| Need | mem0 (OSS) | LLM Wiki today |
+| Need | mem0 (OSS) | Agilitas-Mind today |
 |---|---|---|
 | Remember what a user said in chat | Strong | Not built (plans/agent-memory.md) |
 | Answer from long documents (policies, books) | Not designed for it | Strong: passage index, page citations, figures |
@@ -130,8 +130,8 @@ Claude Code / Desktop (MCP) ────┘        │                       (ro
 3. **Job queue** in Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) for ingest,
    indexing, graph building and figures. Jobs report progress over Server-Sent
    Events.
-4. **Files** go to object storage. The scaffolding is already in
-   `cloud-storage/server.mjs`. Local folder sync stays a desktop-only feature.
+4. **Files** go to object storage (`LLM_WIKI_STORAGE=gs://…` or `local:/path`
+   on the server). Local folder sync stays a desktop-only feature.
 5. **LLM and embedding settings per organization.** Keys are encrypted at rest
    and never sent to the browser. Usage is metered per org and per user (tokens,
    embeddings, storage).

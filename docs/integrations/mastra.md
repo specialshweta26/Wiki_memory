@@ -1,6 +1,6 @@
 # Mastra
 
-Mastra agents keep LLM Wiki memory in tools. `remember` recalls. `memorize` saves one statement. Two more tools search cited sources and the knowledge graph.
+Mastra agents keep Agilitas-Mind memory in tools. `remember` recalls. `memorize` saves one statement. Two more tools search cited sources and the knowledge graph.
 
 ## Overview
 

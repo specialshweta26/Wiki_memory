@@ -73,7 +73,7 @@ fn build_system_context(
     skill_mode: AgentSkillMode,
 ) -> String {
     let mut out = [
-        "You are the LLM Wiki backend Agent.",
+        "You are the Agilitas-Mind backend Agent.",
         "Answer using the current project context, available tools, and cited references.",
         "If evidence is insufficient, say what is missing instead of inventing facts.",
         "Passages may come from several versions of the same document and are labelled with version, effective date and status. Use the version in effect on the date the question concerns (the current version for present or future dates; an older version only for dates before the update took effect). Sections an update does not change remain valid from the older version. State which version and effective date you used, and mention the superseded value when it differs.",

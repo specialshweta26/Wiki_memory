@@ -13,7 +13,7 @@ The React app stays the same; only the shims change.
 
 | Browser piece | Desktop app (today) | Standalone server |
 |---|---|---|
-| `invoke` | bridge in LLM Wiki.app | `/api/v1/bridge` in the server, signed-in, path-checked |
+| `invoke` | bridge in Agilitas-Mind.app | `/api/v1/bridge` in the server, signed-in, path-checked |
 | Settings store (`plugin-store`) | localStorage | per-user settings on the server; secrets never sent to the browser |
 | Events (`listen`) | none in web mode | long-poll `/api/v1/events` (chat streaming, progress) |
 | File dialogs | local-files bridge | upload to the user's workspace; workspace picker |

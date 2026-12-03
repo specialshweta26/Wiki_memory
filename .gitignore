@@ -59,3 +59,6 @@ server.env
 dist-worker/
 .server-objects/
 __pycache__/
+
+# Python packaging artifacts
+*.egg-info/
