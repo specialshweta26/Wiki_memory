@@ -11,7 +11,7 @@ import { useAppDialog } from "@/stores/app-dialog-store"
 export interface ManagedConnector {
   id: string
   name: string
-  kind: "folder" | "rest_api"
+  kind: "folder" | "rest_api" | "sql_database"
   connector: string
   mode: "documents" | "messages" | "records"
   config: Record<string, unknown>
@@ -35,6 +35,11 @@ interface Draft {
   enabled: boolean
   path: string
   restConfig: string
+  /** SQL: the worker's environment variable holding the connection string. */
+  sqlEnv: string
+  /** SQL: comma-separated tables; empty for all. */
+  sqlTables: string
+  sqlSchema: string
 }
 
 export const SCHEDULES = [0, 60, 360, 1440] as const
@@ -49,11 +54,20 @@ export const REST_EXAMPLE = JSON.stringify(
   2,
 )
 
-const emptyDraft = (): Draft => ({ name: "", kind: "folder", mode: "documents", scheduleMinutes: 0, enabled: true, path: "", restConfig: REST_EXAMPLE })
+const emptyDraft = (): Draft => ({ name: "", kind: "folder", mode: "documents", scheduleMinutes: 0, enabled: true, path: "", restConfig: REST_EXAMPLE, sqlEnv: "", sqlTables: "", sqlSchema: "" })
 
 /** The connector config the server stores, from the form; an error message when invalid. */
 export function draftConfig(draft: Draft): { config: Record<string, unknown> } | { error: string } {
   if (draft.kind === "folder") return { config: { path: draft.path.trim() } }
+  if (draft.kind === "sql_database") {
+    const env = draft.sqlEnv.trim().replace(/^env:/, "")
+    if (!/^[A-Za-z0-9_]+$/.test(env)) return { error: "name the environment variable that holds the connection string, e.g. CRM_DB_URL" }
+    const tables = draft.sqlTables.split(",").map((t) => t.trim()).filter(Boolean)
+    const config: Record<string, unknown> = { connection: `env:${env}` }
+    if (tables.length) config.tables = tables
+    if (draft.sqlSchema.trim()) config.schema = draft.sqlSchema.trim()
+    return { config }
+  }
   try {
     const parsed = JSON.parse(draft.restConfig) as unknown
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: "config must be a JSON object" }
@@ -142,6 +156,9 @@ export function ConnectorsSection() {
       enabled: c.enabled,
       path: typeof c.config.path === "string" ? c.config.path : "",
       restConfig: c.kind === "rest_api" ? JSON.stringify(c.config, null, 2) : REST_EXAMPLE,
+      sqlEnv: typeof c.config.connection === "string" ? c.config.connection.replace(/^env:/, "") : "",
+      sqlTables: Array.isArray(c.config.tables) ? c.config.tables.join(", ") : "",
+      sqlSchema: typeof c.config.schema === "string" ? c.config.schema : "",
     })
 
   const remove = async (c: ManagedConnector) => {
@@ -217,9 +234,14 @@ export function ConnectorsSection() {
             </label>
             <label className="text-xs">
               <span className="mb-1 block font-medium">{t("connectors.kind")}</span>
-              <select className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={draft.kind} disabled={Boolean(draft.id)} onChange={(e) => setDraft({ ...draft, kind: e.target.value as Draft["kind"] })}>
+              <select className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={draft.kind} disabled={Boolean(draft.id)} onChange={(e) => {
+                const kind = e.target.value as Draft["kind"]
+                // A database's rows belong in the graph unless chosen otherwise.
+                setDraft({ ...draft, kind, mode: kind === "sql_database" ? "records" : draft.mode })
+              }}>
                 <option value="folder">{t("connectors.kinds.folder")}</option>
                 <option value="rest_api">{t("connectors.kinds.rest_api")}</option>
+                <option value="sql_database">{t("connectors.kinds.sql_database")}</option>
               </select>
             </label>
             <label className="text-xs">
@@ -247,6 +269,23 @@ export function ConnectorsSection() {
               <Input value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder="/srv/shared/handbook" />
               <span className="mt-1 block text-muted-foreground">{t("connectors.folderHint")}</span>
             </label>
+          ) : draft.kind === "sql_database" ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs sm:col-span-2">
+                <span className="mb-1 block font-medium">{t("connectors.sqlEnv")}</span>
+                <Input value={draft.sqlEnv} onChange={(e) => setDraft({ ...draft, sqlEnv: e.target.value })} placeholder="CRM_DB_URL" spellCheck={false} />
+                <span className="mt-1 block text-muted-foreground">{t("connectors.sqlEnvHint")}</span>
+              </label>
+              <label className="block text-xs">
+                <span className="mb-1 block font-medium">{t("connectors.sqlTables")}</span>
+                <Input value={draft.sqlTables} onChange={(e) => setDraft({ ...draft, sqlTables: e.target.value })} placeholder="customers, orders" spellCheck={false} />
+                <span className="mt-1 block text-muted-foreground">{t("connectors.sqlTablesHint")}</span>
+              </label>
+              <label className="block text-xs">
+                <span className="mb-1 block font-medium">{t("connectors.sqlSchema")}</span>
+                <Input value={draft.sqlSchema} onChange={(e) => setDraft({ ...draft, sqlSchema: e.target.value })} placeholder="public" spellCheck={false} />
+              </label>
+            </div>
           ) : (
             <label className="block text-xs">
               <span className="mb-1 block font-medium">{t("connectors.restConfig")}</span>

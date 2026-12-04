@@ -478,6 +478,21 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let path = project_path(false)?;
                 to_json(block_on(memory::delete_all(&path, &ctx.memory_scope()))?)
             }
+            "records_import_csv" | "records_remove_csv" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    source_path: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                ctx.check_path_arg(&a.source_path, true, true, &path)?;
+                if command == "records_import_csv" {
+                    to_json(block_on(crate::commands::csv_records::import_csv(&path, &a.source_path))?)
+                } else {
+                    to_json(block_on(crate::commands::csv_records::remove_csv(&path, &a.source_path))?)
+                }
+            }
             "connector_list" => {
                 let path = project_path(false)?;
                 to_json(block_on(super::connectors::list(&path))?)

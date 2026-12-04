@@ -217,6 +217,8 @@ Because the ledger lives in Postgres next to the project, losing the dlt `pipeli
   - Graph search for "Which orders did Halcyon Freight place?" returns the customer and its orders with evidence.
 - **Not yet:** ready-made Notion / Slack / Google Drive kinds in the Connectors UI (today: `rest_api` configs or
   client-side pipelines), and multi-column foreign keys (single-column only).
+- **Since then (2026-12-04):** CSV sources import as records, and a "SQL database" connector kind syncs a
+  database on a schedule. See `plans/reliable-knowledge-graph.md`, status section.
 
 ## 5. Plan and checks
 

@@ -1,4 +1,5 @@
 import { isRecordSource } from "@/lib/record-source"
+import { describeCsvImport, eachLimited, importCsvAsRecords, isCsvSource } from "@/lib/csv-records"
 import {
   createDirectory,
   deleteFile,
@@ -751,6 +752,28 @@ async function autoIngestImpl(
       await indexSourcePassages(pp, sp, activityId)
       useActivityStore.getState().updateItem(activityId, { status: "done", detail: "Structured record: passage indexed" })
       return []
+    }
+  }
+
+  // A CSV is a table: its rows become graph entities (records mode, no LLM),
+  // each with a searchable passage. Falls back to document ingest when the
+  // file has no header, is too large, or there is no source index.
+  if (isCsvSource(fileName)) {
+    try {
+      useActivityStore.getState().updateItem(activityId, { detail: "Reading table rows..." })
+      const imported = await importCsvAsRecords(pp, sp)
+      if (imported) {
+        let done = 0
+        await eachLimited(imported.written, 4, async (rel) => {
+          await indexSourcePassages(pp, `${pp}/${rel}`, activityId)
+          done++
+          useActivityStore.getState().updateItem(activityId, { detail: `Indexing rows ${done}/${imported.written.length}...` })
+        })
+        useActivityStore.getState().updateItem(activityId, { status: "done", detail: describeCsvImport(imported) })
+        return []
+      }
+    } catch (err) {
+      console.warn(`[csv-records] "${fileName}" falls back to document ingest:`, err instanceof Error ? err.message : err)
     }
   }
 

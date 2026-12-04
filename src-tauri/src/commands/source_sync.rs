@@ -141,7 +141,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// A file-name-safe slug of a title (letters and digits of any script kept).
-fn slug(text: &str, max_chars: usize) -> String {
+pub(crate) fn slug(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut dash = false;
     for c in text.chars() {
@@ -340,8 +340,16 @@ pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncReque
         match row {
             Some(row) => {
                 let path: String = row.get(0);
-                // Gone from disk at once; the cascade removes what was built from it.
+                // Gone from disk at once, and from search and the graph at once
+                // (records have no other trace; the queued cascade then removes
+                // wiki pages and repeats this harmlessly).
                 let _ = std::fs::remove_file(root.join(&path));
+                if let Err(err) = crate::commands::knowledge_graph::remove_source_graph(project_path, &path).await {
+                    eprintln!("[source-sync] graph cleanup failed for {path}: {err}");
+                }
+                if let Err(err) = crate::commands::source_index::remove_source(project_path, &path).await {
+                    eprintln!("[source-sync] passage cleanup failed for {path}: {err}");
+                }
                 outcome.delete.push(QueuedSource { path: path.clone(), folder_context: String::new() });
                 outcome.results.push(SyncItemResult { id: id.clone(), status: "deleted".into(), path: Some(path), error: None });
             }
@@ -826,8 +834,8 @@ mod tests {
         // A deleted row's facts go with the delete cascade (kg_remove_source).
         let gone = sync_records(&project, "crm", &orders(vec![], vec!["1"])).await.unwrap();
         assert_eq!(gone.sync.delete.len(), 1);
-        crate::commands::knowledge_graph::remove_source_graph(&project, &path).await.unwrap();
-        assert!(facts("placed_by").await.is_empty());
+        assert!(facts("placed_by").await.is_empty(), "a deleted row's facts go with the delete itself");
+        let _ = path;
         assert_eq!(facts("plan").await.len(), 2, "the customers are untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }

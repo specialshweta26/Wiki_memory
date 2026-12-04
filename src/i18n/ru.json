@@ -1376,7 +1376,8 @@
     },
     "kinds": {
       "folder": "Папка на воркере",
-      "rest_api": "REST API (dlt)"
+      "rest_api": "REST API (dlt)",
+      "sql_database": "База данных SQL (на воркере)"
     },
     "modes": {
       "documents": "Документы → вики",
@@ -1405,6 +1406,11 @@
     "folderPath": "Путь к папке на воркере",
     "folderHint": "Должен быть внутри LLM_WIKI_CONNECTOR_ROOTS на воркере. Синхронизируются файлы Markdown и текстовые.",
     "restConfig": "Конфигурация dlt rest_api (JSON)",
+    "sqlEnv": "Переменная строки подключения",
+    "sqlEnvHint": "Имя переменной окружения воркера коннекторов со строкой подключения (postgresql://…, mysql+pymysql://…, mssql+pyodbc://…, sqlite:///…). Сама строка здесь не хранится.",
+    "sqlTables": "Таблицы",
+    "sqlTablesHint": "Через запятую; пусто — все таблицы. Внешние ключи становятся связями.",
+    "sqlSchema": "Схема (необязательно)",
     "restHint": "client и resources, как в источнике dlt rest_api; необязательный mapping (title_column, url_column, id_column)."
   }
 }

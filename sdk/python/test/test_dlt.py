@@ -293,6 +293,13 @@ class ConnectorWorkerTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 check_folder(allowed, allowed_roots(""))
 
+    def test_postgres_urls_are_spelled_for_sqlalchemy(self):
+        from llmwiki.connector_worker import sqlalchemy_url
+
+        self.assertEqual(sqlalchemy_url("postgres://u:p@h:5432/db"), "postgresql://u:p@h:5432/db")
+        self.assertEqual(sqlalchemy_url("postgresql+psycopg2://u@h/db"), "postgresql+psycopg2://u@h/db")
+        self.assertEqual(sqlalchemy_url("sqlite:///x.db"), "sqlite:///x.db")
+
     def test_unknown_kinds_are_refused(self):
         from llmwiki.connector_worker import build_source
 
@@ -300,6 +307,37 @@ class ConnectorWorkerTests(unittest.TestCase):
             build_source({"kind": "notion", "config": {}}, [])
 
     @unittest.skipUnless(HAS_DLT, "dlt is not installed")
+    @unittest.skipUnless(HAS_DLT, "dlt not installed")
+    def test_sql_connector_loads_tables_as_a_snapshot(self):
+        import sqlite3
+        from pathlib import Path
+
+        from llmwiki.connector_worker import run_connector
+
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state:
+            db = os.path.join(tmp, "shop.db")
+            con = sqlite3.connect(db)
+            con.executescript(
+                "CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT);"
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, title TEXT, customer_id TEXT REFERENCES customers(id));"
+                "CREATE TABLE audit (id INTEGER PRIMARY KEY, note TEXT);"
+                "INSERT INTO customers VALUES ('c1', 'Acme'); INSERT INTO orders VALUES (1, 'Order 1', 'c1'); INSERT INTO audit VALUES (1, 'x');"
+            )
+            con.commit()
+            con.close()
+            os.environ["TEST_SHOP_DB"] = f"sqlite:///{db}"
+            connector = {"id": "con_sql", "name": "Shop", "kind": "sql_database", "connector": "shop", "mode": "records",
+                         "config": {"connection": "env:TEST_SHOP_DB", "tables": ["customers", "orders"]}, "projectPath": "/p", "ownerId": "usr_1"}
+            run_connector(connector, server="http://x", token="t", state_root=Path(state), roots=[], client=client)
+        sent = {r["table"]: r for r in client.records}
+        self.assertEqual(set(sent), {"customers", "orders"}, "only the listed tables")
+        self.assertEqual([r["column"] for r in sent["orders"]["relations"]], ["customer_id"], "foreign keys from the database")
+        run_ids = {r["run_id"] for r in client.records}
+        self.assertEqual(len(run_ids), 1)
+        self.assertEqual(sorted(f["table"] for f in client.finished), ["customers", "orders"], "each table finished as a snapshot")
+        self.assertEqual({f["run_id"] for f in client.finished}, run_ids)
+
     def test_folder_connector_runs_as_its_owner(self):
         from llmwiki.connector_worker import run_connector
 

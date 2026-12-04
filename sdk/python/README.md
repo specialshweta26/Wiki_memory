@@ -96,6 +96,10 @@ sync_snapshot(sql_database("postgresql://.../crm", resolve_foreign_keys=True), c
               records={"accounts": {"entity_type": "customer"}})
 ```
 
+In the web app, a "SQL database" connector (Settings → Connectors) does the same on a schedule. The connection
+string stays on the connector worker as an environment variable, and `.csv` files added to a project are
+imported as records automatically.
+
 For sources that only list what exists now, `sync_snapshot(data, connector=..., pipeline_name=...)` removes
 whatever the run did not mention (an empty run is refused unless `allow_empty=True`).
 

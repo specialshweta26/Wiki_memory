@@ -727,6 +727,8 @@ pub fn run() {
             commands::knowledge_graph::kg_atlas,
             commands::knowledge_graph::kg_arrange,
             commands::knowledge_graph::kg_remove_source,
+            commands::csv_records::records_import_csv,
+            commands::csv_records::records_remove_csv,
             commands::search::get_page_links,
             commands::external_search::web_search,
             commands::external_search::anytxt_search,

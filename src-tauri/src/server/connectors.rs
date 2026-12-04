@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS llmwiki_connectors_project ON llmwiki_connectors (pro
 "#;
 
 /// Kinds the connector worker knows how to run.
-pub const KINDS: &[&str] = &["folder", "rest_api"];
+pub const KINDS: &[&str] = &["folder", "rest_api", "sql_database"];
 /// A run silent for this long is considered dead and may be claimed again.
 const STALE_AFTER: &str = "2 hours";
 
@@ -179,6 +179,22 @@ pub fn validate(input: &ConnectorInput) -> Result<(String, String, Value), Strin
         }
         "rest_api" if !config.get("client").is_some_and(Value::is_object) || !config.get("resources").is_some_and(Value::is_array) => {
             return Err("a REST API connector needs config.client and config.resources (dlt rest_api config)".into());
+        }
+        "sql_database" => {
+            // The connection string holds a password: it always lives in the worker's environment.
+            let connection = config.get("connection").and_then(Value::as_str).unwrap_or("").trim();
+            let env = connection.strip_prefix("env:").map(str::trim).unwrap_or("");
+            if env.is_empty() || !env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("a SQL database connector needs config.connection as \"env:NAME\" (the connection string is set on the connector worker)".into());
+            }
+            if let Some(tables) = config.get("tables") {
+                if !tables.as_array().is_some_and(|t| t.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))) {
+                    return Err("config.tables must be a list of table names".into());
+                }
+            }
+            if config.get("schema").is_some_and(|s| !s.is_string()) {
+                return Err("config.schema must be a schema name".into());
+            }
         }
         _ => {}
     }
@@ -336,5 +352,9 @@ mod tests {
         assert!(validate(&ConnectorInput { schedule_minutes: -1, ..input("folder", json!({"path": "/x"})) }).is_err());
         assert!(validate(&ConnectorInput { mode: Some("records".into()), ..input("folder", json!({"path": "/x"})) }).is_ok());
         assert!(validate(&ConnectorInput { mode: Some("graph".into()), ..input("folder", json!({"path": "/x"})) }).is_err());
+        assert!(validate(&input("sql_database", json!({"connection": "env:CRM_DB_URL", "tables": ["customers", "orders"]}))).is_ok());
+        assert!(validate(&input("sql_database", json!({"connection": "postgresql://u:secret@h/db"}))).is_err(), "never a pasted connection string");
+        assert!(validate(&input("sql_database", json!({"connection": "env:CRM_DB_URL", "tables": "customers"}))).is_err());
+        assert!(validate(&input("sql_database", json!({}))).is_err());
     }
 }

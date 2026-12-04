@@ -1,3 +1,4 @@
+import { removeCsvRecords } from "@/lib/csv-records"
 import { invoke } from "@tauri-apps/api/core"
 import { load } from "@tauri-apps/plugin-store"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -204,6 +205,8 @@ export function buildKnowledgeGraph(projectId: string, projectPath: string, forc
 }
 
 export async function removeSourceFromIndex(projectPath: string, sourcePath: string): Promise<void> {
+  // A CSV's rows were imported as records: they go with it.
+  await removeCsvRecords(projectPath, sourcePath)
   try {
     await invoke("kg_remove_source", { projectPath, sourcePath })
   } catch (err) {

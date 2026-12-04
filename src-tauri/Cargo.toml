@@ -34,6 +34,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2.5.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+csv = "1.4"
 chrono = { version = "0.4", features = ["clock"] }
 tauri-plugin-dialog = "2.7.1"
 pdfium-render = "0.9"

@@ -1376,7 +1376,8 @@
     },
     "kinds": {
       "folder": "工作进程上的文件夹",
-      "rest_api": "REST API（dlt）"
+      "rest_api": "REST API（dlt）",
+      "sql_database": "SQL 数据库（在工作进程上）"
     },
     "modes": {
       "documents": "文档 → Wiki",
@@ -1405,6 +1406,11 @@
     "folderPath": "工作进程上的文件夹路径",
     "folderHint": "必须位于连接器工作进程的 LLM_WIKI_CONNECTOR_ROOTS 内。会同步 Markdown 和文本文件。",
     "restConfig": "dlt rest_api 配置（JSON）",
+    "sqlEnv": "连接字符串变量",
+    "sqlEnvHint": "连接器工作进程上保存连接字符串的环境变量名（postgresql://…、mysql+pymysql://…、mssql+pyodbc://…、sqlite:///…）。连接字符串本身不会保存在这里。",
+    "sqlTables": "表",
+    "sqlTablesHint": "用逗号分隔；留空表示所有表。外键会成为关系。",
+    "sqlSchema": "Schema（可选）",
     "restHint": "client 和 resources 与 dlt 的 rest_api 来源相同；可选 mapping（title_column、url_column、id_column）。"
   }
 }

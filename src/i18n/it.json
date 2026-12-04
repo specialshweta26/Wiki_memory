@@ -1376,7 +1376,8 @@
     },
     "kinds": {
       "folder": "Cartella sul worker",
-      "rest_api": "API REST (dlt)"
+      "rest_api": "API REST (dlt)",
+      "sql_database": "Database SQL (sul worker)"
     },
     "modes": {
       "documents": "Documenti → wiki",
@@ -1405,6 +1406,11 @@
     "folderPath": "Percorso della cartella sul worker",
     "folderHint": "Deve trovarsi dentro LLM_WIKI_CONNECTOR_ROOTS sul worker. Vengono sincronizzati file Markdown e di testo.",
     "restConfig": "Configurazione rest_api di dlt (JSON)",
+    "sqlEnv": "Variabile della stringa di connessione",
+    "sqlEnvHint": "Il nome di una variabile d'ambiente del worker dei connettori che contiene la stringa di connessione (postgresql://…, mysql+pymysql://…, mssql+pyodbc://…, sqlite:///…). La stringa non viene mai salvata qui.",
+    "sqlTables": "Tabelle",
+    "sqlTablesHint": "Separate da virgole; vuoto per tutte. Le chiavi esterne diventano relazioni.",
+    "sqlSchema": "Schema (facoltativo)",
     "restHint": "client e resources come nella sorgente rest_api di dlt; mapping facoltativo (title_column, url_column, id_column)."
   }
 }

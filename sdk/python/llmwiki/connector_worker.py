@@ -18,7 +18,10 @@ Environment:
 - ``LLM_WIKI_CONNECTOR_STATE``: where each connector's dlt state is kept
   (default ``~/.llm-wiki-connectors``). Keep it between runs.
 - Secrets: a config value ``"env:NAME"`` is read from this process's
-  environment; secrets are never stored by the server.
+  environment; secrets are never stored by the server. A ``sql_database``
+  connector's connection string is always one (``"connection":
+  "env:CRM_DB_URL"``); install the database's driver here (``psycopg2-binary``
+  for Postgres, ``pymysql`` for MySQL).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import socket
 import sys
 import time
 import traceback
+import uuid
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -54,6 +58,12 @@ def resolve_env(value: Any) -> Any:
     return value
 
 
+def sqlalchemy_url(url: str) -> str:
+    """``postgres://`` (Heroku, Supabase, many dashboards) as SQLAlchemy spells it."""
+    url = str(url or "").strip()
+    return "postgresql://" + url[len("postgres://"):] if url.startswith("postgres://") else url
+
+
 def allowed_roots(raw: str | None = None) -> list[Path]:
     text = os.environ.get("LLM_WIKI_CONNECTOR_ROOTS", "") if raw is None else raw
     return [Path(p).expanduser().resolve() for p in text.split(":") if p.strip()]
@@ -76,6 +86,15 @@ def build_source(connector: dict[str, Any], roots: list[Path]) -> Any:
         from llmwiki.dlt_sources import folder_files
 
         return folder_files(str(check_folder(str(config.get("path", "")), roots)))
+    if kind == "sql_database":
+        from dlt.sources.sql_database import sql_database
+
+        kwargs: dict[str, Any] = {"credentials": sqlalchemy_url(resolve_env(config.get("connection"))), "resolve_foreign_keys": True}
+        if config.get("tables"):
+            kwargs["table_names"] = list(config["tables"])
+        if config.get("schema"):
+            kwargs["schema"] = config["schema"]
+        return sql_database(**kwargs)
     if kind == "rest_api":
         from dlt.sources.rest_api import rest_api_source
 
@@ -116,7 +135,19 @@ def run_connector(
     mode = connector.get("mode") or "documents"
     if mode == "records" and isinstance(given.get("records"), dict):
         mapping["records"] = given["records"]
-    destination = agilitas_mind(connector=connector["connector"], client=target, mode=mode, on_result=count, **mapping)
+    # A database is read in full each run: a snapshot, so rows deleted upstream go too.
+    snapshot = connector.get("kind") == "sql_database" and mode != "messages"
+    run_id = f"run_{uuid.uuid4().hex}" if snapshot else None
+    tables: list[str] = []
+    destination = agilitas_mind(
+        connector=connector["connector"],
+        client=target,
+        mode=mode,
+        on_result=count,
+        run_id=run_id,
+        on_table=lambda name: tables.append(name) if name not in tables else None,
+        **mapping,
+    )
     pipeline = dlt.pipeline(
         f"connector_{connector['id']}",
         destination=destination,
@@ -124,6 +155,9 @@ def run_connector(
     )
     info = pipeline.run(build_source(connector, roots))
     info.raise_on_failed_jobs()
+    if run_id:
+        for name in tables:
+            count(target.sync_finish(connector["connector"], table=name, run_id=run_id))
     return {key: totals.get(key, 0) for key in SUMMARY_KEYS}
 
 

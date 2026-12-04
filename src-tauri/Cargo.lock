@@ -4855,6 +4855,7 @@ dependencies = [
  "base64 0.22.1",
  "calamine 0.34.0",
  "chrono",
+ "csv",
  "docx-rs",
  "epub",
  "futures",
