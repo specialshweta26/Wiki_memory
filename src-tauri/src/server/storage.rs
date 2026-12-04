@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait_shim::BoxFuture;
@@ -291,9 +291,9 @@ pub struct FileVersion {
     pub created_by: String,
 }
 
-async fn client() -> Result<Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("storage schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "storage", SCHEMA_SQL).await.map_err(|e| format!("storage schema failed: {e}"))?;
     Ok(client)
 }
 

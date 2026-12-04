@@ -16,7 +16,7 @@
 //! project has no indexed sources, callers fall back to the keyword passage
 //! scan in `agent::tools::search_sources`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -191,21 +191,137 @@ pub fn embedding_usable(cfg: &SearchEmbeddingConfig) -> bool {
 
 // ── Connection ──────────────────────────────────────────────────────────
 
-struct CachedClient {
+/// A pooled Postgres connection for one operation (a request, a job step).
+/// It goes back to the pool when the last clone is dropped, and derefs to
+/// `tokio_postgres::Client`. Transactions (`BEGIN … COMMIT`) on it are
+/// private to that operation: no other request's statements can land inside
+/// them, as they could when the whole process shared one connection.
+pub(crate) type Db = Arc<deadpool_postgres::Object>;
+
+struct PoolEntry {
     url: String,
-    client: Arc<Client>,
+    pool: deadpool_postgres::Pool,
 }
 
-fn client_cell() -> &'static tokio::sync::Mutex<Option<CachedClient>> {
-    static CLIENT: OnceLock<tokio::sync::Mutex<Option<CachedClient>>> = OnceLock::new();
-    CLIENT.get_or_init(|| tokio::sync::Mutex::new(None))
+fn pool_cell() -> &'static std::sync::Mutex<Option<PoolEntry>> {
+    static POOL: OnceLock<std::sync::Mutex<Option<PoolEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Writes use explicit BEGIN/COMMIT on the shared connection, so they are
-/// serialised. Reads may run concurrently.
-pub(crate) fn write_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// Connections per process (`LLM_WIKI_DB_POOL`, default 32). Size it to
+/// Postgres `max_connections` divided by instances (or put PgBouncer in front).
+fn pool_size() -> usize {
+    std::env::var("LLM_WIKI_DB_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(32).clamp(2, 1_000)
+}
+
+/// How long a request waits for a free connection before failing.
+const POOL_WAIT: Duration = Duration::from_secs(30);
+
+/// The runtime that owns every pooled connection's socket and driver. A
+/// connection must outlive whoever opened it: a request or a test running on
+/// a short-lived runtime would otherwise take the connection down with it
+/// while another operation is using it.
+fn db_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("llm-wiki-db")
+            .enable_all()
+            .build()
+            .expect("database runtime")
+    })
+}
+
+/// Opens connections on `db_runtime`, whichever runtime asks.
+struct DbRuntimeConnect;
+
+impl deadpool_postgres::Connect for DbRuntimeConnect {
+    fn connect(
+        &self,
+        config: &tokio_postgres::Config,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Client, tokio::task::JoinHandle<()>), tokio_postgres::Error>> + Send + '_>> {
+        let config = config.clone();
+        Box::pin(async move {
+            let opened = db_runtime().spawn(async move {
+                let (client, connection) = config.connect(NoTls).await?;
+                let driver = tokio::spawn(async move {
+                    if let Err(err) = connection.await {
+                        eprintln!("[db] Postgres connection closed: {err}");
+                    }
+                });
+                Ok::<_, tokio_postgres::Error>((client, driver))
+            });
+            match opened.await {
+                Ok(result) => result,
+                Err(join) => std::panic::resume_unwind(join.into_panic()),
+            }
+        })
+    }
+}
+
+fn make_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
+    use deadpool_postgres::{Hook, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+    let config: tokio_postgres::Config = url.parse().map_err(|err| format!("Invalid Postgres URL: {err}"))?;
+    // Each checkout drops connections whose driver died (e.g. its runtime
+    // ended) and runs ROLLBACK, so a transaction an operation left open (an
+    // early error return) can never leak into the next operation. Outside a
+    // transaction it is a no-op.
+    let manager = Manager::from_connect(config, DbRuntimeConnect, ManagerConfig { recycling_method: RecyclingMethod::Custom("ROLLBACK".into()) });
+    Pool::builder(manager)
+        .max_size(pool_size())
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(POOL_WAIT))
+        .create_timeout(Some(CONNECT_TIMEOUT))
+        .recycle_timeout(Some(CONNECT_TIMEOUT))
+        .post_create(Hook::async_fn(|client, _| {
+            Box::pin(async move {
+                // pgvector >= 0.8: keep returning rows when the project filter
+                // removes HNSW candidates. Older versions ignore this setting.
+                let _ = client.batch_execute("SET hnsw.iterative_scan = relaxed_order").await;
+                Ok(())
+            })
+        }))
+        .build()
+        .map_err(|err| format!("Could not create the Postgres pool: {err}"))
+}
+
+/// Schemas already prepared, per database and module.
+fn schemas_ready() -> &'static tokio::sync::Mutex<HashSet<String>> {
+    static READY: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    READY.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()))
+}
+
+/// Run a module's schema SQL (idempotent `CREATE … IF NOT EXISTS`) once per
+/// database per process, instead of on every call: it used to cost several
+/// DDL round trips on every request.
+pub(crate) async fn ensure_once(client: &Client, module: &str, sql: &str) -> Result<(), tokio_postgres::Error> {
+    let key = format!("{}\u{1f}{module}", active_config().and_then(|c| c.url().map(str::to_string)).unwrap_or_default());
+    let mut ready = schemas_ready().lock().await;
+    if ready.contains(&key) {
+        return Ok(());
+    }
+    client.batch_execute(sql).await?;
+    ready.insert(key);
+    Ok(())
+}
+
+/// Per-project write locks: writes to one project are serialised (they
+/// rewrite the same rows), writes to different projects run in parallel.
+/// Transactions also take a Postgres advisory lock (`project_xact_lock`), so
+/// the rule holds across server instances.
+pub(crate) fn write_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if locks.len() > 10_000 {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    locks.entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+}
+
+/// Inside a transaction: hold the project's advisory lock until it ends.
+pub(crate) async fn project_xact_lock(client: &Client, key: &str) -> Result<(), tokio_postgres::Error> {
+    client.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 7))", &[&key]).await.map(|_| ())
 }
 
 fn ensured_dims() -> &'static std::sync::Mutex<BTreeSet<(String, i32)>> {
@@ -213,38 +329,33 @@ fn ensured_dims() -> &'static std::sync::Mutex<BTreeSet<(String, i32)>> {
     DIMS.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
 }
 
-async fn connect(url: &str) -> Result<Arc<Client>, String> {
-    let mut cached = client_cell().lock().await;
-    if let Some(existing) = cached.as_ref() {
-        if existing.url == url && !existing.client.is_closed() {
-            return Ok(existing.client.clone());
+async fn connect(url: &str) -> Result<Db, String> {
+    let pool = {
+        let mut cell = pool_cell().lock().unwrap_or_else(|e| e.into_inner());
+        match cell.as_ref() {
+            Some(entry) if entry.url == url => entry.pool.clone(),
+            _ => {
+                let pool = make_pool(url)?;
+                *cell = Some(PoolEntry { url: url.to_string(), pool: pool.clone() });
+                pool
+            }
         }
-    }
-    let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(url, NoTls))
-        .await
-        .map_err(|_| "Timed out connecting to Postgres".to_string())?
-        .map_err(|err| format!("Could not connect to Postgres: {err}"))?;
-    tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            eprintln!("[SourceIndex] Postgres connection closed: {err}");
-        }
-    });
-    client
-        .batch_execute(SCHEMA_SQL)
+    };
+    let client = pool.get().await.map_err(|err| format!("Could not connect to Postgres: {err}"))?;
+    ensure_once(&client, "source_index", SCHEMA_SQL)
         .await
         .map_err(|err| format!("Could not prepare source index schema (is pgvector installed?): {err}"))?;
-    // pgvector >= 0.8: keep returning rows when the project filter removes
-    // HNSW candidates. Older versions ignore this setting.
-    let _ = client.batch_execute("SET hnsw.iterative_scan = relaxed_order").await;
-    let client = Arc::new(client);
-    *cached = Some(CachedClient {
-        url: url.to_string(),
-        client: client.clone(),
-    });
-    Ok(client)
+    Ok(Arc::new(client))
 }
 
-pub(crate) async fn active_client() -> Result<Arc<Client>, String> {
+/// Pool use, for health checks and metrics: (size, available, waiting).
+pub(crate) fn pool_status() -> Option<(usize, usize, usize)> {
+    let cell = pool_cell().lock().ok()?;
+    let status = cell.as_ref()?.pool.status();
+    Some((status.size, status.available, status.waiting))
+}
+
+pub(crate) async fn active_client() -> Result<Db, String> {
     let cfg = active_config().ok_or_else(|| "Source index is not enabled".to_string())?;
     connect(cfg.url().unwrap_or_default()).await
 }
@@ -868,11 +979,15 @@ pub async fn index_source(
     );
     let effective_from = crate::commands::doc_versions::parse_header_detail(&text).1;
 
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client
         .batch_execute("BEGIN")
         .await
         .map_err(|err| format!("source index transaction failed: {err}"))?;
+    if let Err(err) = project_xact_lock(&client, &key).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(format!("project lock failed: {err}"));
+    }
     let result: Result<(), String> = async {
         if !retired_ids.is_empty() {
             client
@@ -1034,7 +1149,7 @@ pub async fn remove_source(project_path: &str, source_path: &str) -> Result<(), 
     let rel = source_rel_for(project_path, source_path)?;
     let key = project_key(project_path);
     let client = active_client().await?;
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client
         .execute(
             "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2",
@@ -1234,8 +1349,12 @@ async fn index_one_wiki(
         return Err(format!("embedding returned {} vectors for {} wiki chunks", vectors.len(), chunks.len()));
     }
     let dims = vectors.first().map(|v| v.len() as i32).unwrap_or(0);
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("wiki index transaction failed: {err}"))?;
+    if let Err(err) = project_xact_lock(&client, &key).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(format!("project lock failed: {err}"));
+    }
     let result: Result<(), String> = async {
         client
             .execute(
@@ -3511,4 +3630,114 @@ pub(crate) mod tests {
         set_active_config(None);
     }
 
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn configure() -> bool {
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return false;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        true
+    }
+
+    async fn pid(client: &Client) -> i32 {
+        client.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0)
+    }
+
+    /// The old shared connection let one operation's rollback undo another
+    /// operation's write. Each operation now has its own connection.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn transactions_are_private_to_their_operation() {
+        if !configure() {
+            return;
+        }
+        let setup = active_client().await.unwrap();
+        setup.batch_execute("CREATE TABLE IF NOT EXISTS llmwiki_pool_probe (id text PRIMARY KEY)").await.unwrap();
+        let tag = uuid::Uuid::new_v4().to_string();
+        let (a, b) = (format!("{tag}-a"), format!("{tag}-b"));
+
+        let first = active_client().await.unwrap();
+        let second = active_client().await.unwrap();
+        assert_ne!(pid(&first).await, pid(&second).await, "two operations, two connections");
+        first.batch_execute("BEGIN").await.unwrap();
+        first.execute("INSERT INTO llmwiki_pool_probe VALUES ($1)", &[&a]).await.unwrap();
+        // Another request writes while the first is mid-transaction…
+        second.execute("INSERT INTO llmwiki_pool_probe VALUES ($1)", &[&b]).await.unwrap();
+        // …and the first rolls back: only its own write disappears.
+        first.batch_execute("ROLLBACK").await.unwrap();
+        let kept: Vec<String> = setup
+            .query("SELECT id FROM llmwiki_pool_probe WHERE id LIKE $1 ORDER BY id", &[&format!("{tag}%")])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(kept, vec![b.clone()]);
+        setup.execute("DELETE FROM llmwiki_pool_probe WHERE id LIKE $1", &[&format!("{tag}%")]).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn projects_lock_apart_and_advisory_locks_span_connections() {
+        if !configure() {
+            return;
+        }
+        let key_a = format!("/tmp/lock-a-{}", uuid::Uuid::new_v4());
+        let key_b = format!("/tmp/lock-b-{}", uuid::Uuid::new_v4());
+        let held = write_lock_for(&key_a).lock_owned().await;
+        let other = tokio::time::timeout(Duration::from_millis(200), write_lock_for(&key_b).lock_owned()).await;
+        assert!(other.is_ok(), "another project is not blocked");
+        let same = tokio::time::timeout(Duration::from_millis(200), write_lock_for(&key_a).lock_owned()).await;
+        assert!(same.is_err(), "the same project waits");
+        drop(held);
+
+        // Across connections (and so across server instances), the advisory lock excludes.
+        let one = active_client().await.unwrap();
+        let two = active_client().await.unwrap();
+        one.batch_execute("BEGIN").await.unwrap();
+        project_xact_lock(&one, &key_a).await.unwrap();
+        let free: bool = two.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 7))", &[&key_a]).await.unwrap().get(0);
+        assert!(!free, "held by the other connection's transaction");
+        one.batch_execute("COMMIT").await.unwrap();
+        let free: bool = two.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 7))", &[&key_a]).await.unwrap().get(0);
+        assert!(free, "released at commit");
+        two.execute("SELECT pg_advisory_unlock(hashtextextended($1, 7))", &[&key_a]).await.unwrap();
+    }
+
+    /// An operation that returns early inside a transaction must not hand the
+    /// next operation a connection that is still in it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_transaction_left_open_does_not_leak() {
+        if !configure() {
+            return;
+        }
+        let key = format!("/tmp/leak-{}", uuid::Uuid::new_v4());
+        let leaked = active_client().await.unwrap();
+        let leaked_pid = pid(&leaked).await;
+        leaked.batch_execute("BEGIN").await.unwrap();
+        leaked.batch_execute("SET LOCAL application_name = 'leaked'").await.unwrap();
+        project_xact_lock(&leaked, &key).await.unwrap();
+        drop(leaked);
+        // Check out connections until the same backend comes back.
+        let mut held = Vec::new();
+        for _ in 0..pool_size() {
+            let client = active_client().await.unwrap();
+            if pid(&client).await == leaked_pid {
+                let name: String = client.query_one("SELECT current_setting('application_name')", &[]).await.unwrap().get(0);
+                assert_ne!(name, "leaked", "transaction settings are gone");
+                let free: bool = client.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 7))", &[&key]).await.unwrap().get(0);
+                assert!(free, "its locks were released: the transaction was rolled back");
+                client.execute("SELECT pg_advisory_unlock(hashtextextended($1, 7))", &[&key]).await.unwrap();
+                return;
+            }
+            held.push(client);
+        }
+        panic!("the leaked connection never came back to the pool");
+    }
 }

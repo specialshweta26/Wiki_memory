@@ -43,7 +43,7 @@ pub struct MemoryEventStatus {
 }
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("memory events schema: {err}"))
+    crate::commands::source_index::ensure_once(&client, "memory_events", SCHEMA_SQL).await.map_err(|err| format!("memory events schema: {err}"))
 }
 
 /// A new PENDING event for `user_id` in this project; returns its id.

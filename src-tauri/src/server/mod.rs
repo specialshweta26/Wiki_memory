@@ -419,7 +419,10 @@ fn body_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, Reply> {
 fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
     let path = ctx.path.as_str();
     if path == "/health" || path == "/api/v1/health" {
-        return json_reply(200, json!({ "ok": true, "server": "llm-wiki-server", "version": env!("CARGO_PKG_VERSION") }));
+        // Database pool use, so load balancers and dashboards can see pressure.
+        let db = crate::commands::source_index::pool_status()
+            .map(|(size, available, waiting)| json!({ "connections": size, "idle": available, "waiting": waiting }));
+        return json_reply(200, json!({ "ok": true, "server": "llm-wiki-server", "version": env!("CARGO_PKG_VERSION"), "db": db }));
     }
     if !path.starts_with("/api/") {
         return static_file(ctx);

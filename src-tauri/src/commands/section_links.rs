@@ -183,8 +183,7 @@ pub async fn project_links(
     key: &str,
     versions: &HashMap<String, DocVersion>,
 ) -> Result<Vec<SectionLink>, String> {
-    client
-        .batch_execute(SCHEMA_SQL)
+    crate::commands::source_index::ensure_once(&client, "section_links", SCHEMA_SQL)
         .await
         .map_err(|err| format!("section link schema failed: {err}"))?;
     let hashes: HashMap<String, String> = client

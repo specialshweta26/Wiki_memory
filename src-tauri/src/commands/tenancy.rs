@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use crate::commands::source_index::{active_client, write_lock};
+use crate::commands::source_index::{active_client, write_lock_for, project_xact_lock};
 
 pub const KEY_PREFIX: &str = "lwk_";
 
@@ -68,7 +68,7 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
     if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
         return Ok(());
     }
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| db("tenancy schema", err))?;
+    crate::commands::source_index::ensure_once(&client, "tenancy", SCHEMA_SQL).await.map_err(|err| db("tenancy schema", err))?;
     if let Ok(mut set) = READY.get_or_init(Default::default).lock() {
         set.insert(id);
     }
@@ -222,7 +222,7 @@ pub async fn create_shared_workspace(org_id: &str, name: &str, project_path: &Pa
         owner_user_id: None,
         project_path: project_path.to_string_lossy().to_string(),
     };
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for("tenancy").lock_owned().await;
     client
         .execute(
             "INSERT INTO llmwiki_workspaces (id, org_id, name, kind, project_path) VALUES ($1,$2,$3,'shared',$4)",
@@ -263,8 +263,12 @@ pub async fn create_user(org_id: &str, email: &str, name: &str, role: &str, work
         owner_user_id: Some(user.id.clone()),
         project_path: personal_path.to_string_lossy().to_string(),
     };
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for("tenancy").lock_owned().await;
     client.batch_execute("BEGIN").await.map_err(|err| db("create user", err))?;
+    if let Err(err) = project_xact_lock(&client, "tenancy").await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(format!("project lock failed: {err}"));
+    }
     let result: Result<(), String> = async {
         client
             .execute(
@@ -426,7 +430,7 @@ pub async fn identity_for_user(user_id: &str) -> Result<Option<Identity>, String
     Ok(Some(Identity { user, org, workspaces }))
 }
 
-pub(crate) async fn schema_ready() -> Result<std::sync::Arc<Client>, String> {
+pub(crate) async fn schema_ready() -> Result<crate::commands::source_index::Db, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
     Ok(client)

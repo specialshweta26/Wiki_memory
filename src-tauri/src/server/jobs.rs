@@ -44,9 +44,9 @@ ALTER TABLE llmwiki_ingest_jobs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFA
 /// A job whose worker stopped sending heartbeats goes back to the queue.
 const STALE_AFTER: &str = "5 minutes";
 
-async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("jobs schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "jobs", SCHEMA_SQL).await.map_err(|e| format!("jobs schema failed: {e}"))?;
     Ok(client)
 }
 

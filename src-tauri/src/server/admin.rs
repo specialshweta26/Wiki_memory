@@ -37,9 +37,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_invites (
 );
 "#;
 
-pub(crate) async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+pub(crate) async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("admin schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "admin", SCHEMA_SQL).await.map_err(|e| format!("admin schema failed: {e}"))?;
     Ok(client)
 }
 

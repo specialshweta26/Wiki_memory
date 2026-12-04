@@ -38,9 +38,9 @@ CREATE INDEX IF NOT EXISTS llmwiki_notifications_user ON llmwiki_notifications (
 const MAX_COMMENT_CHARS: usize = 4_000;
 const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
 
-async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("collaboration schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "collab", SCHEMA_SQL).await.map_err(|e| format!("collaboration schema failed: {e}"))?;
     Ok(client)
 }
 

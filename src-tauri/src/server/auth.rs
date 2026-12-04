@@ -24,10 +24,10 @@ CREATE TABLE IF NOT EXISTS llmwiki_sessions (
 CREATE INDEX IF NOT EXISTS llmwiki_sessions_user ON llmwiki_sessions (user_id);
 "#;
 
-async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     // Admin schema adds the columns sign-in checks (disabled_at).
     let client = super::admin::client().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("auth schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "auth", SCHEMA_SQL).await.map_err(|e| format!("auth schema failed: {e}"))?;
     Ok(client)
 }
 

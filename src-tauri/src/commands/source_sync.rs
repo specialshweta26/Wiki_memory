@@ -265,7 +265,7 @@ fn folder_context(connector: &str, table: &str, doc: &SyncDocument) -> String {
 pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncRequest) -> Result<SyncOutcome, String> {
     check_request(connector, req)?;
     let client = active_client().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("source sync schema: {err}"))?;
+    crate::commands::source_index::ensure_once(&client, "source_sync", SCHEMA_SQL).await.map_err(|err| format!("source sync schema: {err}"))?;
     let key = project_key(project_path);
     let table = req.table.as_str();
     let root = Path::new(project_path);
@@ -369,7 +369,7 @@ pub async fn finish_snapshot(project_path: &str, connector: &str, req: &Snapshot
         return Err("runId is required".to_string());
     }
     let client = active_client().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("source sync schema: {err}"))?;
+    crate::commands::source_index::ensure_once(&client, "source_sync", SCHEMA_SQL).await.map_err(|err| format!("source sync schema: {err}"))?;
     let key = project_key(project_path);
     let table = req.table.as_str();
     let seen: i64 = client

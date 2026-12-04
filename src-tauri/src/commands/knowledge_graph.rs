@@ -25,7 +25,7 @@ use crate::agent::provider::{LlmClient, LlmConfig};
 use crate::agent::tools::trim_text;
 use crate::agent::types::AgentReference;
 use crate::commands::source_index::{
-    active_client, build_tsquery, page_label, project_key, sha256_hex, source_rel_for, write_lock,
+    active_client, build_tsquery, page_label, project_key, sha256_hex, source_rel_for, write_lock_for, project_xact_lock,
 };
 
 const DEFAULT_TENANT: &str = "local";
@@ -184,8 +184,7 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
     if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
         return Ok(());
     }
-    client
-        .batch_execute(SCHEMA_SQL)
+    crate::commands::source_index::ensure_once(&client, "knowledge_graph", SCHEMA_SQL)
         .await
         .map_err(|err| db_error("Could not prepare knowledge graph schema", err))?;
     if let Ok(mut set) = READY.get_or_init(Default::default).lock() {
@@ -814,7 +813,7 @@ pub async fn build_source_graph(
 /// nothing else supports (forced rebuilds and source deletion).
 async fn clear_source_graph(client: &Client, key: &str, rel: &str) -> Result<(), String> {
     let db = |err: tokio_postgres::Error| db_error("graph clear failed", err);
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client
         .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
         .await
@@ -853,8 +852,12 @@ pub(crate) async fn store_extractions(
     current_hashes: &[String],
     model: &str,
 ) -> Result<(usize, usize), String> {
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
+    if let Err(err) = project_xact_lock(&client, &key).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(format!("project lock failed: {err}"));
+    }
     let result = store_extractions_inner(client, key, rel, extractions, current_hashes, model, &[], &HashMap::new()).await;
     match result {
         Ok(counts) => {
@@ -1196,9 +1199,65 @@ pub struct RecordGraph {
     pub description: String,
     /// "{connector}/{table}", stated as a fact so every row has one.
     pub listed_in: String,
+    /// The table's own entity (`listed_in` links to it): what structured
+    /// data exists, its columns and keys. Its key and description.
+    pub table_key: String,
+    pub table_description: String,
     /// (column, value)
     pub attributes: Vec<(String, String)>,
     pub relations: Vec<RecordLink>,
+    /// Columns whose value is a thing of its own (country, status, team):
+    /// linked to one shared entity per value, so rows meet there.
+    pub values: Vec<RecordValue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecordValue {
+    pub column: String,
+    pub value: String,
+    /// "country" for column "country": entities of compatible types join.
+    pub entity_type: String,
+}
+
+impl RecordValue {
+    /// One entity per (type, value) across tables and connectors.
+    pub fn key(&self) -> String {
+        format!("value {} {}", type_token(&self.entity_type), canonical_key(&self.value))
+    }
+}
+
+/// Entity types that may be the same thing (a `customer` row and an
+/// `organization` from documents); anything joins `other`.
+const TYPE_FAMILIES: &[&[&str]] = &[
+    &["organization", "company", "customer", "client", "vendor", "supplier", "account", "partner", "employer", "brand", "team", "department"],
+    &["person", "employee", "user", "contact", "member", "customer", "author", "owner", "manager", "staff", "lead"],
+    &["place", "country", "city", "location", "region", "state", "site", "office", "address"],
+    &["product", "item", "sku", "service", "plan", "tool", "software"],
+    &["project", "initiative", "program", "programme"],
+    &["event", "meeting", "incident", "order", "purchase", "transaction"],
+    &["document", "file", "report", "contract", "policy", "page"],
+];
+
+pub(crate) fn types_compatible(a: &str, b: &str) -> bool {
+    let (a, b) = (type_token(a), type_token(b));
+    if a == b || a.is_empty() || b.is_empty() || a == "other" || b == "other" {
+        return true;
+    }
+    let (sa, sb) = (crate::commands::source_sync::singular(&a), crate::commands::source_sync::singular(&b));
+    sa == sb || TYPE_FAMILIES.iter().any(|f| f.contains(&sa.as_str()) && f.contains(&sb.as_str()))
+}
+
+/// A cell that is a date ("2024-03-01", "2024-03-01T10:00:00Z", "1 March
+/// 2024"), as YYYY-MM-DD: it dates the fact (temporal questions).
+pub(crate) fn cell_date(value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.len() < 8 || v.len() > 40 || !v.chars().any(|c| c.is_ascii_digit()) || v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') && !v.contains('-') {
+        return None;
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+        return Some(d.to_string());
+    }
+    crate::commands::memory::parse_when(v).map(|t| t.date_naive().to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1227,9 +1286,21 @@ fn record_extraction(record: &RecordGraph, chunks: &[ChunkText], names: &HashMap
         confidence: Some(1.0),
         ..Default::default()
     };
-    let mut facts = vec![fact("listed_in", &record.listed_in, false, format!("{} is a {} record in {}", record.name, record.entity_type, record.listed_in), &record.name)];
+    let mut facts = Vec::new();
+    if record.table_key.is_empty() {
+        facts.push(fact("listed_in", &record.listed_in, false, format!("{} is a {} record in {}", record.name, record.entity_type, record.listed_in), &record.name));
+    } else {
+        facts.push(fact("listed_in", &record.table_key, true, format!("{} is a {} record in {}", record.name, record.entity_type, record.listed_in), &record.name));
+    }
     for (column, value) in &record.attributes {
-        facts.push(fact(column, value, false, format!("{} — {}: {}", record.name, column.replace('_', " "), value), value));
+        let mut f = fact(column, value, false, format!("{} — {}: {}", record.name, column.replace('_', " "), value), value);
+        if let Some(date) = cell_date(value) {
+            f.date = date;
+        }
+        facts.push(f);
+    }
+    for v in &record.values {
+        facts.push(fact(&v.column, &v.key(), true, format!("{} — {}: {}", record.name, v.column.replace('_', " "), v.value), &v.value));
     }
     for link in &record.relations {
         let target = names.get(&link.key).unwrap_or(&link.placeholder);
@@ -1296,7 +1367,9 @@ async fn resolve_record_entity(
             if !taken && !canonical.is_empty() {
                 client
                     .execute(
-                        "UPDATE llmwiki_kg_entities SET name = $2, canonical_key = $3, entity_type = $4, description = $5, \
+                        "UPDATE llmwiki_kg_entities SET name = $2, canonical_key = $3, \
+                         entity_type = CASE WHEN entity_type = 'other' THEN $4 ELSE entity_type END, \
+                         description = CASE WHEN $5 = '' THEN description WHEN description = '' OR description LIKE '% record % in %' OR description LIKE 'Table %' THEN $5 ELSE description END, \
                          search_text = $2 || ' ' || array_to_string(aliases, ' '), updated_at = now() WHERE id = $1",
                         &[&id, &name, &canonical, &entity_type, &trim_text(description, 400)],
                     )
@@ -1314,7 +1387,11 @@ async fn resolve_record_entity(
                 }
             } else {
                 client
-                    .execute("UPDATE llmwiki_kg_entities SET entity_type = $2, description = $3, updated_at = now() WHERE id = $1", &[&id, &entity_type, &trim_text(description, 400)])
+                    .execute(
+                        "UPDATE llmwiki_kg_entities SET entity_type = CASE WHEN entity_type = 'other' THEN $2 ELSE entity_type END, \
+                         description = CASE WHEN $3 = '' THEN description WHEN description = '' OR description LIKE '% record % in %' OR description LIKE 'Table %' THEN $3 ELSE description END, updated_at = now() WHERE id = $1",
+                        &[&id, &entity_type, &trim_text(description, 400)],
+                    )
                     .await
                     .map_err(db)?;
             }
@@ -1323,14 +1400,17 @@ async fn resolve_record_entity(
     }
     let id = match name.map(str::trim).filter(|n| !n.is_empty()) {
         Some(name) => {
+            // A document entity of the same name that no row claims, and of a
+            // type that can be the same thing (a customer row must not join a place).
             let shared = client
                 .query_opt(
-                    "SELECT n.id FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND n.canonical_key = $2 AND cardinality(n.acl) = 0 \
+                    "SELECT n.id, n.entity_type FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND n.canonical_key = $2 AND cardinality(n.acl) = 0 \
                      AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_records r WHERE r.project_key = $1 AND r.entity_id = n.id)",
                     &[&key, &canonical_key(name)],
                 )
                 .await
-                .map_err(db)?;
+                .map_err(db)?
+                .filter(|row| types_compatible(&row.get::<_, String>(1), &entity_type));
             match shared {
                 Some(row) => {
                     let id: i64 = row.get(0);
@@ -1384,13 +1464,25 @@ pub async fn store_record_graph(project_path: &str, source_path: &str, record: &
     let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
+    if let Err(err) = project_xact_lock(&client, &key).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(format!("project lock failed: {err}"));
+    }
     let result = async {
         let mut seed: HashMap<String, i64> = HashMap::new();
         let mut names: HashMap<String, String> = HashMap::new();
         let id = resolve_record_entity(&client, &key, &record.key, Some(&record.name), &record.key, &record.entity_type, &record.description).await?;
         seed.insert(canonical_key(&record.key), id);
+        if !record.table_key.is_empty() {
+            let table = resolve_record_entity(&client, &key, &record.table_key, Some(&format!("{} table", record.listed_in)), &record.listed_in, "dataset_table", &record.table_description).await?;
+            seed.insert(canonical_key(&record.table_key), table);
+        }
+        for v in &record.values {
+            let value = resolve_record_entity(&client, &key, &v.key(), Some(&v.value), &v.value, &v.entity_type, "").await?;
+            seed.insert(canonical_key(&v.key()), value);
+        }
         for link in &record.relations {
             let target = resolve_record_entity(&client, &key, &link.key, None, &link.placeholder, &link.entity_type, "").await?;
             seed.insert(canonical_key(&link.key), target);
@@ -3187,7 +3279,7 @@ mod tests {
         let first_calls = calls.load(Ordering::SeqCst);
         let client = active_client().await.unwrap();
         let key = project_key(&project);
-        let open_facts = |client: std::sync::Arc<Client>, key: String| async move {
+        let open_facts = |client: crate::commands::source_index::Db, key: String| async move {
             client
                 .query_one("SELECT count(*) FROM llmwiki_kg_facts WHERE project_key = $1 AND invalid_at IS NULL", &[&key])
                 .await
@@ -3299,7 +3391,7 @@ pub(crate) async fn remap_resplit_evidence(
         )
         .await
         .map_err(|err| db_error("evidence lookup failed", err))?;
-    let _guard = super::source_index::write_lock().lock().await;
+    let _guard = super::source_index::write_lock_for(&key).lock_owned().await;
     for row in rows {
         let fact_id: i64 = row.get(0);
         let old_hash: String = row.get(1);

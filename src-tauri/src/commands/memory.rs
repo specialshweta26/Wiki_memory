@@ -28,7 +28,7 @@ use tokio_postgres::Client;
 
 use crate::agent::provider::{LlmClient, LlmConfig};
 use crate::commands::search::SearchEmbeddingConfig;
-use crate::commands::source_index::{active_client, embed_texts, embedding_usable, project_key, vector_literal, write_lock};
+use crate::commands::source_index::{active_client, embed_texts, embedding_usable, project_key, vector_literal, write_lock_for};
 
 const RRF_K: f64 = 60.0;
 const DUPLICATE_SIMILARITY: f64 = 0.92;
@@ -119,7 +119,7 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
     if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
         return Ok(());
     }
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| db("memory schema", err))?;
+    crate::commands::source_index::ensure_once(&client, "memory", SCHEMA_SQL).await.map_err(|err| db("memory schema", err))?;
     if let Ok(mut set) = READY.get_or_init(Default::default).lock() {
         set.insert(id);
     }
@@ -1321,7 +1321,7 @@ pub async fn update_memory(project_path: &str, id: i64, content: &str, embedding
         Some((m, d, l)) => (Some(m), Some(d), Some(l)),
         None => (None, None, None),
     };
-    let _guard = write_lock().lock().await;
+    let _guard = write_lock_for(&key).lock_owned().await;
     let old = client
         .query_opt("SELECT content FROM llmwiki_memories WHERE id = $1 AND project_key = $2", &[&id, &key])
         .await

@@ -53,7 +53,7 @@ pub struct MemoryProfile {
 }
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("memory profile schema: {err}"))
+    crate::commands::source_index::ensure_once(&client, "memory_profile", SCHEMA_SQL).await.map_err(|err| format!("memory profile schema: {err}"))
 }
 
 /// Which memories the profile covers, as a comparable string: how many are

@@ -45,9 +45,9 @@ pub const KINDS: &[&str] = &["folder", "rest_api", "sql_database"];
 /// A run silent for this long is considered dead and may be claimed again.
 const STALE_AFTER: &str = "2 hours";
 
-async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("connectors schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "connectors", SCHEMA_SQL).await.map_err(|e| format!("connectors schema failed: {e}"))?;
     Ok(client)
 }
 

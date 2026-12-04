@@ -39,9 +39,9 @@ CREATE INDEX IF NOT EXISTS llmwiki_project_members_user ON llmwiki_project_membe
 pub const VISIBILITIES: &[&str] = &["private", "shared", "org"];
 pub const ROLES: &[&str] = &["owner", "editor", "viewer"];
 
-async fn client() -> Result<std::sync::Arc<tokio_postgres::Client>, String> {
+async fn client() -> Result<crate::commands::source_index::Db, String> {
     let client = tenancy::schema_ready().await?;
-    client.batch_execute(SCHEMA_SQL).await.map_err(|e| format!("projects schema failed: {e}"))?;
+    crate::commands::source_index::ensure_once(&client, "projects", SCHEMA_SQL).await.map_err(|e| format!("projects schema failed: {e}"))?;
     Ok(client)
 }
 

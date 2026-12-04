@@ -73,7 +73,7 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
     if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
         return Ok(());
     }
-    client.batch_execute(SCHEMA_SQL).await.map_err(|err| format!("conversation schema: {err}"))?;
+    crate::commands::source_index::ensure_once(&client, "conversation", SCHEMA_SQL).await.map_err(|err| format!("conversation schema: {err}"))?;
     if let Ok(mut set) = READY.get_or_init(Default::default).lock() {
         set.insert(id);
     }
