@@ -747,9 +747,11 @@ async function autoIngestImpl(
   // Rows synced in records mode: the server wrote their graph facts from
   // their columns; only the passage is indexed here.
   if (/\.md$/i.test(fileName)) {
-    const head = (await tryReadFile(sp)).slice(0, 4000)
-    if (isRecordSource(head)) {
+    const text = await tryReadFile(sp)
+    if (isRecordSource(text.slice(0, 4000))) {
       await indexSourcePassages(pp, sp, activityId)
+      // Recorded as ingested (no pages of its own), so Sources shows it as done.
+      await saveIngestCache(pp, sourceIdentity, text, [])
       useActivityStore.getState().updateItem(activityId, { status: "done", detail: "Structured record: passage indexed" })
       return []
     }

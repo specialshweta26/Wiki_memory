@@ -29,6 +29,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { importSourceUrls, parseImportUrls, type UrlImportResult } from "@/lib/url-source-import"
 import { listIngestedSourceIdentities } from "@/lib/ingest-cache"
 import { getQueue, subscribeIngestQueue, type IngestTask } from "@/lib/ingest-queue"
+import { SERVER_MODE } from "@/web/shims/server"
+import { uploadLocalFolder } from "@/web/upload-folder"
 
 const SOURCE_TREE_INITIAL_ROWS = 160
 const SOURCE_TREE_LOAD_BATCH = 160
@@ -103,6 +105,11 @@ export function SourcesView() {
     setSourceQuery("")
   }, [project?.id])
 
+  // Ingest runs elsewhere (the server's worker), so look again whenever a
+  // queued source finishes or the list is refreshed.
+  const [statusCheck, setStatusCheck] = useState(0)
+  const finishedTasks = queueSnapshot.filter((task) => task.status === "done").length
+
   useEffect(() => {
     if (!project) {
       setIngestedIdentities([])
@@ -119,7 +126,7 @@ export function SourcesView() {
     return () => {
       active = false
     }
-  }, [project, dataVersion])
+  }, [project, dataVersion, finishedTasks, statusCheck])
 
   useEffect(() => {
     return subscribeIngestQueue((tasks) => setQueueSnapshot([...tasks]))
@@ -157,6 +164,7 @@ export function SourcesView() {
       setRefreshError(String(err))
     } finally {
       await loadSources()
+      setStatusCheck((n) => n + 1)
       setRefreshing(false)
     }
   }
@@ -222,10 +230,29 @@ export function SourcesView() {
   async function handleImportFolder() {
     if (!project) return
 
-    const selected = await open({
-      directory: true,
-      title: t("sources.importSourceFolder"),
-    })
+    // The web app cannot read a folder on your computer from the server:
+    // the browser uploads it first (subfolders kept), then it is imported.
+    let selected: string | string[] | null = null
+    if (SERVER_MODE) {
+      setImporting(true)
+      try {
+        selected = await uploadLocalFolder()
+      } catch (err) {
+        console.error("Failed to upload folder:", err)
+        setImportOutcome(summarizeImportOutcome(null, err))
+        setImporting(false)
+        return
+      }
+      if (!selected) {
+        setImporting(false)
+        return
+      }
+    } else {
+      selected = await open({
+        directory: true,
+        title: t("sources.importSourceFolder"),
+      })
+    }
 
     if (!selected || typeof selected !== "string") return
 

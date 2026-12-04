@@ -22,6 +22,7 @@ pub(crate) mod collab;
 #[rustfmt::skip]
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
+pub(crate) mod fetch_proxy;
 pub(crate) mod connectors;
 pub(crate) mod jobs;
 pub(crate) mod storage;
@@ -504,6 +505,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
             }
         }
         (Method::Post, "/api/v1/upload") => upload(ctx, &identity, &body),
+        (Method::Get, "/api/v1/fetch") => fetch_url(ctx),
         (Method::Get, "/api/v1/file") => file(ctx, &identity),
         (Method::Post, "/api/v1/llm/chat/completions") => proxy_llm(ctx, &body, false),
         (Method::Post, "/api/v1/llm/embeddings") => proxy_llm(ctx, &body, true),
@@ -1560,6 +1562,33 @@ fn static_file(ctx: &Ctx) -> Reply {
     match std::fs::read(&path) {
         Ok(bytes) => reply(200, bytes, content_type(&path), vec![Header::from_bytes("Cache-Control", cache).unwrap()]),
         Err(_) => error(404, format!("The web app is not built: {} is missing", path.display())),
+    }
+}
+
+// ── Web fetch (fetch_proxy.rs) ───────────────────────────────────────────
+
+/// `GET /api/v1/fetch?url=…`: a public page's bytes, for the browser app
+/// (which CORS stops from reading most sites). Sent as a download with the
+/// page's status and type in `X-Upstream-*` headers, so a fetched HTML page
+/// never runs on this origin.
+fn fetch_url(ctx: &Ctx) -> Reply {
+    let Some(url) = ctx.param("url").filter(|u| !u.trim().is_empty()) else {
+        return error(400, "url is required");
+    };
+    match block_on(fetch_proxy::fetch(&url)) {
+        Ok(page) => {
+            let headers = [
+                ("Content-Disposition", "attachment".to_string()),
+                ("Content-Security-Policy", "sandbox; default-src 'none'".to_string()),
+                ("Cache-Control", "no-store".to_string()),
+                ("X-Upstream-Status", page.status.to_string()),
+                ("X-Upstream-Content-Type", page.content_type.replace(['\r', '\n'], " ")),
+                ("X-Upstream-Url", page.final_url.replace(['\r', '\n'], "")),
+            ];
+            let extra = headers.iter().filter_map(|(name, value)| Header::from_bytes(*name, value.as_bytes()).ok()).collect();
+            reply(200, page.body, "application/octet-stream", extra)
+        }
+        Err(e) => error(502, e),
     }
 }
 

@@ -109,9 +109,13 @@ function isSameOrInside(path: string, parent: string): boolean {
   return p === base || p.startsWith(`${base}/`)
 }
 
-function isProjectScopedImport(projectPath: string, selectedFolder: string): boolean {
+export function isProjectScopedImport(projectPath: string, selectedFolder: string): boolean {
   const pp = stripTrailingSlash(projectPath)
   const sourceRoot = stripTrailingSlash(selectedFolder)
+  // The web app stages browser uploads in `.uploads` of the user's personal
+  // workspace, which is also the Personal project's folder: staging is not
+  // project content, so importing from it is allowed.
+  if (isSameOrInside(sourceRoot, `${pp}/.uploads`) && sourceRoot.toLowerCase() !== `${pp}/.uploads`.toLowerCase()) return false
   return isSameOrInside(pp, sourceRoot) || isSameOrInside(sourceRoot, pp)
 }
 
