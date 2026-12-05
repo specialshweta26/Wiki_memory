@@ -497,6 +497,7 @@
     "languageHint": "Interface language (wiki content follows source material language)",
     "categories": {
       "connectors": "Connectors",
+      "graphHealth": "Graph health",
       "memory": "Memory",
       "general": "General",
       "llm": "LLM Models",
@@ -1352,6 +1353,49 @@
       "usedMemory": "Used memory ({{count}})",
       "usedTitle": "Memories in this answer's context. They shape the answer but are not evidence."
     }
+  },
+  "graphHealth": {
+    "title": "Graph health",
+    "subtitle": "How trustworthy the knowledge graph is: facts backed by a source, statements that disagree, and things recorded twice.",
+    "coverage": "Facts with a source",
+    "coverageHint": "{{count}} without one",
+    "facts": "Current facts",
+    "entities": "{{count}} entities",
+    "conflicts": "Open contradictions",
+    "ended": "{{count}} ended by newer facts",
+    "duplicates": "Likely duplicates",
+    "merges": "{{count}} merges",
+    "placeholders": "Unfilled placeholders",
+    "placeholdersHint": "Rows pointed at but not synced",
+    "orphans": "Entities with no facts",
+    "sources": "{{count}} sources",
+    "origin": {
+      "documents": "From documents",
+      "records": "From records",
+      "conversations": "From conversations"
+    },
+    "conflictsTitle": "Contradictions",
+    "check": "Check now",
+    "conflictsHint": "One-value relations ({{relations}}, and any marked \"functional\" in ontology.json). When every statement is dated, the newest wins automatically; the rest are listed here.",
+    "noConflicts": "No open contradictions.",
+    "keepThis": "Keep this",
+    "duplicatesTitle": "Likely duplicates",
+    "review": "Review with AI",
+    "reviewing": "Reviewing…",
+    "reviewed": "Reviewed {{reviewed}}: merged {{merged}}, kept apart {{apart}}, {{suggested}} left for you.",
+    "duplicatesHint": "Pairs that look like one thing (an alias, a company suffix, the same sound) and have compatible types. Two different synced rows are never proposed. Every merge is logged and can be undone.",
+    "noDuplicates": "No likely duplicates.",
+    "signal": {
+      "alias": "alias",
+      "suffix": "name + suffix",
+      "sound": "sounds alike"
+    },
+    "merge": "Merge",
+    "keepApart": "Keep apart",
+    "mergeLog": "Merge log",
+    "movedFolded": "{{moved}} facts moved, {{folded}} joined",
+    "undone": "undone",
+    "undo": "Undo"
   },
   "connectors": {
     "title": "Connectors",

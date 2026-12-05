@@ -178,7 +178,7 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_records (
 );
 "#;
 
-async fn ensure_schema(client: &Client) -> Result<(), String> {
+pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
     static READY: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
     let id = client as *const Client as usize;
     if READY.get_or_init(Default::default).lock().map(|s| s.contains(&id)).unwrap_or(false) {
@@ -341,7 +341,7 @@ pub(crate) fn canonical_key(name: &str) -> String {
     words.join(" ")
 }
 
-fn normalize_predicate(predicate: &str) -> String {
+pub(crate) fn normalize_predicate(predicate: &str) -> String {
     let key = canonical_key(predicate).replace(' ', "_");
     if key.is_empty() {
         "related_to".to_string()
@@ -436,6 +436,11 @@ pub struct Ontology {
 pub struct OntologyTerm {
     pub name: String,
     pub description: String,
+    /// A relation that holds one value at a time (CEO, headquarters, price):
+    /// a newer dated statement closes the older one; undated disagreements
+    /// are listed for review (graph_quality::check_conflicts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub functional: bool,
 }
 
 pub const ONTOLOGY_FILE: &str = "ontology.json";
@@ -465,7 +470,7 @@ pub fn load_ontology(project_path: &str) -> Option<Ontology> {
     }
 }
 
-fn type_token(name: &str) -> String {
+pub(crate) fn type_token(name: &str) -> String {
     name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect::<String>().trim_matches('_').chars().take(40).collect()
 }
 
@@ -799,6 +804,10 @@ pub async fn build_source_graph(
         )
         .await
         .map_err(|err| format!("record graph build failed: {err}"))?;
+    // One-value relations that now disagree: the newer dated one wins.
+    if let Err(err) = crate::commands::graph_quality::check_conflicts(project_path).await {
+        eprintln!("[KnowledgeGraph] conflict check failed: {err}");
+    }
     let status = if !had_graph || force {
         "built"
     } else if to_extract.is_empty() {
@@ -1439,6 +1448,23 @@ async fn resolve_record_entity(
     Ok(id)
 }
 
+/// Set the description of the entity a record key stands for (a synced
+/// table's entity follows its row count), if it exists.
+pub async fn describe_record_entity(project_path: &str, record_key: &str, description: &str) -> Result<(), String> {
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    client
+        .execute(
+            "UPDATE llmwiki_kg_entities n SET description = $3, updated_at = now() FROM llmwiki_kg_records r \
+             WHERE r.project_key = $1 AND r.record_key = $2 AND n.id = r.entity_id AND n.description IS DISTINCT FROM $3",
+            &[&key, &record_key, &trim_text(description, 400)],
+        )
+        .await
+        .map_err(|err| db_error("record description failed", err))?;
+    Ok(())
+}
+
 /// Write a synced row's graph facts from its columns (no LLM). `source_path`
 /// is the row's file; its passages are cut as the passage index cuts them,
 /// so evidence points at the same passages. Re-sending a changed row closes
@@ -1675,6 +1701,10 @@ pub struct GraphFact {
     pub evidence: Vec<GraphEvidenceRef>,
     /// Every source of this fact is a superseded document version.
     pub superseded_by: Option<String>,
+    /// When a newer statement of a one-value relation replaced it
+    /// (graph_quality::check_conflicts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1868,7 +1898,7 @@ pub async fn graph_evidence_near(
     let rows = client
         .query(
             "SELECT f.id, s.name, f.predicate, COALESCE(o.name, f.object_value, ''), f.statement, f.valid_from, f.confidence, \
-                    s.entity_type, o.entity_type \
+                    s.entity_type, o.entity_type, f.valid_to \
              FROM llmwiki_kg_facts f JOIN llmwiki_kg_entities s ON s.id = f.subject_id \
              LEFT JOIN llmwiki_kg_entities o ON o.id = f.object_id \
              LEFT JOIN LATERAL ( \
@@ -1886,7 +1916,8 @@ pub async fn graph_evidence_near(
              + CASE WHEN f.subject_id = ANY($2) AND f.object_id = ANY($2) THEN 1.0 ELSE 0.0 END \
              + CASE WHEN $5 <> '' AND to_tsvector('simple', f.statement) @@ to_tsquery('simple', $5) THEN 3.0 ELSE 0.0 END \
              + CASE WHEN $6 <> '' THEN 5.0 * ts_rank(to_tsvector('simple', f.statement), to_tsquery('simple', $6)) ELSE 0.0 END \
-             + f.confidence) DESC, f.id \
+             + f.confidence \
+             - CASE WHEN f.valid_to IS NOT NULL THEN 2.0 ELSE 0.0 END) DESC, f.id \
              LIMIT $3",
             &[&key, &ids, &max_facts, &primary, &residual_tsquery, &full_tsquery, &name_tsquery, &near_paths, &near_chunks, &viewer],
         )
@@ -1908,6 +1939,7 @@ pub async fn graph_evidence_near(
                     confidence: row.get(6),
                     evidence: Vec::new(),
                     superseded_by: None,
+                    valid_to: row.get(9),
                 },
             )
         })
@@ -2002,9 +2034,10 @@ fn to_agent_fact(fact: &GraphFact) -> crate::agent::types::AgentFact {
         object: fact.object.clone(),
         object_type: fact.object_type.clone(),
         date: fact.date.clone(),
-        statement: match &fact.superseded_by {
-            Some(_) => format!("{} (older version)", fact.statement),
-            None => fact.statement.clone(),
+        statement: match (&fact.superseded_by, &fact.valid_to) {
+            (Some(_), _) => format!("{} (older version)", fact.statement),
+            (None, Some(until)) => format!("{} (until {until}; a newer statement replaced it)", fact.statement),
+            (None, None) => fact.statement.clone(),
         },
         evidence: fact
             .evidence
@@ -2697,6 +2730,15 @@ pub async fn kg_build(
 }
 
 #[tauri::command]
+pub async fn kg_resolve_duplicates(app: tauri::AppHandle, project_id: String, project_path: String, apply: Option<bool>) -> Result<crate::commands::graph_quality::ResolveOutcome, String> {
+    let llm = crate::api_server::llm_config_for_project(&app, &project_id).ok_or("Configure a chat model to review duplicates")?;
+    run_guarded_async("kg_resolve_duplicates", async move {
+        crate::commands::graph_quality::resolve_duplicates(&project_path, &llm, apply.unwrap_or(false), 20).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn kg_build_source(
     app: tauri::AppHandle,
     project_id: String,
@@ -3241,6 +3283,7 @@ mod tests {
                 confidence: 0.9,
                 evidence: vec![GraphEvidenceRef { source_path: "raw/sources/History.pdf".into(), chunk_index: 3, page: Some(312), quote: String::new(), media_path: None, retired: false, heading: String::new() }],
                 superseded_by: None,
+                valid_to: None,
             }],
             chunks: Vec::new(),
         };

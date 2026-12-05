@@ -198,6 +198,7 @@ class MemoryClient:
         id_column: str = "id",
         name_column: str | None = None,
         relations: list[Mapping[str, Any]] | None = None,
+        value_columns: list[str] | None = None,
         run_id: str | None = None,
         project_id: str | None = None,
     ) -> dict[str, Any]:
@@ -217,10 +218,42 @@ class MemoryClient:
             body["nameColumn"] = name_column
         if relations:
             body["relations"] = [dict(r) for r in relations]
+        if value_columns:
+            body["valueColumns"] = list(value_columns)
         if run_id:
             body["runId"] = run_id
         connector_path = urllib.parse.quote(connector, safe="")
         return self._request("POST", self._project_path(project_id, f"/records/{connector_path}"), body=body)
+
+    def record_tables(self, *, project_id: str | None = None) -> list[dict[str, Any]]:
+        """Synced tables (records mode) with their row counts and columns."""
+        return self._request("GET", self._project_path(project_id, "/records/tables")).get("tables") or []
+
+    def query_records(
+        self,
+        table: str,
+        *,
+        connector: str | None = None,
+        filters: list[Mapping[str, Any]] | None = None,
+        group_by: str | None = None,
+        aggregate: Mapping[str, Any] | None = None,
+        order_by: str | None = None,
+        desc: bool = False,
+        limit: int | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Exact counts, sums and filters over synced rows.
+
+        ``filters``: ``[{"column": "status", "op": "eq", "value": "open"}]`` (ops: eq, ne,
+        gt, gte, lt, lte, contains, in, empty, not_empty). ``aggregate``: ``{"op": "sum",
+        "column": "amount"}`` (count, count_distinct, sum, avg, min, max), optionally per
+        ``group_by``. Without an aggregate, matching rows are returned.
+        """
+        body: dict[str, Any] = {"table": table, "filters": [dict(f) for f in filters or []], "desc": desc}
+        for name, value in (("connector", connector), ("groupBy", group_by), ("aggregate", dict(aggregate) if aggregate else None), ("orderBy", order_by), ("limit", limit)):
+            if value is not None:
+                body[name] = value
+        return self._request("POST", self._project_path(project_id, "/records/query"), body=body)
 
     def sync_finish(
         self,

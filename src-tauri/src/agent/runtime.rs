@@ -370,6 +370,9 @@ impl AgentRuntime {
         let should_include_sources = router.should_include_sources || planned_has("source.search");
         let should_search_graph = matches!(router.intent, super::router::QueryIntent::NeedsGraph)
             || planned_has("graph.search");
+        // Counting and adding up over synced tables (records mode): exact,
+        // where search would only see a few similar passages.
+        let should_query_records = planned_has("records.query") || crate::commands::records_query::looks_aggregate(message);
         let should_run_web = request.tools.web
             && (matches!(
                 router.intent,
@@ -998,6 +1001,35 @@ impl AgentRuntime {
                         &event_sink,
                         AgentEvent::tool_end("graph.search", Some(format!("failed: {err}"))),
                     );
+                }
+            }
+        }
+
+        if should_query_records {
+            if let Some(llm) = self.llm_config.as_ref().filter(|cfg| cfg.is_usable_for_backend_http()) {
+                check_cancel(cancellation.as_ref())?;
+                permission_policy.require(AgentCapability::ReadProject)?;
+                let question = planned_queries.get("records.query").map(String::as_str).unwrap_or(message);
+                match crate::commands::records_query::answer_question(&self.project_path, question, llm).await {
+                    Ok(Some(reference)) => {
+                        tool_emit_event(
+                            &mut tool_events,
+                            &mut events,
+                            &event_sink,
+                            AgentToolEvent { tool: "records.query".to_string(), status: "started".to_string(), detail: Some(question.to_string()) },
+                        );
+                        emit_event(&mut events, &event_sink, AgentEvent::ReferenceAdded { reference: reference.clone() });
+                        let detail = reference.title.clone();
+                        references.push(reference);
+                        tool_emit_event(
+                            &mut tool_events,
+                            &mut events,
+                            &event_sink,
+                            AgentToolEvent { tool: "records.query".to_string(), status: "completed".to_string(), detail: Some(detail) },
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => eprintln!("[agent] records.query failed: {err}"),
                 }
             }
         }
@@ -1636,6 +1668,15 @@ impl AgentRuntime {
             }
         }
 
+        if request.retrieval_mode != AgentRetrievalMode::Faithful && crate::commands::records_query::looks_aggregate(message) {
+            if let Some(observation) = self
+                .run_records_query(message, &mut references, &mut tool_events, &mut events, &event_sink)
+                .await
+            {
+                observations.push(observation);
+            }
+        }
+
         for iteration in 0..max_iterations {
             check_cancel(cancellation)?;
             // The last allowed step always finalizes, so a turn that gathered
@@ -2195,6 +2236,37 @@ impl AgentRuntime {
         input
     }
 
+    /// Counting and adding up over synced tables (records mode): the model
+    /// writes a structured query, it runs exactly, and the result becomes a
+    /// cited reference and an observation. None when no table fits.
+    async fn run_records_query(
+        &self,
+        question: &str,
+        references: &mut Vec<AgentReference>,
+        tool_events: &mut Vec<AgentToolEvent>,
+        events: &mut Vec<AgentEvent>,
+        event_sink: &Option<AgentEventSink>,
+    ) -> Option<AgentObservation> {
+        let llm = self.llm_config.as_ref().filter(|cfg| cfg.is_usable_for_backend_http())?;
+        match crate::commands::records_query::answer_question(&self.project_path, question, llm).await {
+            Ok(Some(reference)) => {
+                tool_emit_event(tool_events, events, event_sink, AgentToolEvent { tool: "records.query".to_string(), status: "started".to_string(), detail: Some(question.to_string()) });
+                emit_event(events, event_sink, AgentEvent::tool_start("records.query", Some(question.to_string())));
+                let summary = format!("{}\n{}", reference.title, reference.snippet.clone().unwrap_or_default());
+                let title = reference.title.clone();
+                push_unique_reference(references, events, event_sink, reference);
+                tool_emit_event(tool_events, events, event_sink, AgentToolEvent { tool: "records.query".to_string(), status: "completed".to_string(), detail: Some(title.clone()) });
+                emit_event(events, event_sink, AgentEvent::tool_end("records.query", Some(title)));
+                Some(AgentObservation { tool: "records.query".to_string(), summary })
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("[agent] records.query failed: {err}");
+                None
+            }
+        }
+    }
+
     async fn execute_agent_loop_tool(
         &self,
         request: &AgentChatRequest,
@@ -2239,6 +2311,17 @@ impl AgentRuntime {
             }
         };
         let input_detail = summarize_tool_input(tool, &input);
+
+        if tool == "records.query" {
+            let question = input.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
+            return Ok(self
+                .run_records_query(&question, references, tool_events, events, event_sink)
+                .await
+                .unwrap_or(AgentObservation {
+                    tool: "records.query".to_string(),
+                    summary: "No synced table answers this question; use wiki.search or source.search.".to_string(),
+                }));
+        }
 
         if tool == "shell.exec" {
             if skills.is_empty() {
@@ -2491,6 +2574,10 @@ impl AgentRuntime {
             .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
             .clamp(1, MAX_CHAT_SEARCH_RESULTS);
         match tool {
+            "records.query" => {
+                let query = action.query.as_deref().map(str::trim).filter(|q| !q.is_empty()).unwrap_or(request.message.trim());
+                Ok(serde_json::json!({ "query": query }))
+            }
             "wiki.search" | "source.search" | "graph.search" | "web.search" | "anytxt.search" => {
                 let query = action
                     .query
@@ -2794,6 +2881,7 @@ impl AgentRuntime {
             "wiki.search",
             "source.search",
             "graph.search",
+            "records.query",
             "wiki.write_page",
         ];
         if tools.web {
@@ -2811,7 +2899,7 @@ impl AgentRuntime {
         let skill_context = render_skill_planner_context(skills, skill_mode);
         let workspace = agent_workspace_display(&self.project_path);
         let user = format!(
-            "User request:\n{message}\n\nSkill context:\n{skill_context}\n\nAvailable tools: {}\n\nAgent workspace for generated files: {workspace}\n\nReturn JSON exactly like {{\"toolCalls\":[{{\"tool\":\"wiki.search\",\"query\":\"short query\"}}]}}. Use an empty array when no tool is needed. The skill context and tool list above are already available to the assistant; do not call wiki.search, source.search, graph.search, web.search, anytxt.search, skill.read_file, workspace.write_file, or shell.exec merely to list, explain, or summarize the currently available skills, tools, modes, or agent capabilities. Use wiki.search for factual or topical retrieval. Prefer graph.search for relationships, dependencies, neighborhoods, backlinks, or connections between entities; pass concise entity or concept names instead of the full question. The planner may select both when the answer needs page content and graph structure. Prefer web.search only for current/external information. Prefer anytxt.search only for user files outside the wiki. Use wiki.write_page only when the user explicitly asks to create a wiki page; include path under wiki/ ending in .md and full Markdown content. Existing pages are create-only by default; include allowOverwrite:true only when the user explicitly asks to overwrite or update an existing wiki page. Use skill.read_file for Markdown/reference files inside an active skill directory. Use workspace.write_file for generated artifacts under agent-workspace; do not inline large heredocs or generated file bodies inside shell.exec. Use shell.exec only when a relevant active skill requires a command-line operation after any large files have been written. shell.exec runs from the Agent workspace; commands that generate files must write them under that workspace and must not write to home, Desktop, Downloads, system temp folders, hidden app metadata folders, or skill installation folders.",
+            "User request:\n{message}\n\nSkill context:\n{skill_context}\n\nAvailable tools: {}\n\nAgent workspace for generated files: {workspace}\n\nReturn JSON exactly like {{\"toolCalls\":[{{\"tool\":\"wiki.search\",\"query\":\"short query\"}}]}}. Use an empty array when no tool is needed. The skill context and tool list above are already available to the assistant; do not call wiki.search, source.search, graph.search, web.search, anytxt.search, skill.read_file, workspace.write_file, or shell.exec merely to list, explain, or summarize the currently available skills, tools, modes, or agent capabilities. Use wiki.search for factual or topical retrieval. Prefer graph.search for relationships, dependencies, neighborhoods, backlinks, or connections between entities; pass concise entity or concept names instead of the full question. Use records.query to count, add up, average, rank or list rows of synced tables (CRM, SQL, CSV records); pass the question itself. The planner may select both when the answer needs page content and graph structure. Prefer web.search only for current/external information. Prefer anytxt.search only for user files outside the wiki. Use wiki.write_page only when the user explicitly asks to create a wiki page; include path under wiki/ ending in .md and full Markdown content. Existing pages are create-only by default; include allowOverwrite:true only when the user explicitly asks to overwrite or update an existing wiki page. Use skill.read_file for Markdown/reference files inside an active skill directory. Use workspace.write_file for generated artifacts under agent-workspace; do not inline large heredocs or generated file bodies inside shell.exec. Use shell.exec only when a relevant active skill requires a command-line operation after any large files have been written. shell.exec runs from the Agent workspace; commands that generate files must write them under that workspace and must not write to home, Desktop, Downloads, system temp folders, hidden app metadata folders, or skill installation folders.",
             available.join(", "),
         );
         let client = LlmClient::new(config.clone())?
@@ -4277,6 +4365,7 @@ fn planned_tool_queries(plan: &ModelToolPlan, fallback_query: &str) -> BTreeMap<
             "wiki.search"
                 | "source.search"
                 | "graph.search"
+                | "records.query"
                 | "web.search"
                 | "anytxt.search"
                 | "wiki.write_page"

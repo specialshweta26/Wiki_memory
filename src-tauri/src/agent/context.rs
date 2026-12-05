@@ -89,6 +89,7 @@ fn build_system_context(
     out.push_str("\n\nTool policy:\n");
     out.push_str("- wiki.search retrieves pages for factual or topical questions.\n");
     out.push_str("- graph.search retrieves relationships, neighbors, backlinks, dependencies, and connections between project entities. Prefer it when the requested answer is about how concepts or entities relate, and use concise entity names rather than the full natural-language question.\n");
+    out.push_str("- records.query counts, adds up, averages, ranks or lists rows of synced tables (CRM, SQL databases, CSV files) exactly. Use it for how many / total / per-customer / largest questions over structured data, and trust its numbers over totals added up from passages. Pass the question as query.\n");
     if router.should_hint_web {
         out.push_str("- web.search is available when current or external information is useful.\n");
     }

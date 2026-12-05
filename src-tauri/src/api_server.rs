@@ -397,7 +397,12 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
             | (&Method::Post, ["projects", _, "sync", _, "finish"])
             | (&Method::Post, ["projects", _, "records", _])
             | (&Method::Post, ["projects", _, "memories", "forget-messages"])
-    );
+            | (&Method::Post, ["projects", _, "kg", "conflicts", _])
+            | (&Method::Post, ["projects", _, "kg", "merge"])
+            | (&Method::Post, ["projects", _, "kg", "unmerge"])
+            | (&Method::Post, ["projects", _, "kg", "keep-apart"])
+            | (&Method::Post, ["projects", _, "kg", "resolve"])
+    ) && !matches!(parts, ["projects", _, "records", "query"]);
     let project = match parts {
         ["projects", project_id, _, ..] => match host.resolve_project(project_id) {
             Ok(project) => Some(project),
@@ -461,6 +466,17 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         }
         (&Method::Post, ["projects", project_id, "sync", connector]) => handle_source_sync(host, project_id, connector, body),
         (&Method::Post, ["projects", project_id, "sync", connector, "finish"]) => handle_source_sync_finish(host, project_id, connector, body),
+        (&Method::Get, ["projects", project_id, "kg", "health"]) => handle_kg_quality(host, project_id, "health", ""),
+        (&Method::Get, ["projects", project_id, "kg", "conflicts"]) => handle_kg_quality(host, project_id, "conflicts", ""),
+        (&Method::Post, ["projects", project_id, "kg", "conflicts", "check"]) => handle_kg_quality(host, project_id, "check", ""),
+        (&Method::Post, ["projects", project_id, "kg", "conflicts", "resolve"]) => handle_kg_quality(host, project_id, "resolve-conflict", body),
+        (&Method::Get, ["projects", project_id, "kg", "duplicates"]) => handle_kg_quality(host, project_id, "duplicates", ""),
+        (&Method::Post, ["projects", project_id, "kg", "merge"]) => handle_kg_quality(host, project_id, "merge", body),
+        (&Method::Post, ["projects", project_id, "kg", "unmerge"]) => handle_kg_quality(host, project_id, "unmerge", body),
+        (&Method::Post, ["projects", project_id, "kg", "keep-apart"]) => handle_kg_quality(host, project_id, "keep-apart", body),
+        (&Method::Post, ["projects", project_id, "kg", "resolve"]) => handle_kg_quality(host, project_id, "resolve", body),
+        (&Method::Get, ["projects", project_id, "records", "tables"]) => handle_records_read(host, project_id, None),
+        (&Method::Post, ["projects", project_id, "records", "query"]) => handle_records_read(host, project_id, Some(body)),
         (&Method::Post, ["projects", project_id, "records", connector]) => handle_records_sync(host, project_id, connector, body),
         (&Method::Get, ["projects", project_id, "memories"]) => handle_memory_list(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories"]) => handle_memory_add(host, project_id, body),
@@ -4175,6 +4191,95 @@ fn handle_source_sync(host: &dyn ApiHost, project_id: &str, connector: &str, bod
         "results": outcome.results,
         "queued": queued,
     }))
+}
+
+/// Graph quality (commands/graph_quality.rs): `GET …/kg/health`,
+/// `GET …/kg/conflicts`, `POST …/kg/conflicts/check`, `POST
+/// …/kg/conflicts/resolve {conflictId, keepFact}`, `GET …/kg/duplicates`,
+/// `POST …/kg/merge {keep, merge, reason?}`, `POST …/kg/unmerge {mergeId}`,
+/// `POST …/kg/keep-apart {a, b}`, `POST …/kg/resolve {apply?}` (the model
+/// reviews likely duplicates).
+fn handle_kg_quality(host: &dyn ApiHost, project_id: &str, action: &str, body: &str) -> ApiResponse {
+    use commands::graph_quality as gq;
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let args: Value = if body.trim().is_empty() { json!({}) } else {
+        match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let int = |k: &str| args.get(k).and_then(Value::as_i64);
+    let path = project.path.as_str();
+    let result: Result<Value, String> = match action {
+        "health" => tauri::async_runtime::block_on(gq::health(path)),
+        "conflicts" => tauri::async_runtime::block_on(gq::list_conflicts(path, false)).map(|c| json!({ "conflicts": c })),
+        "check" => tauri::async_runtime::block_on(gq::check_conflicts(path)).and_then(|checked| tauri::async_runtime::block_on(gq::list_conflicts(path, false)).map(|c| json!({ "checked": checked, "conflicts": c }))),
+        "resolve-conflict" => match (int("conflictId"), int("keepFact")) {
+            (Some(c), Some(k)) => tauri::async_runtime::block_on(gq::resolve_conflict(path, c, k)).map(|_| json!({})),
+            _ => return err(400, "conflictId and keepFact are required"),
+        },
+        "duplicates" => tauri::async_runtime::block_on(gq::duplicate_candidates(path, 100)).and_then(|c| tauri::async_runtime::block_on(gq::list_merges(path)).map(|m| json!({ "candidates": c, "merges": m }))),
+        "merge" => match (int("keep"), int("merge")) {
+            (Some(k), Some(m)) => tauri::async_runtime::block_on(gq::merge_entities(path, k, m, args.get("reason").and_then(Value::as_str).unwrap_or(""), "manual")).map(|o| json!(o)),
+            _ => return err(400, "keep and merge are required"),
+        },
+        "unmerge" => match int("mergeId") {
+            Some(m) => tauri::async_runtime::block_on(gq::unmerge(path, m)).map(|o| json!(o)),
+            None => return err(400, "mergeId is required"),
+        },
+        "keep-apart" => match (int("a"), int("b")) {
+            (Some(a), Some(b)) => tauri::async_runtime::block_on(gq::keep_apart(path, a, b, "kept apart by hand")).map(|_| json!({})),
+            _ => return err(400, "a and b are required"),
+        },
+        "resolve" => {
+            let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
+                return err(400, "Configure a chat model to review duplicates");
+            };
+            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            tauri::async_runtime::block_on(gq::resolve_duplicates(path, &llm, apply, 20)).map(|o| json!(o))
+        }
+        _ => return err(404, format!("unknown action {action}")),
+    };
+    match result {
+        Ok(mut value) => {
+            if value.is_object() {
+                value["ok"] = json!(true);
+                value["projectId"] = json!(project.id);
+            }
+            ok(value)
+        }
+        Err(e) if e.contains("unknown") || e.contains("must be") || e.contains("cannot") || e.contains("no merge") => err(400, e),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/records/tables`: synced tables, row counts and columns.
+/// `POST …/records/query` `{ table, connector?, filters, groupBy, aggregate,
+/// orderBy, desc, limit }`: exact counts, sums and rows (records_query).
+fn handle_records_read(host: &dyn ApiHost, project_id: &str, body: Option<&str>) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let result = match body {
+        None => tauri::async_runtime::block_on(commands::records_query::list_tables(&project.path)).map(|tables| json!({ "tables": tables })),
+        Some(body) => match serde_json::from_str::<commands::records_query::RecordQuery>(body) {
+            Ok(q) => tauri::async_runtime::block_on(commands::records_query::query(&project.path, &q)),
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        },
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            value["projectId"] = json!(project.id);
+            ok(value)
+        }
+        Err(e) if e.contains("required") || e.contains("unknown") || e.contains("needs") => err(400, e),
+        Err(e) => err(500, e),
+    }
 }
 
 /// `POST …/records/{connector}` `{ table, entityType?, idColumn?, nameColumn?,

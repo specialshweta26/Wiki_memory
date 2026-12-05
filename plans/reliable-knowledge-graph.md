@@ -98,13 +98,13 @@ Verified in our code:
 |---|---|---|---|
 | 1 | ✅ **CSV files → records mode** (built 2026-12-04, see below). A `.csv` dropped in sources goes through LLM ingest today. | Expensive and lossy for tabular data; Cognee routes CSV to its relational loader. Reuse `sync_records` with the header as columns and the first column or an `id` column as key. | S |
 | 2 | ✅ **SQL database connector kind** (built 2026-12-04, see below). in Settings → Connectors. The connection string is `env:NAME` on the worker; optional table list; records mode by default. | Postgres/MySQL works today only from a script. | S |
-| 3 | **Table / schema entities.** One entity per synced table, with columns, key, FKs and row count in its description. `listed_in` points at it instead of a plain string. | The agent can discover what structured data exists ("what do we know about customers?"), like Cognee's `SchemaTable`. | S |
-| 4 | **Contradiction handling for single-valued relations from documents.** The ontology marks relations `functional` (CEO, headquarters, price). When a fact with a newer `valid_from` arrives for the same subject+predicate, the older one gets `valid_to`; conflicts with no dates are listed for review. | Today "CEO is A" and "CEO is B" are both current. This is Graphiti-style invalidation, but rule-based, with an LLM only for undated ties. | M |
-| 5 | **Entity resolution beyond names.** Embedding candidates over entity names and descriptions, LLM adjudication only for ambiguous pairs, and a type-compatibility check before a record joins a document entity (a `customer` row must not join a `place`). Add a merge log with the reason, and un-merge. | False merges silently corrupt every answer that touches them; missed merges split facts. RAGA and Graphiti both treat this as core. | M–L |
-| 6 | **Categorical values and dates in records.** Low-cardinality columns (country, status, plan) become shared value entities so traversal finds "customers in Norway". Date columns set the fact's `valid_from` / event time. | Matches Cognee's `ColumnValue` and `Timestamp` nodes, but opt-in per column to avoid graph bloat. | S–M |
-| 7 | **Structured query tool for aggregates.** Keep synced rows as JSONB, one table per connector table, and give the agent a read-only, parameterised query tool (filters, group-by, sum/count), with results cited to the rows. | Counts and sums are where graph and vector answers are least reliable. | M–L |
-| 8 | **Graph health report.** Provenance coverage (share of current facts with live evidence), duplicate-entity rate (near-identical names and embeddings), open contradictions, placeholder entities never filled, orphan entities. Shown per project. | Reliability you can't measure decays. Pair it with the existing LoCoMo harness and add LongMemEval for memory. | M |
-| 9 | **Composite foreign keys.** Multi-column FKs; today single-column only. | Needed for order lines and similar join tables. | S |
+| 3 | ✅ **Table / schema entities.** One entity per synced table, with columns, key, FKs and row count in its description. `listed_in` points at it instead of a plain string. | The agent can discover what structured data exists ("what do we know about customers?"), like Cognee's `SchemaTable`. | S |
+| 4 | ✅ **Contradiction handling for single-valued relations from documents.** The ontology marks relations `functional` (CEO, headquarters, price). When a fact with a newer `valid_from` arrives for the same subject+predicate, the older one gets `valid_to`; conflicts with no dates are listed for review. | Today "CEO is A" and "CEO is B" are both current. This is Graphiti-style invalidation, but rule-based, with an LLM only for undated ties. | M |
+| 5 | ✅ (partly: no embeddings) **Entity resolution beyond names.** Embedding candidates over entity names and descriptions, LLM adjudication only for ambiguous pairs, and a type-compatibility check before a record joins a document entity (a `customer` row must not join a `place`). Add a merge log with the reason, and un-merge. | False merges silently corrupt every answer that touches them; missed merges split facts. RAGA and Graphiti both treat this as core. | M–L |
+| 6 | ✅ **Categorical values and dates in records.** Low-cardinality columns (country, status, plan) become shared value entities so traversal finds "customers in Norway". Date columns set the fact's `valid_from` / event time. | Matches Cognee's `ColumnValue` and `Timestamp` nodes, but opt-in per column to avoid graph bloat. | S–M |
+| 7 | ✅ **Structured query tool for aggregates.** Keep synced rows as JSONB, one table per connector table, and give the agent a read-only, parameterised query tool (filters, group-by, sum/count), with results cited to the rows. | Counts and sums are where graph and vector answers are least reliable. | M–L |
+| 8 | ✅ (LongMemEval not added) **Graph health report.** Provenance coverage (share of current facts with live evidence), duplicate-entity rate (near-identical names and embeddings), open contradictions, placeholder entities never filled, orphan entities. Shown per project. | Reliability you can't measure decays. Pair it with the existing LoCoMo harness and add LongMemEval for memory. | M |
+| 9 | ✅ **Composite foreign keys.** Multi-column FKs; today single-column only. | Needed for order lines and similar join tables. | S |
 
 **Suggested order:** 1 → 2 → 3 (cheap, they finish the structured-data story), then 4 and 5 (the main reliability
 work), then 8 to measure it, with 6, 7 and 9 as demand shows.
@@ -139,6 +139,66 @@ work), then 8 to measure it, with 6, 7 and 9 as demand shows.
     the worker's code: 7 added; after a plan change and a deleted order, 1 updated and 1 deleted; then no change.
   - The connector card, the scheduled claim and the CSV path through the ingest queue were not exercised live
     (the project's queue was busy with a large PDF); they share code that the tests cover.
+
+## Status (2026-12-05): gaps 3–9 built
+
+- **Table entities (3).** Every synced table has an entity `<connector>/<table> table` (type `dataset_table`) whose
+  description lists its row count, columns, key and links; each row's `listed_in` points at it.
+- **Shared values and dates (6).**
+  - `valueColumns` (records API, `records={table: {value_columns: [...]}}` in the SDK) turns a column's values into
+    shared entities (`country: Norway`). A value joins an existing document entity of a compatible type.
+  - CSV imports pick such columns automatically: repeated, short, non-numeric, non-date text.
+  - A cell that is a date dates its fact (`valid_from`).
+- **Composite foreign keys (9).** A relation may give `columns: [...]`; the target id is the values joined with `:`
+  (as the SDK keys compound primary keys). dlt `references` with several columns map to it.
+- **Exact counts and sums (7).**
+  - Records mode also keeps each row as JSON (`llmwiki_record_rows`). `records_query` answers filters, group-by,
+    count/sum/avg/min/max and sorted rows with one parameterised statement (column names and values are always
+    parameters).
+  - In chat, a counting question (or the planner choosing `records.query`) makes the model write a structured query,
+    never SQL. The exact result is added as a cited reference.
+  - Also exposed: `GET …/records/tables`, `POST …/records/query`, the `records.query` tool, and
+    `MemoryClient.record_tables()` / `query_records()` in the SDK.
+- **Contradictions (4).**
+  - One-value relations: a default list (ceo, headquarters, founded, price, status, owner, …) plus ontology relations
+    marked `"functional": true`.
+  - After each source's graph build, disagreements are checked. If all are dated, the newest wins and the others get
+    `valid_to`: kept, ranked lower in graph search, and shown to the agent as "until … replaced by a newer
+    statement".
+  - Undated disagreements are listed (`llmwiki_kg_conflicts`) and settled with "Keep this".
+- **Entity resolution (5).**
+  - Candidate pairs come from an alias match, the same name without company suffixes ("Acme" / "Acme Corp"), or the
+    same sound. Types must be compatible (families such as customer ~ organization, country ~ place), and two
+    different synced rows are never proposed.
+  - A record only joins a document entity of a compatible type, so a customer "Mercury" stays apart from the planet.
+  - Merges move facts, records and names to the entity kept. A fact the kept entity already states folds into it,
+    with its evidence. Each merge is logged with its reason (`llmwiki_kg_merges`) and can be undone; an undone merge,
+    or a "keep apart", is remembered (`llmwiki_kg_merge_decisions`).
+  - "Review with AI" asks the model about up to 20 pairs. It merges those judged the same with confidence ≥ 0.85,
+    keeps apart those clearly different, and leaves the rest as suggestions.
+  - Not done: embedding-based candidates (names and aliases only).
+- **Health (8).**
+  - Settings → Graph health (desktop and web) shows: share of current facts with a live source, open contradictions,
+    facts ended by newer ones, likely duplicates, merges, unfilled placeholders, entities with no facts, and facts by
+    origin.
+  - API: `GET …/kg/health`, `…/kg/conflicts`, `…/kg/duplicates`; `POST …/kg/conflicts/check`, `…/kg/conflicts/resolve`,
+    `…/kg/merge`, `…/kg/unmerge`, `…/kg/keep-apart`, `…/kg/resolve`.
+  - Not done: a LongMemEval run (LoCoMo remains the memory benchmark).
+- **Checked live (test server on port 8081, real data):**
+  - The Postgres demo re-synced into the new shape: table entities, `country` value entities, and exact totals
+    through `…/records/query`.
+  - Asked "total order amount per customer, and how many orders are still open?", chat ran one exact query (sum of
+    amount by customer_id) and answered 60,000 / 3,200 and 2 open. Before this step, the same question added numbers
+    from passages and misattributed an order.
+  - On the Company project's document graph: 100% source coverage; 3 duplicate pairs (TPMS ~ Tire Pressure
+    Monitoring System, Lucid Mobile App ~ mobile app, Trojan Battery Company LLC ~ Trojan Battery); and one
+    contradiction that exposes an extraction error ("Lucid Air founded: Lucid Mobile App"). The model review merged
+    nothing on a dry run: it agreed on TPMS and judged the other two different.
+- **Tests:**
+  - Postgres tests cover table and value entities, the type check, fact dates, composite keys, counts and sums,
+    contradictions (dated and undated), merge with fold, undo, and health.
+  - Records written before this round refresh once on their next sync, because the row shape version is part of each
+    row's hash.
 
 ## Sources
 

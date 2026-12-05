@@ -4,6 +4,7 @@ import {
   Binary,
   Brain,
   Plug,
+  HeartPulse,
   Globe,
   Languages,
   Palette,
@@ -43,6 +44,7 @@ import { LlmProviderSection } from "./sections/llm-provider-section"
 import { EmbeddingSection } from "./sections/embedding-section"
 import { MemorySection } from "./sections/memory-section"
 import { ConnectorsSection } from "./sections/connectors-section"
+import { GraphHealthSection } from "./sections/graph-health-section"
 import { SERVER_MODE } from "@/web/shims/server"
 import { MultimodalSection } from "./sections/multimodal-section"
 import { WebSearchSection } from "./sections/web-search-section"
@@ -64,6 +66,7 @@ type CategoryId =
   | "embedding"
   | "memory"
   | "connectors"
+  | "graph-health"
   | "multimodal"
   | "web-search"
   | "network"
@@ -92,6 +95,7 @@ const CATEGORIES: Category[] = [
   { id: "embedding", labelKey: "settings.categories.embedding", icon: Binary },
   { id: "memory", labelKey: "settings.categories.memory", icon: Brain },
   { id: "connectors", labelKey: "settings.categories.connectors", icon: Plug },
+  { id: "graph-health", labelKey: "settings.categories.graphHealth", icon: HeartPulse },
   { id: "multimodal", labelKey: "settings.categories.multimodal", icon: ImageIcon },
   { id: "web-search", labelKey: "settings.categories.webSearch", icon: Globe },
   { id: "network", labelKey: "settings.categories.network", icon: Network },
@@ -682,6 +686,8 @@ export function SettingsView() {
         return <MemorySection />
       case "connectors":
         return <ConnectorsSection />
+      case "graph-health":
+        return <GraphHealthSection />
       case "multimodal":
         return <MultimodalSection draft={draft} setDraft={setDraft} />
       case "web-search":

@@ -273,6 +273,17 @@ impl ToolRegistry for BuiltinToolRegistry {
                     serde_json::to_value(references)
                         .map_err(|err| format!("Failed to serialize graph.search result: {err}"))
                 }
+                "records.query" => {
+                    // Structured: {table, connector?, filters, groupBy, aggregate, orderBy, desc, limit}.
+                    // (Chat turns a question into this in the runtime.)
+                    if input.get("table").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty()) {
+                        let tables = crate::commands::records_query::list_tables(context.project_path).await?;
+                        return Ok(json!({ "error": "pass table (and filters / aggregate)", "tables": tables }));
+                    }
+                    let q: crate::commands::records_query::RecordQuery =
+                        serde_json::from_value(input.clone()).map_err(|err| format!("records.query: {err}"))?;
+                    crate::commands::records_query::query(context.project_path, &q).await
+                }
                 "web.search" => {
                     let query = tool_query(&input, "web.search")?;
                     serde_json::to_value(
@@ -539,6 +550,17 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                     "query": { "type": "string" },
                     "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
                 },
+                "required": ["query"]
+            })),
+        },
+        ToolSpec {
+            name: "records.query".to_string(),
+            description: "Count, add up, average, rank or list rows of the project's synced tables (records from CRM, SQL databases, CSV files) exactly. Pass the question; the runtime turns it into a structured query."
+                .to_string(),
+            effects: vec![ToolEffect::Read],
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
                 "required": ["query"]
             })),
         },

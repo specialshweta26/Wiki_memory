@@ -236,9 +236,14 @@ def table_relations(table: Mapping[str, Any] | None) -> list[dict[str, Any]]:
             continue
         columns = list(ref.get("columns") or [])
         target = ref.get("referenced_table")
-        if len(columns) != 1 or not target:
+        if not columns or not target:
             continue
-        relation: dict[str, Any] = {"column": columns[0], "table": sync_table_name({"name": target})}
+        relation: dict[str, Any] = {"table": sync_table_name({"name": target})}
+        if len(columns) == 1:
+            relation["column"] = columns[0]
+        else:
+            # A multi-column key: the target row's id is these values joined with ":".
+            relation["columns"] = columns
         if ref.get("label"):
             relation["predicate"] = str(ref["label"])
         relations.append(relation)
@@ -300,9 +305,12 @@ def send_records(
         return None
     name = sync_table_name(table)
     spec = dict((records or {}).get(name) or {})
-    relations = {r["column"]: r for r in table_relations(table)}
+    def rel_key(r: Mapping[str, Any]) -> str:
+        return r.get("column") or "+".join(r.get("columns") or [])
+
+    relations = {rel_key(r): r for r in table_relations(table)}
     for relation in spec.get("relations") or []:
-        relations[relation["column"]] = dict(relation)
+        relations[rel_key(relation)] = dict(relation)
     kwargs: dict[str, Any] = {
         "table": name,
         "upserts": upserts,
@@ -310,7 +318,7 @@ def send_records(
         "id_column": record_id_column(table, id_column),
         "relations": list(relations.values()),
     }
-    for key in ("entity_type", "name_column"):
+    for key in ("entity_type", "name_column", "value_columns"):
         if spec.get(key):
             kwargs[key] = spec[key]
     if run_id:
@@ -404,7 +412,8 @@ def agilitas_mind(
     ``run_id`` stamps every record sent as part of one full load (see
     ``sync_snapshot``); ``on_table`` is told each table name it sees.
     ``records`` (records mode) maps a table to ``entity_type``,
-    ``name_column`` and extra ``relations``.
+    ``name_column``, ``value_columns`` (columns whose values become shared
+    entities, e.g. country) and extra ``relations``.
     """
     try:
         import dlt

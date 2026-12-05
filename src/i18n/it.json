@@ -497,6 +497,7 @@
     "languageHint": "Lingua dell'interfaccia (i contenuti del wiki seguono la lingua del materiale di origine)",
     "categories": {
       "connectors": "Connettori",
+      "graphHealth": "Salute del grafo",
       "memory": "Memoria",
       "general": "Generale",
       "llm": "Modelli LLM",
@@ -1352,6 +1353,49 @@
       "usedMemory": "Memoria usata ({{count}})",
       "usedTitle": "Ricordi nel contesto di questa risposta. Orientano la risposta ma non sono prove."
     }
+  },
+  "graphHealth": {
+    "title": "Salute del grafo",
+    "subtitle": "Quanto è affidabile il grafo della conoscenza: fatti con una fonte, affermazioni in disaccordo e cose registrate due volte.",
+    "coverage": "Fatti con una fonte",
+    "coverageHint": "{{count}} senza",
+    "facts": "Fatti attuali",
+    "entities": "{{count}} entità",
+    "conflicts": "Contraddizioni aperte",
+    "ended": "{{count}} chiusi da fatti più recenti",
+    "duplicates": "Probabili duplicati",
+    "merges": "{{count}} unioni",
+    "placeholders": "Segnaposto non compilati",
+    "placeholdersHint": "Righe indicate ma non sincronizzate",
+    "orphans": "Entità senza fatti",
+    "sources": "{{count}} fonti",
+    "origin": {
+      "documents": "Dai documenti",
+      "records": "Dai record",
+      "conversations": "Dalle conversazioni"
+    },
+    "conflictsTitle": "Contraddizioni",
+    "check": "Controlla ora",
+    "conflictsHint": "Relazioni a valore unico ({{relations}} e quelle segnate \"functional\" in ontology.json). Se ogni affermazione ha una data, vince la più recente; le altre sono elencate qui.",
+    "noConflicts": "Nessuna contraddizione aperta.",
+    "keepThis": "Tieni questa",
+    "duplicatesTitle": "Probabili duplicati",
+    "review": "Rivedi con l'IA",
+    "reviewing": "Revisione…",
+    "reviewed": "Rivisti {{reviewed}}: uniti {{merged}}, tenuti separati {{apart}}, {{suggested}} lasciati a te.",
+    "duplicatesHint": "Coppie che sembrano la stessa cosa (un alias, un suffisso societario, lo stesso suono) con tipi compatibili. Due righe sincronizzate diverse non vengono mai proposte. Ogni unione è registrata e si può annullare.",
+    "noDuplicates": "Nessun probabile duplicato.",
+    "signal": {
+      "alias": "alias",
+      "suffix": "nome + suffisso",
+      "sound": "suona uguale"
+    },
+    "merge": "Unisci",
+    "keepApart": "Tieni separati",
+    "mergeLog": "Registro unioni",
+    "movedFolded": "{{moved}} fatti spostati, {{folded}} accorpati",
+    "undone": "annullata",
+    "undo": "Annulla"
   },
   "connectors": {
     "title": "Connettori",

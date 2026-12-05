@@ -25,6 +25,34 @@ pub struct CsvTable {
     pub entity_type: String,
     pub id_column: String,
     pub rows: Vec<Map<String, Value>>,
+    /// Columns whose few repeated values are things of their own (team,
+    /// city, status): each value becomes one shared entity.
+    pub value_columns: Vec<String>,
+}
+
+/// Columns of repeated, short, non-numeric, non-date text: at least 4 rows,
+/// at most a third as many distinct values as rows (and at most 50).
+pub fn value_columns(headers: &[String], rows: &[Map<String, Value>], skip: &[&str]) -> Vec<String> {
+    if rows.len() < 4 {
+        return Vec::new();
+    }
+    let name_like = |h: &str| ["name", "title", "full_name", "display_name", "label", "subject", "summary", "description", "notes", "note", "email", "url"].contains(&h.to_lowercase().as_str());
+    headers
+        .iter()
+        .filter(|h| !skip.contains(&h.as_str()) && !h.starts_with('_') && !name_like(h))
+        .filter(|h| {
+            let values: Vec<&str> = rows.iter().filter_map(|r| r.get(*h).and_then(Value::as_str)).filter(|v| !v.trim().is_empty()).collect();
+            if values.len() < 4 {
+                return false;
+            }
+            let distinct: std::collections::HashSet<String> = values.iter().map(|v| v.trim().to_lowercase()).collect();
+            let numeric = values.iter().all(|v| v.trim().replace([',', '%', '$'], "").parse::<f64>().is_ok());
+            let dated = values.iter().all(|v| crate::commands::knowledge_graph::cell_date(v).is_some());
+            let short = values.iter().all(|v| v.chars().count() <= 40);
+            !numeric && !dated && short && distinct.len() >= 1 && distinct.len() <= 50 && distinct.len() * 3 <= values.len()
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -126,7 +154,8 @@ pub fn parse_csv(rel: &str, text: &str) -> Result<CsvTable, String> {
         }
     }
     let (table, entity_type) = table_for(rel);
-    Ok(CsvTable { table, entity_type, id_column, rows })
+    let value_columns = value_columns(&headers, &rows, &[id_column.as_str()]);
+    Ok(CsvTable { table, entity_type, id_column, rows, value_columns })
 }
 
 /// Import (or re-import) a CSV source as records. `skipped` says why a file
@@ -152,6 +181,7 @@ pub async fn import_csv(project_path: &str, source_path: &str) -> Result<CsvImpo
             table: table.table.clone(),
             entity_type: Some(table.entity_type.clone()),
             id_column: table.id_column.clone(),
+            value_columns: table.value_columns.clone(),
             upserts: chunk.to_vec(),
             run_id: Some(run_id.clone()),
             ..Default::default()
@@ -222,6 +252,12 @@ mod tests {
         assert!(parse_csv("raw/sources/one.csv", "only\n1\n").is_err());
         assert!(parse_csv("raw/sources/empty.csv", "a,b\n").is_err());
         assert_ne!(table_for("raw/sources/a/data.csv").0, table_for("raw/sources/b/data.csv").0);
+        let t = parse_csv(
+            "raw/sources/staff.csv",
+            "id,name,team,city,salary,started,email\n1,Asha,Data,Pune,100,2024-01-02,a@x\n2,Ravi,Data,Oslo,120,2024-02-03,r@x\n3,Mei,Ops,Pune,90,2023-05-06,m@x\n4,Li,Data,Pune,95,2022-07-08,l@x\n5,Jo,Ops,Oslo,80,2021-01-01,j@x\n6,Al,Data,Pune,70,2020-01-01,al@x\n",
+        )
+        .unwrap();
+        assert_eq!(t.value_columns, vec!["team".to_string(), "city".to_string()], "not names, numbers, dates or ids");
     }
 
     #[tokio::test(flavor = "multi_thread")]

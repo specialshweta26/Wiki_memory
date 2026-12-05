@@ -19,6 +19,8 @@ pub mod memory_events;
 pub mod memory_profile;
 pub mod source_sync;
 pub mod csv_records;
+pub mod records_query;
+pub mod graph_quality;
 pub mod page_embedding;
 pub mod project;
 pub mod project_maintenance;

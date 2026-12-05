@@ -227,7 +227,10 @@ class RecordsTests(unittest.TestCase):
         compound = {"name": "lines", "columns": {"order_no": {"primary_key": True}, "line": {"primary_key": True}}}
         self.assertEqual(record_id_column(compound), "_record_id")
         self.assertEqual(to_records([{"order_no": 7, "line": 2, "sku": "x"}], compound)[0], [{"order_no": 7, "line": 2, "sku": "x", "_record_id": "7:2"}])
-        self.assertEqual(table_relations(table), [{"column": "customer_id", "table": "customers", "predicate": "placed_by"}])
+        self.assertEqual(
+            table_relations(table),
+            [{"table": "customers", "column": "customer_id", "predicate": "placed_by"}, {"table": "pairs", "columns": ["a", "b"]}],
+        )
 
     @unittest.skipUnless(HAS_DLT, "dlt not installed")
     def test_records_mode_sends_tables_with_their_foreign_keys(self):
@@ -252,7 +255,7 @@ class RecordsTests(unittest.TestCase):
             connector="crm",
             client=client,
             mode="records",
-            records={"orders": {"entity_type": "purchase", "relations": [{"column": "rep_id", "table": "reps"}]}},
+            records={"orders": {"entity_type": "purchase", "value_columns": ["status"], "relations": [{"column": "rep_id", "table": "reps"}]}},
         )
         with tempfile.TemporaryDirectory() as pipes:
             dlt.pipeline("records_test", destination=destination, pipelines_dir=pipes).run([customers(), orders()])
@@ -262,6 +265,7 @@ class RecordsTests(unittest.TestCase):
         self.assertEqual(by_table["customers"]["relations"], [])
         orders_sent = by_table["orders"]
         self.assertEqual(orders_sent["entity_type"], "purchase")
+        self.assertEqual(orders_sent["value_columns"], ["status"])
         self.assertEqual(orders_sent["id_column"], "id")
         self.assertEqual(
             sorted(r["column"] for r in orders_sent["relations"]),

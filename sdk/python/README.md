@@ -100,6 +100,12 @@ In the web app, a "SQL database" connector (Settings → Connectors) does the sa
 string stays on the connector worker as an environment variable, and `.csv` files added to a project are
 imported as records automatically.
 
+Records also answer exact questions that search cannot: `client.record_tables()` lists synced tables, and
+`client.query_records("orders", filters=[{"column": "status", "op": "eq", "value": "open"}], group_by="customer_id",
+aggregate={"op": "sum", "column": "amount"})` returns exact totals. Chat uses the same queries for "how many" and
+"total" questions. Mark columns whose values are things of their own with `records={"customers": {"value_columns":
+["country"]}}`, so every customer in Norway links to one "Norway".
+
 For sources that only list what exists now, `sync_snapshot(data, connector=..., pipeline_name=...)` removes
 whatever the run did not mention (an empty run is refused unless `allow_empty=True`).
 

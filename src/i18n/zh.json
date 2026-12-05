@@ -497,6 +497,7 @@
     "languageHint": "界面语言（Wiki 内容语言以原始资料为准）",
     "categories": {
       "connectors": "连接器",
+      "graphHealth": "图谱健康",
       "memory": "记忆",
       "general": "通用",
       "llm": "LLM 模型",
@@ -1352,6 +1353,49 @@
       "usedMemory": "使用了记忆（{{count}}）",
       "usedTitle": "此回答上下文中的记忆。它们影响回答，但不是证据。"
     }
+  },
+  "graphHealth": {
+    "title": "图谱健康",
+    "subtitle": "知识图谱的可信程度：有来源的事实、相互矛盾的陈述，以及重复记录的内容。",
+    "coverage": "有来源的事实",
+    "coverageHint": "{{count}} 条没有来源",
+    "facts": "当前事实",
+    "entities": "{{count}} 个实体",
+    "conflicts": "未解决的矛盾",
+    "ended": "{{count}} 条被更新的事实取代",
+    "duplicates": "可能的重复",
+    "merges": "{{count}} 次合并",
+    "placeholders": "未填充的占位",
+    "placeholdersHint": "被引用但尚未同步的行",
+    "orphans": "没有事实的实体",
+    "sources": "{{count}} 个来源",
+    "origin": {
+      "documents": "来自文档",
+      "records": "来自记录",
+      "conversations": "来自对话"
+    },
+    "conflictsTitle": "矛盾",
+    "check": "立即检查",
+    "conflictsHint": "单值关系（{{relations}}，以及 ontology.json 中标记为 \"functional\" 的关系）。如果每条陈述都有日期，最新的自动胜出；其余列在这里。",
+    "noConflicts": "没有未解决的矛盾。",
+    "keepThis": "保留这条",
+    "duplicatesTitle": "可能的重复",
+    "review": "用 AI 审查",
+    "reviewing": "审查中…",
+    "reviewed": "已审查 {{reviewed}} 对：合并 {{merged}}，保持分开 {{apart}}，{{suggested}} 对留给你决定。",
+    "duplicatesHint": "看起来是同一事物（别名、公司后缀、读音相同）且类型兼容的配对。两条不同的同步行永远不会被提议合并。每次合并都有记录，可以撤销。",
+    "noDuplicates": "没有可能的重复。",
+    "signal": {
+      "alias": "别名",
+      "suffix": "名称 + 后缀",
+      "sound": "读音相近"
+    },
+    "merge": "合并",
+    "keepApart": "保持分开",
+    "mergeLog": "合并记录",
+    "movedFolded": "移动 {{moved}} 条事实，合并 {{folded}} 条",
+    "undone": "已撤销",
+    "undo": "撤销"
   },
   "connectors": {
     "title": "连接器",

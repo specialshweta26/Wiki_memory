@@ -478,6 +478,61 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let path = project_path(false)?;
                 to_json(block_on(memory::delete_all(&path, &ctx.memory_scope()))?)
             }
+            "kg_health" | "kg_conflicts" | "kg_duplicates" => {
+                use crate::commands::graph_quality as gq;
+                #[derive(Deserialize)]
+                struct A {
+                    #[serde(default)]
+                    check: bool,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                match command {
+                    "kg_health" => to_json(block_on(gq::health(&path))?),
+                    "kg_conflicts" => {
+                        let checked = if a.check { Some(block_on(gq::check_conflicts(&path))?) } else { None };
+                        Ok(serde_json::json!({ "checked": checked, "conflicts": block_on(gq::list_conflicts(&path, false))? }))
+                    }
+                    _ => Ok(serde_json::json!({ "candidates": block_on(gq::duplicate_candidates(&path, 100))?, "merges": block_on(gq::list_merges(&path))? })),
+                }
+            }
+            "kg_resolve_conflict" | "kg_merge_entities" | "kg_unmerge" | "kg_keep_apart" | "kg_resolve_duplicates" => {
+                use crate::commands::graph_quality as gq;
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    conflict_id: i64,
+                    #[serde(default)]
+                    keep_fact: i64,
+                    #[serde(default)]
+                    keep: i64,
+                    #[serde(default)]
+                    merge: i64,
+                    #[serde(default)]
+                    reason: Option<String>,
+                    #[serde(default)]
+                    merge_id: i64,
+                    #[serde(default)]
+                    a: i64,
+                    #[serde(default)]
+                    b: i64,
+                    #[serde(default)]
+                    apply: bool,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                match command {
+                    "kg_resolve_conflict" => to_json(block_on(gq::resolve_conflict(&path, a.conflict_id, a.keep_fact))?),
+                    "kg_merge_entities" => to_json(block_on(gq::merge_entities(&path, a.keep, a.merge, a.reason.as_deref().unwrap_or(""), "manual"))?),
+                    "kg_unmerge" => to_json(block_on(gq::unmerge(&path, a.merge_id))?),
+                    "kg_keep_apart" => to_json(block_on(gq::keep_apart(&path, a.a, a.b, "kept apart by hand"))?),
+                    _ => {
+                        let llm = ctx.config.llm.clone().ok_or("The server has no chat model configured")?;
+                        to_json(block_on(gq::resolve_duplicates(&path, &llm, a.apply, 20))?)
+                    }
+                }
+            }
             "records_import_csv" | "records_remove_csv" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
