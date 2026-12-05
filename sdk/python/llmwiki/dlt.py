@@ -311,6 +311,12 @@ def send_records(
     relations = {rel_key(r): r for r in table_relations(table)}
     for relation in spec.get("relations") or []:
         relations[rel_key(relation)] = dict(relation)
+    # A row that points at another table names it by that table's mapped
+    # type (an approved ontology's), not the raw table name.
+    for relation in relations.values():
+        target = (records or {}).get(relation.get("table") or "") or {}
+        if not relation.get("entity_type") and isinstance(target, Mapping) and target.get("entity_type"):
+            relation["entity_type"] = target["entity_type"]
     kwargs: dict[str, Any] = {
         "table": name,
         "upserts": upserts,

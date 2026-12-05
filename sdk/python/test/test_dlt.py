@@ -255,7 +255,10 @@ class RecordsTests(unittest.TestCase):
             connector="crm",
             client=client,
             mode="records",
-            records={"orders": {"entity_type": "purchase", "value_columns": ["status"], "relations": [{"column": "rep_id", "table": "reps"}]}},
+            records={
+                "orders": {"entity_type": "purchase", "value_columns": ["status"], "relations": [{"column": "rep_id", "table": "reps"}]},
+                "customers": {"entity_type": "client"},
+            },
         )
         with tempfile.TemporaryDirectory() as pipes:
             dlt.pipeline("records_test", destination=destination, pipelines_dir=pipes).run([customers(), orders()])
@@ -272,6 +275,9 @@ class RecordsTests(unittest.TestCase):
             ["customer_id", "rep_id"],
             "foreign keys from dlt's schema plus the ones given",
         )
+        by_column = {r["column"]: r for r in orders_sent["relations"]}
+        self.assertEqual(by_column["customer_id"].get("entity_type"), "client", "a linked row takes its table's mapped type")
+        self.assertIsNone(by_column["rep_id"].get("entity_type"), "an unmapped table keeps the server's default")
 
 
 class ConnectorWorkerTests(unittest.TestCase):

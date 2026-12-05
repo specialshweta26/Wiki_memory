@@ -1350,6 +1350,7 @@ async fn resolve_record_entity(
     placeholder: &str,
     entity_type: &str,
     description: &str,
+    own: bool,
 ) -> Result<i64, String> {
     let db = |err: tokio_postgres::Error| db_error("record entity failed", err);
     let entity_type = type_token(entity_type);
@@ -1404,6 +1405,15 @@ async fn resolve_record_entity(
                     .await
                     .map_err(db)?;
             }
+        }
+        // The row's own sync says what it is: a new mapping (an approved
+        // ontology, an edited connector) retypes it. Rows that only point at
+        // it name a placeholder type and leave it alone.
+        if own && entity_type != "other" {
+            client
+                .execute("UPDATE llmwiki_kg_entities SET entity_type = $2, updated_at = now() WHERE id = $1 AND entity_type <> $2", &[&id, &entity_type])
+                .await
+                .map_err(db)?;
         }
         return Ok(id);
     }
@@ -1499,18 +1509,18 @@ pub async fn store_record_graph(project_path: &str, source_path: &str, record: &
     let result = async {
         let mut seed: HashMap<String, i64> = HashMap::new();
         let mut names: HashMap<String, String> = HashMap::new();
-        let id = resolve_record_entity(&client, &key, &record.key, Some(&record.name), &record.key, &record.entity_type, &record.description).await?;
+        let id = resolve_record_entity(&client, &key, &record.key, Some(&record.name), &record.key, &record.entity_type, &record.description, true).await?;
         seed.insert(canonical_key(&record.key), id);
         if !record.table_key.is_empty() {
-            let table = resolve_record_entity(&client, &key, &record.table_key, Some(&format!("{} table", record.listed_in)), &record.listed_in, "dataset_table", &record.table_description).await?;
+            let table = resolve_record_entity(&client, &key, &record.table_key, Some(&format!("{} table", record.listed_in)), &record.listed_in, "dataset_table", &record.table_description, false).await?;
             seed.insert(canonical_key(&record.table_key), table);
         }
         for v in &record.values {
-            let value = resolve_record_entity(&client, &key, &v.key(), Some(&v.value), &v.value, &v.entity_type, "").await?;
+            let value = resolve_record_entity(&client, &key, &v.key(), Some(&v.value), &v.value, &v.entity_type, "", false).await?;
             seed.insert(canonical_key(&v.key()), value);
         }
         for link in &record.relations {
-            let target = resolve_record_entity(&client, &key, &link.key, None, &link.placeholder, &link.entity_type, "").await?;
+            let target = resolve_record_entity(&client, &key, &link.key, None, &link.placeholder, &link.entity_type, "", false).await?;
             seed.insert(canonical_key(&link.key), target);
             if let Some(row) = client.query_opt("SELECT name FROM llmwiki_kg_entities WHERE id = $1", &[&target]).await.map_err(|err| db_error("record target failed", err))? {
                 names.insert(link.key.clone(), row.get(0));
