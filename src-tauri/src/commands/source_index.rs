@@ -196,7 +196,53 @@ pub fn embedding_usable(cfg: &SearchEmbeddingConfig) -> bool {
 /// `tokio_postgres::Client`. Transactions (`BEGIN … COMMIT`) on it are
 /// private to that operation: no other request's statements can land inside
 /// them, as they could when the whole process shared one connection.
-pub(crate) type Db = Arc<deadpool_postgres::Object>;
+pub(crate) type Db = Arc<Checkout>;
+
+/// A pooled connection, counted per thread while it is held. Code that
+/// checks out a second connection while still holding one can deadlock the
+/// pool under load (every holder waiting for another connection), so such
+/// nested checkouts are logged with where they happened.
+pub(crate) struct Checkout {
+    object: deadpool_postgres::Object,
+    thread: std::thread::ThreadId,
+}
+
+thread_local! {
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl std::ops::Deref for Checkout {
+    type Target = deadpool_postgres::Object;
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if std::thread::current().id() == self.thread {
+            HELD.with(|held| held.set(held.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// Log a nested checkout once per call stack (at most 50 distinct ones).
+fn note_nested_checkout() {
+    static SEEN: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = trace
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("llm_wiki") && !l.contains("source_index::connect") && !l.contains("note_nested_checkout"))
+        .take(6)
+        .collect();
+    let key = frames.join(" < ");
+    let seen = SEEN.get_or_init(Default::default);
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 50 && seen.insert(key.clone()) {
+        eprintln!("[db] nested connection checkout (can exhaust the pool under load): {key}");
+    }
+}
 
 struct PoolEntry {
     url: String,
@@ -341,11 +387,17 @@ async fn connect(url: &str) -> Result<Db, String> {
             }
         }
     };
-    let client = pool.get().await.map_err(|err| format!("Could not connect to Postgres: {err}"))?;
+    if HELD.with(|held| held.get()) > 0 && std::env::var_os("LLM_WIKI_DB_NESTED_LOG").is_some() {
+        note_nested_checkout();
+    }
+    let object = pool.get().await.map_err(|err| format!("Could not connect to Postgres: {err}"))?;
+    let thread = std::thread::current().id();
+    HELD.with(|held| held.set(held.get() + 1));
+    let client = Arc::new(Checkout { object, thread });
     ensure_once(&client, "source_index", SCHEMA_SQL)
         .await
         .map_err(|err| format!("Could not prepare source index schema (is pgvector installed?): {err}"))?;
-    Ok(Arc::new(client))
+    Ok(client)
 }
 
 /// Pool use, for health checks and metrics: (size, available, waiting).

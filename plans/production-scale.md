@@ -123,6 +123,21 @@ heartbeat, resume from checkpoints and honour cancel; per-project access checks;
 
   Throughput now stops at the 16 HTTP threads, which is item 1 (the async server), next.
 
+## Status (2026-12-05): Phase 0 item 1, async HTTP server
+
+- **axum on tokio** (`server/http.rs`) replaces the `tiny_http` thread pool. Connections, request bodies and the
+  event endpoints are async; every other route runs the existing synchronous router on the blocking pool, at most
+  `LLM_WIKI_WORKERS` at a time (default 32, the database pool size). A request that waits more than 30 s for a
+  handler gets 503 instead of piling up. Responses over 8 MB or without a length (model streaming) are streamed.
+  Ctrl-C and SIGTERM let requests in flight finish (rolling deploys).
+- **Events:** `GET /api/v1/events/stream` is Server-Sent Events (resumes from `Last-Event-ID`, keep-alive every 15 s,
+  `X-Accel-Buffering: no` for proxies). The 25 s long-poll stays for older clients but no longer holds a thread. The
+  web app uses the stream and falls back to long-polling if it is refused.
+- **Pool deadlock found by the load test:** code that holds one pooled connection while checking out another can
+  exhaust the pool (every holder waiting for a second connection). Sign-in did this (`session_identity`), so 5,000
+  tabs connecting at once stalled every request until the 30 s pool timeout. Fixed for sign-in; with
+  `LLM_WIKI_DB_NESTED_LOG=1` the server logs every other nested checkout with its call stack, to fix the rest.
+
 ## 4. Order of work
 
 Phase 0 items 2 and 3 first (the transaction bug is a data-correctness issue even at today's size), then item 1,

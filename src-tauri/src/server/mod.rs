@@ -24,6 +24,7 @@ pub(crate) mod bridge_generated;
 pub(crate) mod events;
 pub(crate) mod fetch_proxy;
 pub(crate) mod connector_runner;
+mod http;
 pub(crate) mod connectors;
 pub(crate) mod data_intel;
 pub(crate) mod secrets;
@@ -38,7 +39,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, StatusCode};
+use tiny_http::{Header, Method, Response, StatusCode};
 
 use crate::agent::provider::LlmConfig;
 use crate::agent::tools::WebSearchConfig;
@@ -67,6 +68,9 @@ pub struct ServerConfig {
     pub admin_email: Option<String>,
     pub admin_password: Option<String>,
     pub org_name: String,
+    /// Requests handled at once (`LLM_WIKI_WORKERS`, default 32, the database
+    /// pool size). Waiting for
+    /// events and idle connections do not count.
     pub workers: usize,
     /// Shared secret for ingest workers (`LLM_WIKI_WORKER_TOKEN`); worker
     /// routes are off without it.
@@ -117,7 +121,7 @@ impl ServerConfig {
             admin_email: env("LLM_WIKI_ADMIN_EMAIL"),
             admin_password: env("LLM_WIKI_ADMIN_PASSWORD"),
             org_name: env("LLM_WIKI_ORG_NAME").unwrap_or_else(|| "My organization".into()),
-            workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(16),
+            workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(32),
             worker_token: env("LLM_WIKI_WORKER_TOKEN").filter(|t| t.len() >= 24),
             internal_url: env("LLM_WIKI_INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
             storage: env("LLM_WIKI_STORAGE"),
@@ -234,22 +238,7 @@ pub fn run() -> Result<(), String> {
     }
     secrets::init(&config.data_dir);
     connector_runner::start(&config);
-    let server = Arc::new(tiny_http::Server::http(&config.bind).map_err(|e| format!("cannot listen on {}: {e}", config.bind))?);
-    eprintln!("[server] Agilitas-Mind listening on http://{} (web files: {})", config.bind, config.web_dir.display());
-    let mut threads = Vec::new();
-    for _ in 0..config.workers.max(2) {
-        let server = server.clone();
-        let config = config.clone();
-        threads.push(std::thread::spawn(move || {
-            while let Ok(request) = server.recv() {
-                handle(&config, request);
-            }
-        }));
-    }
-    for thread in threads {
-        let _ = thread.join();
-    }
-    Ok(())
+    block_on(http::serve(config))
 }
 
 // ── Request handling ────────────────────────────────────────────────────
@@ -340,28 +329,17 @@ fn error(status: u16, message: impl Into<String>) -> Reply {
     json_reply(status, json!({ "ok": false, "error": message.into() }))
 }
 
-fn handle(config: &ServerConfig, mut request: Request) {
-    let url = request.url().to_string();
-    let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
-    let headers: Vec<(String, String)> = request
-        .headers()
-        .iter()
-        .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
-        .collect();
-    let ctx = Ctx { method: request.method().clone(), path, query, headers, config };
-    let limit = if ctx.path == "/api/v1/upload" { MAX_UPLOAD } else { MAX_JSON_BODY };
-    let mut body = Vec::new();
-    if request.as_reader().take(limit as u64 + 1).read_to_end(&mut body).is_err() {
-        let _ = request.respond(error(400, "Could not read the request body"));
-        return;
+/// The signed-in user for the event endpoints (long-poll and stream), which
+/// the async layer serves itself so a waiting tab holds no thread.
+fn event_user(ctx: &Ctx) -> Result<String, Reply> {
+    match identity(ctx) {
+        Ok(Some(identity)) => {
+            block_on(admin::touch(&identity.user.id));
+            Ok(identity.user.id)
+        }
+        Ok(None) => Err(error(401, "Sign in required")),
+        Err(e) => Err(error(503, format!("Accounts are unavailable: {e}"))),
     }
-    if body.len() > limit {
-        let _ = request.respond(error(413, "Request body is too large"));
-        return;
-    }
-    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&ctx, body)))
-        .unwrap_or_else(|_| error(500, "Internal error"));
-    let _ = request.respond(response);
 }
 
 /// A request carrying a personal `lwk_` API key (agents, the MCP server).
@@ -506,6 +484,7 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
             let after = ctx.param("after").and_then(|v| v.parse().ok());
             match after {
                 None => json_reply(200, json!({ "ok": true, "events": [], "cursor": events::cursor(&identity.user.id) })),
+                // Normally answered by the async layer (http.rs); kept for completeness.
                 Some(after) => {
                     let (list, cursor) = events::poll(&identity.user.id, after, EVENT_WAIT);
                     json_reply(200, json!({ "ok": true, "events": list, "cursor": cursor }))

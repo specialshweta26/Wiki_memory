@@ -111,15 +111,19 @@ pub async fn logout(token: &str) -> Result<(), String> {
 /// The signed-in identity for a session token, or `None` when the session is
 /// unknown or expired.
 pub async fn session_identity(token: &str) -> Result<Option<Identity>, String> {
-    let client = client().await?;
-    let row = client
-        .query_opt(
-            "SELECT s.user_id FROM llmwiki_sessions s JOIN llmwiki_users u ON u.id = s.user_id \
-             WHERE s.token_hash = $1 AND s.expires_at > now() AND u.disabled_at IS NULL",
-            &[&hash_key(token)],
-        )
-        .await
-        .map_err(|e| format!("session lookup failed: {e}"))?;
+    // Release this connection before `identity_for_user` takes one: holding
+    // two at once deadlocks the pool when many requests sign in together.
+    let row = {
+        let client = client().await?;
+        client
+            .query_opt(
+                "SELECT s.user_id FROM llmwiki_sessions s JOIN llmwiki_users u ON u.id = s.user_id \
+                 WHERE s.token_hash = $1 AND s.expires_at > now() AND u.disabled_at IS NULL",
+                &[&hash_key(token)],
+            )
+            .await
+            .map_err(|e| format!("session lookup failed: {e}"))?
+    };
     match row {
         Some(row) => tenancy::identity_for_user(&row.get::<_, String>(0)).await,
         None => Ok(None),

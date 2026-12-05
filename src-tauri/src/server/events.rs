@@ -22,6 +22,8 @@ pub struct Event {
 struct Queue {
     next_id: u64,
     events: VecDeque<Event>,
+    /// Wakes this user's async waiters (long-polls and streams).
+    notify: Arc<tokio::sync::Notify>,
 }
 
 struct Hub {
@@ -45,6 +47,7 @@ pub fn emit(user_id: &str, event: &str, payload: Value) {
 
 fn push_local(user_id: &str, event: &str, payload: Value) {
     let hub = hub();
+    let mut waiters = None;
     if let Ok(mut queues) = hub.queues.lock() {
         let queue = queues.entry(user_id.to_string()).or_default();
         queue.next_id += 1;
@@ -53,8 +56,45 @@ fn push_local(user_id: &str, event: &str, payload: Value) {
         while queue.events.len() > MAX_QUEUED {
             queue.events.pop_front();
         }
+        waiters = Some(queue.notify.clone());
     }
     hub.changed.notify_all();
+    if let Some(waiters) = waiters {
+        waiters.notify_waiters();
+    }
+}
+
+/// Events after `after` and the next cursor, without waiting.
+fn ready(queue: &Queue, after: u64) -> (Vec<Event>, u64) {
+    // A client that never polled (or polled an earlier process) starts from the current end.
+    let after = if after > queue.next_id { 0 } else { after };
+    (queue.events.iter().filter(|e| e.id > after).cloned().collect(), queue.next_id)
+}
+
+/// Async form of [`poll`]: waits without holding a thread, so thousands of
+/// open tabs cost only memory.
+pub async fn poll_async(user_id: &str, after: u64, wait: Duration) -> (Vec<Event>, u64) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let notify = match hub().queues.lock() {
+            Ok(mut queues) => queues.entry(user_id.to_string()).or_default().notify.clone(),
+            Err(_) => return (Vec::new(), after),
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Register before looking, so an event pushed in between still wakes us.
+        notified.as_mut().enable();
+        let (list, cursor) = match hub().queues.lock() {
+            Ok(mut queues) => ready(queues.entry(user_id.to_string()).or_default(), after),
+            Err(_) => return (Vec::new(), after),
+        };
+        if !list.is_empty() {
+            return (list, cursor);
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return (Vec::new(), cursor);
+        }
+    }
 }
 
 /// Events after `after`, waiting up to `wait` for the first one.
@@ -67,13 +107,9 @@ pub fn poll(user_id: &str, after: u64, wait: Duration) -> (Vec<Event>, u64) {
         Err(_) => return (Vec::new(), after),
     };
     loop {
-        let queue = queues.entry(user_id.to_string()).or_default();
-        // A client that never polled starts from the current end.
-        let after = if after > queue.next_id { 0 } else { after };
-        let ready: Vec<Event> = queue.events.iter().filter(|e| e.id > after).cloned().collect();
-        let cursor = queue.next_id;
-        if !ready.is_empty() {
-            return (ready, cursor);
+        let (list, cursor) = ready(queues.entry(user_id.to_string()).or_default(), after);
+        if !list.is_empty() {
+            return (list, cursor);
         }
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -219,6 +255,30 @@ mod tests {
         assert_eq!(events.iter().map(|e| e.payload["n"].as_i64().unwrap()).collect::<Vec<_>>(), vec![1, 2]);
         let (none, _) = poll(&user, next, Duration::from_millis(10));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn async_poll_wakes_and_times_out() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let user = format!("u-{}", uuid::Uuid::new_v4());
+        let start = cursor(&user);
+        let u = user.clone();
+        rt.block_on(async move {
+            let (none, cur) = poll_async(&u, start, Duration::from_millis(30)).await;
+            assert!(none.is_empty());
+            assert_eq!(cur, start);
+            let u2 = u.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                emit(&u2, "progress", serde_json::json!({"n": 7}));
+            });
+            let began = std::time::Instant::now();
+            let (events, next) = poll_async(&u, start, Duration::from_secs(5)).await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].payload["n"], 7);
+            assert_eq!(next, start + 1);
+            assert!(began.elapsed() < Duration::from_secs(2));
+        });
     }
 
     #[test]
