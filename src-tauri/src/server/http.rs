@@ -27,6 +27,41 @@ use super::{error, event_user, events, json_reply, route, Ctx, Reply, ServerConf
 const QUEUE_WAIT: Duration = Duration::from_secs(30);
 /// Responses up to this size are read whole; larger or unsized ones stream.
 const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
+/// After a stop signal, how long requests in flight may take before the
+/// process exits anyway (`LLM_WIKI_SHUTDOWN_GRACE`, seconds, default 20).
+fn shutdown_grace() -> Duration {
+    Duration::from_secs(std::env::var("LLM_WIKI_SHUTDOWN_GRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
+}
+
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn shutdown_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// True once the server has been asked to stop.
+pub(crate) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown_notify().notify_waiters();
+}
+
+/// Resolves when shutdown starts (at once if it already has).
+async fn shutdown_started() {
+    loop {
+        let notified = shutdown_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if shutting_down() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -46,10 +81,22 @@ pub(super) async fn serve(config: Arc<ServerConfig>) -> Result<(), String> {
     );
     let state = AppState { handlers: Arc::new(Semaphore::new(config.workers.max(2))), config };
     let app = Router::new().fallback(entry).with_state(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| format!("server stopped: {e}"))
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        shutdown_signal().await;
+        // Event streams and long-polls end now, so they do not hold the drain open.
+        begin_shutdown();
+    });
+    let result = tokio::select! {
+        result = server => result.map_err(|e| format!("server stopped: {e}")),
+        _ = async { shutdown_started().await; tokio::time::sleep(shutdown_grace()).await } => {
+            eprintln!("[server] requests still open after {}s; exiting anyway", shutdown_grace().as_secs());
+            Ok(())
+        }
+    };
+    // Stop the connector runner so it does not outlive the server.
+    tokio::task::spawn_blocking(super::connector_runner::stop).await.ok();
+    eprintln!("[server] stopped");
+    result
 }
 
 /// Stop taking new connections on Ctrl-C or SIGTERM (rolling deploys) and let
@@ -164,7 +211,10 @@ async fn events_entry(state: AppState, parts: Parts) -> Response {
         let body = match after {
             None => json!({ "ok": true, "events": [], "cursor": events::cursor(&user) }),
             Some(after) => {
-                let (list, cursor) = events::poll_async(&user, after, EVENT_WAIT).await;
+                let (list, cursor) = tokio::select! {
+                    polled = events::poll_async(&user, after, EVENT_WAIT) => polled,
+                    _ = shutdown_started() => (Vec::new(), after),
+                };
                 json!({ "ok": true, "events": list, "cursor": cursor })
             }
         };
@@ -181,7 +231,9 @@ async fn events_entry(state: AppState, parts: Parts) -> Response {
             .collect();
         Some((futures::stream::iter(items), (user, cursor)))
     })
-    .flatten();
+    .flatten()
+    // End the stream when the server stops; the browser reconnects to another instance.
+    .take_until(shutdown_started());
     let mut response = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
     let headers = response.headers_mut();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));

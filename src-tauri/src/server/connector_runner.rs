@@ -115,7 +115,40 @@ pub fn start(config: &Arc<ServerConfig>) {
     std::thread::spawn(move || supervise(&config, &token));
 }
 
+/// The running runner's process id, and whether the supervisor has finished.
+static CHILD: Mutex<Option<u32>> = Mutex::new(None);
+static SUPERVISING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask a process to stop (SIGTERM on Unix).
+fn terminate(pid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(not(unix))]
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string()]).status();
+}
+
+/// Server shutdown: stop the runner, wait up to 10 s for it and the
+/// supervisor to finish. The supervisor does not start a new one.
+pub fn stop() {
+    if let Some(pid) = *CHILD.lock().unwrap_or_else(|e| e.into_inner()) {
+        terminate(pid);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while SUPERVISING.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn supervise(config: &ServerConfig, token: &str) {
+    SUPERVISING.store(true, std::sync::atomic::Ordering::SeqCst);
+    supervise_until_shutdown(config, token);
+    if super::http::shutting_down() {
+        set("off", "The server is stopping.", json!({}));
+    }
+    SUPERVISING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn supervise_until_shutdown(config: &ServerConfig, token: &str) {
     let sdk = checkout_sdk(config);
     let python = match find_python(sdk.as_deref()) {
         Ok(p) => p,
@@ -129,7 +162,7 @@ fn supervise(config: &ServerConfig, token: &str) {
     let state_dir = env("LLM_WIKI_CONNECTOR_STATE").map(PathBuf::from).unwrap_or_else(|| config.data_dir.join("connector-state"));
     let info = json!({ "python": python, "roots": roots.clone().unwrap_or_default() });
     let mut backoff = Duration::from_secs(2);
-    loop {
+    while !super::http::shutting_down() {
         set("starting", "Starting the connector runner…", info.clone());
         let mut cmd = Command::new(&python);
         cmd.args(["-m", "llmwiki.connector_worker"])
@@ -153,8 +186,34 @@ fn supervise(config: &ServerConfig, token: &str) {
             Ok(mut child) => {
                 eprintln!("[connectors] runner started ({python}, pid {})", child.id());
                 set("running", "The server runs connectors itself.", info.clone());
-                let code = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+                *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+                // Poll rather than block, so shutdown can stop the runner (SIGTERM, then kill).
+                let mut asked_at: Option<Instant> = None;
+                let code = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status.to_string(),
+                        Ok(None) => {}
+                        Err(e) => break e.to_string(),
+                    }
+                    if super::http::shutting_down() {
+                        match asked_at {
+                            None => {
+                                terminate(child.id());
+                                asked_at = Some(Instant::now());
+                            }
+                            Some(at) if at.elapsed() > Duration::from_secs(8) => {
+                                let _ = child.kill();
+                            }
+                            _ => {}
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                };
+                *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 eprintln!("[connectors] runner stopped: {code}");
+                if super::http::shutting_down() {
+                    return;
+                }
                 if started.elapsed() > Duration::from_secs(60) {
                     backoff = Duration::from_secs(2);
                 }
@@ -165,7 +224,11 @@ fn supervise(config: &ServerConfig, token: &str) {
                 set("restarting", format!("Cannot start the connector runner: {e}"), info.clone());
             }
         }
-        std::thread::sleep(backoff);
+        // Sleep the backoff in short steps so shutdown is noticed quickly.
+        let until = Instant::now() + backoff;
+        while Instant::now() < until && !super::http::shutting_down() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
