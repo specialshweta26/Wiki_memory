@@ -141,6 +141,135 @@ pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, q
             super::before_project(Path::new(&project.path), &host.identity.user.id);
         }
     }
+    if let Some(response) = connectors_route(host, method, &parts, query, body) {
+        return Some(response);
+    }
+    if let Some(response) = data_route(host, method, &parts, body) {
+        return Some(response);
+    }
     let body = String::from_utf8_lossy(body);
     crate::api_server::route_projects(host, method, &parts, query, &body)
+}
+
+/// Managed connectors for agents and scripts (the same operations as
+/// Settings → Connectors; see plans/in-app-connectors.md):
+///
+/// - `GET  connectors/catalog`: kinds on offer, their fields, runner state
+/// - `GET  projects/{id}/connectors`, `GET …/connectors/{cid}`
+/// - `POST projects/{id}/connectors` {name, kind, config, secrets, mode,
+///   scheduleMinutes, enabled, id?}: create or update
+/// - `POST …/connectors/{cid}/run`, `DELETE …/connectors/{cid}`
+/// - `POST …/connectors/probe` {kind, action: test|discover|browse, config,
+///   secrets, connectorId?}; `?wait=60` answers when the runner has (up to 60 s),
+///   else poll `GET …/connectors/probe/{probeId}`
+fn connectors_route(host: &ServerHost, method: &tiny_http::Method, parts: &[&str], query: &str, body: &[u8]) -> Option<ApiResponse> {
+    use super::connectors as con;
+    use crate::api_server::{err, ok};
+    use tiny_http::Method;
+    let fail = |e: String| if e.starts_with("Unknown") { err(404, e) } else { err(400, e) };
+    if let (Method::Get, ["connectors", "catalog"]) = (method, parts) {
+        return Some(super::block_on(con::catalog()).map(ok).unwrap_or_else(fail));
+    }
+    let ["projects", project_id, "connectors", rest @ ..] = parts else { return None };
+    let project = match host.resolve_project(project_id) {
+        Ok(p) => p,
+        Err(e) => return Some(err(404, e)),
+    };
+    let write = !matches!(method, Method::Get) || matches!(rest, ["probe", ..]);
+    if write {
+        if let Err(e) = host.check_write(&project) {
+            return Some(err(403, e));
+        }
+    }
+    let json_body = || serde_json::from_slice::<Value>(body).map_err(|e| format!("invalid JSON body: {e}"));
+    let user = &host.identity.user.id;
+    let path = project.path.as_str();
+    let result: Result<Value, String> = match (method, rest) {
+        (Method::Get, []) => super::block_on(con::list(path)).map(|list| serde_json::json!({ "connectors": list })),
+        (Method::Post, []) => json_body()
+            .and_then(|v| serde_json::from_value::<con::ConnectorInput>(v).map_err(|e| e.to_string()))
+            .and_then(|input| super::block_on(con::save(path, user, &input)))
+            .map(|c| serde_json::json!({ "connector": c })),
+        (Method::Post, ["probe"]) => json_body()
+            .and_then(|v| serde_json::from_value::<con::ProbeInput>(v).map_err(|e| e.to_string()))
+            .and_then(|input| super::block_on(con::probe_create(path, user, &input)))
+            .and_then(|id| {
+                let wait: u64 = query.split('&').find_map(|kv| kv.strip_prefix("wait=")).and_then(|v| v.parse().ok()).unwrap_or(0).min(90);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                loop {
+                    let state = super::block_on(con::probe_result(&id, path))?.ok_or_else(|| format!("Unknown probe: {id}"))?;
+                    let done = !matches!(state.get("status").and_then(Value::as_str), Some("pending" | "running"));
+                    if done || std::time::Instant::now() >= deadline {
+                        return Ok(state);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            }),
+        (Method::Get, ["probe", probe_id]) => super::block_on(con::probe_result(probe_id, path)).and_then(|r| r.ok_or_else(|| format!("Unknown probe: {probe_id}"))),
+        (Method::Get, [id]) => super::block_on(con::get(id))
+            .and_then(|c| c.filter(|c| c.project_path == path).ok_or_else(|| format!("Unknown connector: {id}")))
+            .map(|c| serde_json::json!({ "connector": c })),
+        (Method::Post, [id, "run"]) => super::block_on(con::request_run(id, path))
+            .and_then(|found| if found { Ok(serde_json::json!({ "queued": true })) } else { Err(format!("Unknown connector: {id}")) }),
+        (Method::Delete, [id]) => super::block_on(con::delete(id, path))
+            .and_then(|found| if found { Ok(serde_json::json!({ "deleted": true })) } else { Err(format!("Unknown connector: {id}")) }),
+        _ => return Some(err(404, "Not found")),
+    };
+    Some(result.map(ok).unwrap_or_else(fail))
+}
+
+/// Data intelligence for agents and scripts (plans/data-intelligence.md):
+///
+/// - `GET  projects/{id}/data` (catalog, semantics, changes, KPIs, ontology)
+/// - `GET  …/data/lineage`, `GET …/data/ontology`
+/// - `POST …/data/scan` {connectorId}, `POST …/data/interpret` {tables?}
+/// - `POST …/data/semantics` {connector, table, column?, info?} (no info: verify)
+/// - `POST …/data/ontology` {model, note} (save draft), `…/ontology/propose`,
+///   `…/ontology/approve` {rollbackTo?}, `DELETE …/data/ontology/draft`
+/// - `POST …/data/recommend` {question}
+fn data_route(host: &ServerHost, method: &tiny_http::Method, parts: &[&str], body: &[u8]) -> Option<ApiResponse> {
+    use super::data_intel as di;
+    use crate::api_server::{err, ok};
+    use tiny_http::Method;
+    let ["projects", project_id, "data", rest @ ..] = parts else { return None };
+    let project = match host.resolve_project(project_id) {
+        Ok(p) => p,
+        Err(e) => return Some(err(404, e)),
+    };
+    // Recommending reads; everything else that is not a GET changes the project.
+    let write = !matches!(method, Method::Get) && rest != ["recommend"];
+    if write {
+        if let Err(e) = host.check_write(&project) {
+            return Some(err(403, e));
+        }
+    }
+    let path = project.path.as_str();
+    let user = &host.identity.user.id;
+    let input: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(body).unwrap_or(Value::Null) };
+    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let llm = || host.config.llm.clone().ok_or_else(|| "The server has no chat model configured".to_string());
+    let result: Result<Value, String> = match (method, rest) {
+        (Method::Get, []) => super::block_on(di::overview(path)),
+        (Method::Get, ["lineage"]) => super::block_on(di::lineage(path)),
+        (Method::Get, ["ontology"]) => super::block_on(di::ontology(path)),
+        (Method::Post, ["scan"]) => super::block_on(di::scan(path, user, &text("connectorId"))),
+        (Method::Post, ["interpret"]) => {
+            let tables: Vec<String> = input.get("tables").and_then(|t| serde_json::from_value(t.clone()).ok()).unwrap_or_default();
+            llm().and_then(|llm| super::block_on(di::interpret(path, &llm, &tables)))
+        }
+        (Method::Post, ["semantics"]) => super::block_on(di::update_semantics(path, user, &text("connector"), &text("table"), &text("column"), input.get("info").filter(|v| !v.is_null())))
+            .map(|_| serde_json::json!({ "ok": true })),
+        (Method::Post, ["ontology"]) => serde_json::from_value::<di::BusinessOntology>(input.get("model").cloned().unwrap_or(Value::Null))
+            .map_err(|e| format!("model: {e}"))
+            .and_then(|model| super::block_on(di::save_draft(path, user, &model, &text("note")))),
+        (Method::Post, ["ontology", "propose"]) => llm().and_then(|llm| super::block_on(di::propose(path, user, &llm))),
+        (Method::Post, ["ontology", "approve"]) => {
+            let rollback = input.get("rollbackTo").and_then(Value::as_i64).map(|v| v as i32);
+            super::block_on(di::approve(path, user, rollback))
+        }
+        (Method::Delete, ["ontology", "draft"]) => super::block_on(di::discard_draft(path)).map(|d| serde_json::json!({ "discarded": d })),
+        (Method::Post, ["recommend"]) => llm().and_then(|llm| super::block_on(di::recommend(path, &text("question"), &llm))),
+        _ => return Some(err(404, "Not found")),
+    };
+    Some(result.map(ok).unwrap_or_else(|e| if e.starts_with("Unknown") { err(404, e) } else { err(400, e) }))
 }

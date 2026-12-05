@@ -552,6 +552,113 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let path = project_path(false)?;
                 to_json(block_on(super::connectors::list(&path))?)
             }
+            "connector_catalog" => to_json(block_on(super::connectors::catalog())?),
+            "data_overview" | "data_lineage" => {
+                let path = project_path(false)?;
+                if command == "data_overview" {
+                    block_on(super::data_intel::overview(&path))
+                } else {
+                    block_on(super::data_intel::lineage(&path))
+                }
+            }
+            "data_scan" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    connector_id: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::scan(&path, &ctx.identity.user.id, &a.connector_id))
+            }
+            "data_interpret" => {
+                #[derive(Deserialize, Default)]
+                struct A {
+                    #[serde(default)]
+                    tables: Vec<String>,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::interpret(&path, &ctx.llm()?, &a.tables))
+            }
+            "data_semantics_update" => {
+                #[derive(Deserialize)]
+                struct A {
+                    connector: String,
+                    table: String,
+                    #[serde(default)]
+                    column: String,
+                    /// None verifies what is there.
+                    #[serde(default)]
+                    info: Option<Value>,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::update_semantics(&path, &ctx.identity.user.id, &a.connector, &a.table, &a.column, a.info.as_ref()))?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "data_ontology" => {
+                let path = project_path(false)?;
+                block_on(super::data_intel::ontology(&path))
+            }
+            "data_ontology_save" => {
+                #[derive(Deserialize)]
+                struct A {
+                    model: super::data_intel::BusinessOntology,
+                    #[serde(default)]
+                    note: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::save_draft(&path, &ctx.identity.user.id, &a.model, &a.note))
+            }
+            "data_ontology_propose" => {
+                let path = project_path(true)?;
+                block_on(super::data_intel::propose(&path, &ctx.identity.user.id, &ctx.llm()?))
+            }
+            "data_ontology_approve" => {
+                #[derive(Deserialize, Default)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    #[serde(default)]
+                    rollback_to: Option<i32>,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::approve(&path, &ctx.identity.user.id, a.rollback_to))
+            }
+            "data_ontology_discard" => {
+                let path = project_path(true)?;
+                Ok(serde_json::json!({ "discarded": block_on(super::data_intel::discard_draft(&path))? }))
+            }
+            "data_recommend" => {
+                #[derive(Deserialize)]
+                struct A {
+                    question: String,
+                }
+                let path = project_path(false)?;
+                let a: A = parse(args)?;
+                block_on(super::data_intel::recommend(&path, &a.question, &ctx.llm()?))
+            }
+            "connector_probe" => {
+                #[derive(Deserialize)]
+                struct A {
+                    probe: super::connectors::ProbeInput,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                let id = block_on(super::connectors::probe_create(&path, &ctx.identity.user.id, &a.probe))?;
+                Ok(serde_json::json!({ "id": id }))
+            }
+            "connector_probe_result" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::connectors::probe_result(&a.id, &path))?.ok_or_else(|| format!("Unknown probe: {}", a.id))
+            }
             "connector_save" => {
                 #[derive(Deserialize)]
                 struct A {

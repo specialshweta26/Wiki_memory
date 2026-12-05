@@ -1,30 +1,28 @@
-import { describe, expect, it } from "vitest"
-import { REST_EXAMPLE, SCHEDULES, draftConfig } from "./connectors-section"
+import { describe, expect, it, vi } from "vitest"
 
-describe("connector form", () => {
-  const base = { name: "Handbook", mode: "documents" as const, scheduleMinutes: 0, enabled: true, path: "", restConfig: REST_EXAMPLE, sqlEnv: "", sqlTables: "", sqlSchema: "" }
+const calls: { command: string; args: Record<string, unknown> }[] = []
+let answers: Record<string, unknown>[] = []
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
+    calls.push({ command, args })
+    if (command === "connector_probe") return { id: "prb_1" }
+    return answers.shift()
+  }),
+}))
 
-  it("builds a folder config from the path", () => {
-    expect(draftConfig({ ...base, kind: "folder", path: "  /srv/handbook  " })).toEqual({ config: { path: "/srv/handbook" } })
-  })
+import { SCHEDULES, runProbe } from "./connectors-section"
 
-  it("parses REST configs and reports bad JSON", () => {
-    const parsed = draftConfig({ ...base, kind: "rest_api" })
-    expect("config" in parsed && (parsed.config.client as { auth: { token: string } }).auth.token).toBe("env:GITHUB_TOKEN")
-    expect("error" in draftConfig({ ...base, kind: "rest_api", restConfig: "{ nope" })).toBe(true)
-    expect(draftConfig({ ...base, kind: "rest_api", restConfig: "[1]" })).toEqual({ error: "config must be a JSON object" })
-  })
-
-  it("keeps SQL connection strings in the worker's environment", () => {
-    expect(draftConfig({ ...base, kind: "sql_database", sqlEnv: " env:CRM_DB_URL ", sqlTables: "customers, orders,", sqlSchema: "public" })).toEqual({
-      config: { connection: "env:CRM_DB_URL", tables: ["customers", "orders"], schema: "public" },
-    })
-    expect(draftConfig({ ...base, kind: "sql_database", sqlEnv: "CRM_DB_URL" })).toEqual({ config: { connection: "env:CRM_DB_URL" } })
-    expect("error" in draftConfig({ ...base, kind: "sql_database", sqlEnv: "postgresql://u:p@h/db" })).toBe(true)
-  })
-
+describe("connectors section", () => {
   it("offers manual and periodic schedules", () => {
     expect(SCHEDULES[0]).toBe(0)
     expect([...SCHEDULES]).toContain(1440)
+  })
+
+  it("asks the runner and waits for its answer", async () => {
+    answers = [{ status: "pending" }, { status: "running" }, { status: "ok", result: { message: "Connected" } }]
+    const answer = await runProbe("/p", { kind: "sql_database", action: "test", config: { engine: "postgres" }, secrets: { password: "x" } }, async () => {})
+    expect(answer).toEqual({ status: "ok", result: { message: "Connected" } })
+    expect(calls[0]).toEqual({ command: "connector_probe", args: { projectPath: "/p", probe: { kind: "sql_database", action: "test", config: { engine: "postgres" }, secrets: { password: "x" } } } })
+    expect(calls.filter((c) => c.command === "connector_probe_result")).toHaveLength(3)
   })
 })

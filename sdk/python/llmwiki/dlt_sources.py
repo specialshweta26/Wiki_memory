@@ -10,7 +10,7 @@ TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 
 
 def folder_files(root: str, *, suffixes: set[str] | None = None, name: str = "files") -> Any:
-    """A dlt resource: one row per text file under ``root``, and a tombstone for
+    """A dlt resource: one row per text file under ``root`` (or just ``root``, when it is a file), and a tombstone for
     each file gone since the last run (tracked in the resource's dlt state).
 
     Rows: ``id`` (path relative to ``root``), ``title``, ``content``,
@@ -28,13 +28,16 @@ def folder_files(root: str, *, suffixes: set[str] | None = None, name: str = "fi
         columns={"_deleted": {"data_type": "bool", "hard_delete": True}},
     )
     def files():
-        base = Path(root).resolve()
-        if not base.is_dir():
-            raise FileNotFoundError(f"folder not found: {base}")
+        target = Path(root).resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"not found: {target}")
+        # A single file syncs just that file; a folder syncs its text files.
+        base = target.parent if target.is_file() else target
+        candidates = [target] if target.is_file() else sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in wanted)
         state = dlt.current.resource_state()
         seen: dict[str, float] = state.get("mtimes", {})
         now: dict[str, float] = {}
-        for path in sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in wanted):
+        for path in candidates:
             rel = path.relative_to(base).as_posix()
             mtime = path.stat().st_mtime
             now[rel] = mtime

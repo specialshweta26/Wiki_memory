@@ -1,27 +1,29 @@
-"""Run the connectors configured in the Agilitas-Mind web app (Settings → Connectors).
+"""The connector runner: runs the connectors set up in the Agilitas-Mind web
+app (Settings → Connectors). The server starts one itself when it finds a
+Python with this package and dlt; run more by hand, anywhere:
 
     pip install -e "sdk/python[dlt]"
     LLM_WIKI_SERVER_URL=http://127.0.0.1:8080 LLM_WIKI_WORKER_TOKEN=... \\
     LLM_WIKI_CONNECTOR_ROOTS=/srv/shared-notes python -m llmwiki.connector_worker
 
-The worker polls the server for a due connector (asked for with "Run now",
-or its schedule has come), runs it as a dlt pipeline acting as the
-connector's owner, and reports the outcome. Everything it syncs goes
-through ``POST /projects/{id}/sync/{connector}``, so the owner's access
-applies and the server's ledger keeps it idempotent.
+It checks in with the kinds it can run (``llmwiki.connectors``: built-in ones
+plus the modules in ``LLM_WIKI_CONNECTOR_PLUGINS``), answers the app's quick
+questions (test a connection, list tables, browse folders), then claims due
+connectors and runs each as a dlt pipeline acting as the connector's owner.
+Everything it syncs goes through ``POST /projects/{id}/sync/{connector}``, so
+the owner's access applies and the server's ledger keeps it idempotent.
 
 Environment:
 
 - ``LLM_WIKI_SERVER_URL``, ``LLM_WIKI_WORKER_TOKEN``: as for the ingest worker.
-- ``LLM_WIKI_CONNECTOR_ROOTS``: folders (``:``-separated) that folder
-  connectors may read; a folder outside them is refused. Unset: none.
+- ``LLM_WIKI_CONNECTOR_ROOTS``: folders (``:``-separated) that folder and
+  file fields may point into; anything outside is refused. Unset: none.
 - ``LLM_WIKI_CONNECTOR_STATE``: where each connector's dlt state is kept
   (default ``~/.llm-wiki-connectors``). Keep it between runs.
-- Secrets: a config value ``"env:NAME"`` is read from this process's
-  environment; secrets are never stored by the server. A ``sql_database``
-  connector's connection string is always one (``"connection":
-  "env:CRM_DB_URL"``); install the database's driver here (``psycopg2-binary``
-  for Postgres, ``pymysql`` for MySQL).
+- ``LLM_WIKI_CONNECTOR_PLUGINS``: your own connector kinds (module names).
+- Secrets: typed in the app (stored encrypted, handed to the runner with a
+  run), or ``"env:NAME"`` read from this process's environment. Install the
+  database's driver here (``psycopg2-binary``, ``pymysql``, ``pyodbc``).
 """
 
 from __future__ import annotations
@@ -41,27 +43,11 @@ from typing import Any
 
 from llmwiki.client import MemoryClient
 
+from llmwiki import connectors as kinds
+from llmwiki.connectors import resolve_env, sqlalchemy_url  # noqa: F401 - re-exported
+
 SUMMARY_KEYS = ("added", "updated", "unchanged", "deleted", "unknown", "errors")
-
-
-def resolve_env(value: Any) -> Any:
-    """Replace every ``"env:NAME"`` string with the environment variable's value."""
-    if isinstance(value, str) and value.startswith("env:"):
-        name = value[4:].strip()
-        if name not in os.environ:
-            raise KeyError(f"environment variable {name} is not set on the connector worker")
-        return os.environ[name]
-    if isinstance(value, dict):
-        return {k: resolve_env(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [resolve_env(v) for v in value]
-    return value
-
-
-def sqlalchemy_url(url: str) -> str:
-    """``postgres://`` (Heroku, Supabase, many dashboards) as SQLAlchemy spells it."""
-    url = str(url or "").strip()
-    return "postgresql://" + url[len("postgres://"):] if url.startswith("postgres://") else url
+HELLO_EVERY = 30.0
 
 
 def allowed_roots(raw: str | None = None) -> list[Path]:
@@ -71,35 +57,14 @@ def allowed_roots(raw: str | None = None) -> list[Path]:
 
 def check_folder(path: str, roots: list[Path]) -> Path:
     """The folder, if it is inside an allowed root (symlinks resolved)."""
-    folder = Path(path).expanduser().resolve()
-    if not any(folder == root or root in folder.parents for root in roots):
-        raise PermissionError(f"{folder} is outside LLM_WIKI_CONNECTOR_ROOTS on the connector worker")
-    return folder
+    return kinds.Context(roots=roots).check_folder(path)
 
 
-def build_source(connector: dict[str, Any], roots: list[Path]) -> Any:
+def build_source(connector: dict[str, Any], roots: list[Path], secrets: dict[str, str] | None = None) -> Any:
     """The dlt source a connector describes."""
-    kind = connector.get("kind")
     config = dict(connector.get("config") or {})
     config.pop("mapping", None)
-    if kind == "folder":
-        from llmwiki.dlt_sources import folder_files
-
-        return folder_files(str(check_folder(str(config.get("path", "")), roots)))
-    if kind == "sql_database":
-        from dlt.sources.sql_database import sql_database
-
-        kwargs: dict[str, Any] = {"credentials": sqlalchemy_url(resolve_env(config.get("connection"))), "resolve_foreign_keys": True}
-        if config.get("tables"):
-            kwargs["table_names"] = list(config["tables"])
-        if config.get("schema"):
-            kwargs["schema"] = config["schema"]
-        return sql_database(**kwargs)
-    if kind == "rest_api":
-        from dlt.sources.rest_api import rest_api_source
-
-        return rest_api_source(resolve_env(config))
-    raise ValueError(f"unknown connector kind: {kind}")
+    return kinds.build_source(str(connector.get("kind")), config, secrets, kinds.Context(roots=roots))
 
 
 def run_connector(
@@ -110,6 +75,7 @@ def run_connector(
     state_root: Path,
     roots: list[Path],
     client: MemoryClient | None = None,
+    secrets: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Run one connector as its owner; returns totals of the sync results."""
     import dlt
@@ -130,13 +96,14 @@ def run_connector(
             if isinstance(value, int):
                 totals[key] += value
 
-    given = (connector.get("config") or {}).get("mapping") or {}
+    kind = kinds.get_kind(str(connector.get("kind")))
+    given = kinds.mapping_for(kind, kinds.form_values(kind, connector.get("config") or {}, secrets))
     mapping: dict[str, Any] = {k: v for k, v in given.items() if k in ("id_column", "title_column", "url_column")}
-    mode = connector.get("mode") or "documents"
+    mode = connector.get("mode") or kind.default_mode
     if mode == "records" and isinstance(given.get("records"), dict):
         mapping["records"] = given["records"]
     # A database is read in full each run: a snapshot, so rows deleted upstream go too.
-    snapshot = connector.get("kind") == "sql_database" and mode != "messages"
+    snapshot = kind.snapshot and mode != "messages"
     run_id = f"run_{uuid.uuid4().hex}" if snapshot else None
     tables: list[str] = []
     destination = agilitas_mind(
@@ -153,7 +120,7 @@ def run_connector(
         destination=destination,
         pipelines_dir=str(state_root / connector["id"]),
     )
-    info = pipeline.run(build_source(connector, roots))
+    info = pipeline.run(build_source(connector, roots, secrets))
     info.raise_on_failed_jobs()
     if run_id:
         for name in tables:
@@ -172,6 +139,49 @@ def _post(server: str, token: str, path: str, body: dict[str, Any]) -> dict[str,
         return json.loads(response.read() or b"{}")
 
 
+def hello(server: str, token: str, worker_id: str, roots: list[Path]) -> None:
+    """Check in with the kinds this runner can run (also its heartbeat)."""
+    from llmwiki import __name__ as package
+
+    info = {
+        "python": sys.version.split()[0],
+        "host": socket.gethostname(),
+        "roots": [str(r) for r in roots],
+        "managed": os.environ.get("LLM_WIKI_CONNECTOR_MANAGED") == "1",
+        "package": package,
+    }
+    _post(server, token, "/api/v1/worker/connectors/hello", {"workerId": worker_id, "kinds": kinds.catalog(), "info": info})
+
+
+def answer_probe(probe: dict[str, Any], roots: list[Path], state_root: Path) -> dict[str, Any]:
+    """Answer one of the app's quick questions; never raises."""
+    ctx = kinds.Context(roots=roots, state_dir=state_root)
+    try:
+        result = kinds.run_probe(probe["kind"], probe["action"], probe.get("config") or {}, probe.get("secrets") or {}, ctx)
+        return {"ok": True, "result": json.loads(json.dumps(result, default=str))}
+    except Exception as exc:  # noqa: BLE001 - every failure goes back to the form
+        return {"ok": False, "error": friendly_error(exc)}
+
+
+def friendly_error(exc: BaseException) -> str:
+    """The message a person can act on (drivers wrap the useful part)."""
+    text = str(getattr(exc, "orig", None) or exc).strip().splitlines()
+    first = next((line for line in text if line.strip()), type(exc).__name__)
+    return first[:600]
+
+
+def parent_alive() -> bool:
+    """A runner the server started stops when the server does."""
+    parent = os.environ.get("LLM_WIKI_PARENT_PID")
+    if not parent:
+        return True
+    try:
+        os.kill(int(parent), 0)
+        return os.getppid() == int(parent)
+    except (OSError, ValueError):
+        return False
+
+
 def main() -> int:
     server = os.environ.get("LLM_WIKI_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
     token = os.environ.get("LLM_WIKI_WORKER_TOKEN", "")
@@ -185,21 +195,50 @@ def main() -> int:
     once = "--once" in sys.argv
     worker_id = f"connectors-{socket.gethostname()}-{os.getpid()}"
     os.environ.setdefault("RUNTIME__DLTHUB_TELEMETRY", "false")
-    print(f"[connectors] {worker_id} polling {server}; folders allowed under: {', '.join(map(str, roots)) or '(none)'}", flush=True)
+    plugins = kinds.load_plugins()
+    print(
+        f"[connectors] {worker_id} polling {server}; kinds: {', '.join(k['id'] for k in kinds.catalog())}"
+        f"{f' (plugins: {chr(44).join(plugins)})' if plugins else ''}; folders allowed under: {', '.join(map(str, roots)) or '(none)'}",
+        flush=True,
+    )
+    last_hello = 0.0
     while True:
+        if not parent_alive():
+            print("[connectors] the server stopped; exiting", flush=True)
+            return 0
+        if time.time() - last_hello > HELLO_EVERY:
+            try:
+                hello(server, token, worker_id, roots)
+                last_hello = time.time()
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                print(f"[connectors] check-in failed: {exc}", flush=True)
         try:
-            connector = _post(server, token, "/api/v1/worker/connectors/claim", {"workerId": worker_id}).get("connector")
+            probe = _post(server, token, "/api/v1/worker/connectors/probes/claim", {"workerId": worker_id}).get("probe")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            probe = None
+            print(f"[connectors] probe claim failed: {exc}", flush=True)
+        if probe:
+            answer = answer_probe(probe, roots, state_root)
+            print(f"[connectors] probe {probe['kind']}/{probe['action']}: {'ok' if answer['ok'] else answer['error']}", flush=True)
+            try:
+                _post(server, token, f"/api/v1/worker/connectors/probes/{probe['id']}/finish", answer)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                print(f"[connectors] probe reply failed: {exc}", flush=True)
+            continue
+        try:
+            claimed = _post(server, token, "/api/v1/worker/connectors/claim", {"workerId": worker_id})
         except (urllib.error.URLError, OSError, ValueError) as exc:
             print(f"[connectors] claim failed: {exc}", flush=True)
-            connector = None
+            claimed = {}
+        connector = claimed.get("connector")
         if connector:
             started = time.time()
             try:
-                totals = run_connector(connector, server=server, token=token, state_root=state_root, roots=roots)
+                totals = run_connector(connector, server=server, token=token, state_root=state_root, roots=roots, secrets=claimed.get("secrets") or {})
                 outcome = {"ok": True, "summary": {**totals, "seconds": round(time.time() - started, 1)}}
                 print(f"[connectors] {connector['name']} ({connector['id']}): {json.dumps(totals)}", flush=True)
             except Exception as exc:  # noqa: BLE001 - report every failure to the server
-                outcome = {"ok": False, "error": str(exc)[:2000], "summary": {"seconds": round(time.time() - started, 1)}}
+                outcome = {"ok": False, "error": friendly_error(exc)[:2000], "summary": {"seconds": round(time.time() - started, 1)}}
                 print(f"[connectors] {connector['name']} ({connector['id']}) failed: {exc}", flush=True)
                 traceback.print_exc()
             try:

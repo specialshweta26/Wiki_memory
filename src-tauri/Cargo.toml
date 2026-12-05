@@ -82,6 +82,8 @@ mobi = "0.8"
 html2text = { version = "0.17.1", default-features = false, features = ["xml"] }
 # Standalone web server: password hashing for sign-in (src/server/auth.rs).
 argon2 = { version = "0.5", features = ["std"] }
+# Connector secrets typed in the app, encrypted at rest (src/server/secrets.rs).
+aes-gcm = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

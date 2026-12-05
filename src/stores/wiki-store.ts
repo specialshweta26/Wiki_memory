@@ -427,7 +427,7 @@ interface WikiState {
    * one wiki-relative) still works.
    */
   pendingScrollImageSrc: string | null
-  activeView: "chat" | "wiki" | "sources" | "search" | "graph" | "lint" | "review" | "memory" | "skills" | "settings"
+  activeView: "chat" | "wiki" | "sources" | "search" | "graph" | "data" | "lint" | "review" | "memory" | "skills" | "settings"
   llmConfig: LlmConfig
   /** Persisted global/default config, kept separate while a project override is effective. */
   globalLlmConfig: LlmConfig

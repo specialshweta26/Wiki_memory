@@ -23,7 +23,10 @@ pub(crate) mod collab;
 pub(crate) mod bridge_generated;
 pub(crate) mod events;
 pub(crate) mod fetch_proxy;
+pub(crate) mod connector_runner;
 pub(crate) mod connectors;
+pub(crate) mod data_intel;
+pub(crate) mod secrets;
 pub(crate) mod jobs;
 pub(crate) mod storage;
 
@@ -229,6 +232,8 @@ pub fn run() -> Result<(), String> {
     if config.embedding.is_none() {
         eprintln!("[server] warning: LLM_WIKI_EMBEDDING is not set; search falls back to keywords");
     }
+    secrets::init(&config.data_dir);
+    connector_runner::start(&config);
     let server = Arc::new(tiny_http::Server::http(&config.bind).map_err(|e| format!("cannot listen on {}: {e}", config.bind))?);
     eprintln!("[server] Agilitas-Mind listening on http://{} (web files: {})", config.bind, config.web_dir.display());
     let mut threads = Vec::new();
@@ -1142,7 +1147,57 @@ fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
             }
             let req: Claim = serde_json::from_slice(body).unwrap_or_default();
             match block_on(connectors::claim(&req.worker_id)) {
-                Ok(connector) => json_reply(200, json!({ "ok": true, "connector": connector })),
+                Ok(Some((connector, secrets))) => json_reply(200, json!({ "ok": true, "connector": connector, "secrets": secrets })),
+                Ok(None) => json_reply(200, json!({ "ok": true, "connector": null })),
+                Err(e) => error(500, e),
+            }
+        }
+        // A runner checking in with the kinds it runs (its catalog); its heartbeat.
+        (Method::Post, ["connectors", "hello"]) => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Hello {
+                #[serde(default)]
+                worker_id: String,
+                #[serde(default)]
+                kinds: Value,
+                #[serde(default)]
+                info: Value,
+            }
+            let req: Hello = serde_json::from_slice(body).unwrap_or_default();
+            match block_on(connectors::runner_hello(&req.worker_id, &req.kinds, &req.info)) {
+                Ok(()) => json_reply(200, json!({ "ok": true })),
+                Err(e) => error(400, e),
+            }
+        }
+        (Method::Post, ["connectors", "probes", "claim"]) => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Claim {
+                #[serde(default)]
+                worker_id: String,
+            }
+            let req: Claim = serde_json::from_slice(body).unwrap_or_default();
+            match block_on(connectors::probe_claim(&req.worker_id)) {
+                Ok(probe) => json_reply(200, json!({ "ok": true, "probe": probe })),
+                Err(e) => error(500, e),
+            }
+        }
+        (Method::Post, ["connectors", "probes", id, "finish"]) => {
+            #[derive(Deserialize)]
+            struct Finish {
+                ok: bool,
+                #[serde(default)]
+                result: Value,
+                #[serde(default)]
+                error: Option<String>,
+            }
+            let req: Finish = match body_json(body) {
+                Ok(req) => req,
+                Err(reply) => return Some(reply),
+            };
+            match block_on(connectors::probe_finish(id, req.ok, &req.result, req.error.as_deref())) {
+                Ok(()) => json_reply(200, json!({ "ok": true })),
                 Err(e) => error(500, e),
             }
         }

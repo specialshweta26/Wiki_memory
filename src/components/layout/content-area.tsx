@@ -9,6 +9,7 @@ import { MemoryView } from "@/components/memory/memory-view"
 import { LintView } from "@/components/lint/lint-view"
 import { SearchView } from "@/components/search/search-view"
 import { GraphTabs } from "@/components/graph/graph-tabs"
+import { DataView } from "@/components/data/data-view"
 import { PreviewPanel } from "./preview-panel"
 
 export function ContentArea() {
@@ -66,6 +67,8 @@ function ActiveContent({
       return <SearchView />
     case "graph":
       return <GraphTabs />
+    case "data":
+      return <DataView />
     default:
       return <PreviewPanel />
   }
