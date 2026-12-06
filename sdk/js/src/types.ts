@@ -91,6 +91,31 @@ export interface MemoryAnswer {
   messages: PastMessage[]
 }
 
+/** What an agent should know before answering (`MemoryClient.context`). */
+export interface MemoryContext {
+  projectId: string
+  /** The block to put in a prompt. */
+  context: string
+  profile?: string
+  facts: { statement: string; date?: string; source?: string; confidence: number }[]
+  memories: Memory[]
+  messages: PastMessage[]
+  passages: { title: string; path: string; text: string }[]
+  tokens: number
+  tookMs: number
+  skipped: string[]
+}
+
+export interface ContextInput extends ScopeInput {
+  /** Cap on the block, in tokens (default 2,000). */
+  maxTokens?: number
+  /** Layers: profile, facts, memories, messages, passages (default all but passages). */
+  include?: string[]
+  limit?: number
+  /** Follow knowledge-graph links in memory search (default: the server's). */
+  graph?: boolean
+}
+
 export interface SourcePassage {
   title: string
   path: string
@@ -167,7 +192,11 @@ export interface AddInput extends ScopeInput {
   content?: string
   messages?: ChatMessage[]
   infer?: boolean
+  /** Also keep the assistant's replies and remember what it recommended or told the person (default false). */
+  assistant?: boolean
   kind?: string
+  /** "shared": the team's or organisation's memory (an editor approves others' writes). */
+  visibility?: "private" | "shared"
   expiresAt?: string
   expires_at?: string
   metadata?: Record<string, unknown>

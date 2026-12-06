@@ -33,6 +33,16 @@ def recall_node(agent: AgentMemory, *, key: str = "memory") -> Callable[[dict[st
     return recall
 
 
+def context_node(agent: AgentMemory, *, key: str = "memory", max_tokens: int | None = None) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Put the one-call context for the latest user message in ``state[key]``:
+    profile, knowledge-graph facts, memories and earlier messages."""
+
+    def context(state: dict[str, Any]) -> dict[str, Any]:
+        return {key: agent.context_prompt(_last_user_text(state.get("messages") or []), max_tokens=max_tokens)}
+
+    return context
+
+
 def capture_node(agent: AgentMemory, *, infer: bool = True) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Store the latest user message and the final reply after the model stops calling tools."""
 

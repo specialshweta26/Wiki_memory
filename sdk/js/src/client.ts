@@ -7,7 +7,9 @@ import type {
   GraphSearch,
   HistoryEntry,
   Memory,
+  ContextInput,
   MemoryAnswer,
+  MemoryContext,
   MemoryEvent,
   MemoryEventStatus,
   MemoryProfile,
@@ -78,6 +80,7 @@ export class MemoryClient {
     if (options.kind) body.kind = options.kind
     const expiresAt = options.expiresAt ?? options.expires_at
     if (expiresAt) body.expiresAt = expiresAt
+    if (options.visibility) body.visibility = options.visibility
     if (options.metadata) body.metadata = options.metadata
     const sessionId = options.sessionId ?? options.session_id
     if (sessionId) body.sessionId = sessionId
@@ -163,6 +166,50 @@ export class MemoryClient {
       memories: memories(result.memories),
       messages: pastMessages(result.messages),
     }
+  }
+
+  /**
+   * What an agent should know before answering, as one prompt block: the
+   * cached profile, knowledge-graph facts with sources, memories (with graph
+   * hops) and earlier messages; document passages when included. No model
+   * call on the server, so it can run on every turn.
+   */
+  async context(query: string, options: ContextInput = {}): Promise<MemoryContext> {
+    const trimmed = query.trim()
+    if (!trimmed) throw new Error("query is required")
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { query: trimmed, ...scopeBody(scope) }
+    if (options.maxTokens !== undefined) body.maxTokens = options.maxTokens
+    if (options.include !== undefined) body.include = options.include
+    if (options.limit !== undefined) body.limit = options.limit
+    if (options.graph !== undefined) body.graph = options.graph
+    const payload = await this.request("POST", projectPath(scope.projectId, "/context"), { body })
+    const result = record(payload.result, "context result")
+    const list = (value: unknown) => (Array.isArray(value) ? value.filter(isRecord) : [])
+    return {
+      projectId: text(payload, "projectId"),
+      context: text(result, "context"),
+      profile: optionalText(result, "profile"),
+      facts: list(result.facts).map((f) => ({
+        statement: text(f, "statement"),
+        date: optionalText(f, "date"),
+        source: optionalText(f, "source"),
+        confidence: typeof f.confidence === "number" ? f.confidence : 0,
+      })),
+      memories: memories(result.memories),
+      messages: pastMessages(result.messages),
+      passages: list(result.passages).map((p) => ({ title: text(p, "title"), path: text(p, "path"), text: text(p, "text") })),
+      tokens: typeof result.tokens === "number" ? result.tokens : 0,
+      tookMs: typeof result.tookMs === "number" ? result.tookMs : 0,
+      skipped: Array.isArray(result.skipped) ? result.skipped.filter((x): x is string => typeof x === "string") : [],
+    }
+  }
+
+  /** Link memories written before graph links existed to their graph entities. */
+  async linkMemories(options: ScopeInput = {}): Promise<number> {
+    const scope = resolveScope(options, this.projectId)
+    const payload = await this.request("POST", projectPath(scope.projectId, "/memories/link"), { body: {} })
+    return typeof payload.linked === "number" ? payload.linked : 0
   }
 
   async list(options: SearchInput & { includeReplaced?: boolean } = {}): Promise<Memory[]> {

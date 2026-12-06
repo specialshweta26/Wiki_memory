@@ -238,7 +238,40 @@ pub fn run() -> Result<(), String> {
     }
     secrets::init(&config.data_dir);
     connector_runner::start(&config);
+    start_memory_consolidation(&config);
     block_on(http::serve(config))
+}
+
+/// Memory consolidation between conversations (commands/memory_consolidate.rs):
+/// every `LLM_WIKI_MEMORY_CONSOLIDATE_MINUTES` (default 60, 0 = off), each
+/// project whose memories changed since its last run.
+fn start_memory_consolidation(config: &std::sync::Arc<ServerConfig>) {
+    use crate::commands::memory_consolidate::{consolidate, due_projects, interval_minutes, ConsolidateOptions};
+    let minutes = interval_minutes();
+    if minutes == 0 {
+        eprintln!("[memory] consolidation off (LLM_WIKI_MEMORY_CONSOLIDATE_MINUTES=0)");
+        return;
+    }
+    let config = config.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(minutes * 60));
+        let due = match block_on(due_projects(50)) {
+            Ok(due) => due,
+            Err(err) => {
+                eprintln!("[memory] consolidation skipped: {err}");
+                continue;
+            }
+        };
+        for key in due {
+            match block_on(consolidate(&key, config.llm.as_ref(), config.embedding.as_ref(), &ConsolidateOptions::default())) {
+                Ok(report) if report.linked + report.merged + report.profiles_rebuilt + report.share_proposals > 0 || !report.errors.is_empty() => {
+                    eprintln!("[memory] consolidated {key}: {}", serde_json::to_string(&report).unwrap_or_default())
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("[memory] consolidation of {key} failed: {err}"),
+            }
+        }
+    });
 }
 
 // ── Request handling ────────────────────────────────────────────────────

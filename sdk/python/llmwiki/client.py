@@ -23,6 +23,7 @@ from llmwiki.types import (
     HistoryEntry,
     Memory,
     MemoryAnswer,
+    MemoryContext,
     MemoryEvent,
     MemoryEventStatus,
     MemoryProfile,
@@ -109,6 +110,7 @@ class MemoryClient:
         infer: bool | None = None,
         kind: str | None = None,
         expires_at: str | None = None,
+        visibility: str | None = None,
         metadata: dict[str, Any] | None = None,
         session_id: str | None = None,
         timestamp: int | str | None = None,
@@ -143,6 +145,9 @@ class MemoryClient:
             body["kind"] = kind
         if expires_at:
             body["expiresAt"] = expires_at
+        if visibility:
+            # "shared": the team's or organisation's memory (approved by an editor).
+            body["visibility"] = visibility
         if metadata:
             body["metadata"] = metadata
         if session_id:
@@ -400,6 +405,59 @@ class MemoryClient:
             memories=_memories(result.get("memories")),
             messages=_messages_found(result.get("messages")),
         )
+
+    def context(
+        self,
+        query: str,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        max_tokens: int | None = None,
+        include: list[str] | None = None,
+        limit: int | None = None,
+        graph: bool | None = None,
+        project_id: str | None = None,
+        filters: Mapping[str, str] | None = None,
+    ) -> MemoryContext:
+        """What an agent should know before answering, as one prompt block.
+
+        Layers, in this order: ``profile`` (cached), ``facts`` (knowledge
+        graph, with sources), ``memories`` (with graph hops), ``messages``
+        (earlier conversations) and ``passages`` (documents, off unless
+        included). No model call on the server, so it can run on every turn.
+        ``max_tokens`` caps the block (default 2,000).
+        """
+        text = query.strip()
+        if not text:
+            raise ValueError("query is required")
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
+        body: dict[str, Any] = {"query": text, **_scope_body(scope)}
+        for key, value in (("maxTokens", max_tokens), ("include", include), ("limit", limit), ("graph", graph)):
+            if value is not None:
+                body[key] = value
+        payload = self._request("POST", self._project_path(project_id, "/context"), body=body)
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise LlmWikiError("context response is missing result")
+        profile = result.get("profile")
+        return MemoryContext(
+            project_id=_text(payload, "projectId"),
+            context=_text(result, "context"),
+            profile=profile if isinstance(profile, str) else None,
+            facts=[f for f in result.get("facts") or [] if isinstance(f, dict)],
+            memories=_memories(result.get("memories")),
+            messages=_messages_found(result.get("messages")),
+            passages=[p for p in result.get("passages") or [] if isinstance(p, dict)],
+            tokens=int(result.get("tokens") or 0),
+            took_ms=int(result.get("tookMs") or 0),
+            skipped=[x for x in result.get("skipped") or [] if isinstance(x, str)],
+        )
+
+    def link_memories(self, *, project_id: str | None = None) -> int:
+        """Link memories written before graph links existed to their graph entities."""
+        payload = self._request("POST", self._project_path(project_id, "/memories/link"), body={})
+        return int(payload.get("linked") or 0)
 
     def list(
         self,

@@ -63,6 +63,24 @@ Tools: `search_memory`, `ask_memory` (multi-session and date questions, the same
 
 [`examples/tutor_agent_langgraph.py`](examples/tutor_agent_langgraph.py) is a complete LangGraph agent built this way.
 
+## One call before each turn: `context`
+
+```python
+found = client.context("What did we decide about Orion?", user_id="asha", max_tokens=1500)
+prompt = f"{instructions}\n\n# What you know\n{found.context}"
+```
+
+It returns one block for the prompt, with these sections in order:
+1. the person's profile;
+2. knowledge-graph facts with their sources;
+3. memories, including ones reached through graph links and the team's shared memories;
+4. earlier messages;
+5. document passages, only with `include=[..., "passages"]`.
+
+The parts (`found.facts`, `found.memories`, …) come with it. The server calls no model, so this is cheap enough for every turn.
+
+Team and organisation memory: `client.add(content, visibility="shared")` writes to everyone in the project. Editors' shared writes are active at once; anyone else's wait for an editor's approval.
+
 ## Sync any source with dlt
 
 `pip install -e "sdk/python[dlt]"`, then point any dlt source at Agilitas-Mind. Rows with `id`, `title`,
@@ -154,6 +172,8 @@ OPENAI_API_KEY=... LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080 LLM_WIKI_API_TOKE
 LLM_WIKI_ORG_PROJECT_ID=prj_... python sdk/python/examples/tutor_agent_langgraph.py --user asha
 ```
 
+`context_node(agent)` puts the same one-call context in `state["memory"]`.
+
 ## CrewAI
 
 ```python
@@ -179,6 +199,13 @@ agent = Agent(
 ```
 
 The tools close over the user, agent, and run, so the model cannot pass a different user id.
+
+Or give the agent dynamic instructions that carry the memory context:
+
+```python
+from llmwiki.integrations.openai_agents import memory_instructions
+agent = Agent(name="Helper", instructions=memory_instructions(client, "You help Asha.", user_id="asha"))
+```
 
 ## Direct calls
 

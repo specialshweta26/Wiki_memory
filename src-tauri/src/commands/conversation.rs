@@ -80,15 +80,18 @@ async fn ensure_schema(client: &Client) -> Result<(), String> {
     Ok(())
 }
 
-/// Keep the messages people wrote (not the assistant's replies, which come
-/// from documents). Returns how many were new. Each message is dated by its
-/// own leading "[date]", else `observed_at` (RFC 3339), else now.
+/// Keep the messages people wrote. The assistant's replies (which mostly
+/// come from documents) are kept only with `keep_assistant`, for callers whose
+/// people later ask what the assistant told them. Returns how many were new.
+/// Each message is dated by its own leading "[date]", else `observed_at`
+/// (RFC 3339), else now.
 pub async fn record(
     project_path: &str,
     messages: &[ChatMessage],
     scope: &MemoryScope,
     session_id: &str,
     observed_at: Option<&str>,
+    keep_assistant: bool,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<usize, String> {
     let client = active_client().await?;
@@ -110,7 +113,7 @@ pub async fn record(
     for (i, message) in messages.iter().enumerate() {
         let content: String = message.content.trim().chars().take(4_000).collect();
         let line = format!("{}: {}", message.role, content.chars().take(500).collect::<String>());
-        if !content.is_empty() && message.role != "assistant" && message.role != "system" {
+        if !content.is_empty() && (keep_assistant || message.role != "assistant") && message.role != "system" {
             let said = crate::commands::memory::leading_date(&content)
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
                 .or_else(|| observed_at.map(str::to_string));
@@ -231,6 +234,21 @@ pub async fn search(
     if fused.is_empty() {
         return Ok(Vec::new());
     }
+    // The assistant's replies (kept only with `assistant: true`) rank lower
+    // unless the question is about them.
+    let about_assistant = crate::commands::memory::asks_about_assistant(query);
+    if !about_assistant {
+        let ids: Vec<i64> = fused.keys().copied().collect();
+        let theirs = client
+            .query("SELECT id FROM llmwiki_conversation_messages WHERE id = ANY($1) AND speaker = 'assistant'", &[&ids])
+            .await
+            .map_err(|err| format!("conversation speaker lookup failed: {err}"))?;
+        for row in theirs {
+            if let Some(score) = fused.get_mut(&row.get::<_, i64>(0)) {
+                *score *= crate::commands::memory::ASSISTANT_WEIGHT;
+            }
+        }
+    }
     let mut ranked: Vec<(i64, f64)> = fused.into_iter().collect();
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     ranked.truncate(limit as usize);
@@ -249,11 +267,17 @@ pub async fn search(
         .iter()
         .map(|row| {
             let id: i64 = row.get(0);
+            let speaker: String = row.get(2);
+            let content: String = row.get(3);
+            // A long reply is cut to the part that matches: all of it is
+            // rarely needed, and it would take the room of other evidence.
+            let cap = if about_assistant { ASSISTANT_CHARS_ASKED } else { ASSISTANT_CHARS };
+            let content = if speaker == "assistant" { best_passage(&content, query, cap) } else { content };
             ConversationMessage {
                 id,
                 session_id: row.get(1),
-                speaker: row.get(2),
-                content: row.get(3),
+                speaker,
+                content,
                 context: row.get(4),
                 score: scores.get(&id).copied().unwrap_or(0.0),
                 observed_at: row.get(5),
@@ -262,6 +286,59 @@ pub async fn search(
         .collect();
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     Ok(out)
+}
+
+/// How much of an assistant reply a search returns: the matching part, longer
+/// when the question is about what the assistant said (a list it gave).
+const ASSISTANT_CHARS: usize = 400;
+const ASSISTANT_CHARS_ASKED: usize = 2_000;
+
+/// The part of `text` that best matches `query`, at most about `max` chars:
+/// the line or sentence sharing most query words, then the ones after it,
+/// marked with "…" where cut. Short texts come back whole.
+fn best_passage(text: &str, query: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let words: Vec<String> = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 3)
+        .map(str::to_string)
+        .collect();
+    // Pieces: lines, and sentences within long lines.
+    let mut pieces: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        let mut rest = line;
+        while let Some(at) = rest.find(". ") {
+            pieces.push(&rest[..at + 1]);
+            rest = &rest[at + 2..];
+        }
+        pieces.push(rest);
+    }
+    pieces.retain(|p| !p.trim().is_empty());
+    let hits = |p: &str| {
+        let low = p.to_lowercase();
+        words.iter().filter(|w| low.contains(w.as_str())).count()
+    };
+    let best = (0..pieces.len()).max_by_key(|&i| (hits(pieces[i]), std::cmp::Reverse(i))).unwrap_or(0);
+    let mut out = String::new();
+    if best > 0 {
+        out.push_str("… ");
+    }
+    for (i, piece) in pieces.iter().enumerate().skip(best) {
+        if !out.is_empty() && out.chars().count() + piece.chars().count() > max {
+            if i < pieces.len() {
+                out.push_str(" …");
+            }
+            break;
+        }
+        if !out.is_empty() && !out.ends_with("… ") {
+            out.push(' ');
+        }
+        out.push_str(piece.trim());
+    }
+    out.chars().take(max + 4).collect()
 }
 
 /// Delete a scope's messages (with the memories of the same scope).
@@ -320,6 +397,15 @@ pub fn prompt_block(messages: &[ConversationMessage]) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_replies_are_cut_to_the_matching_part() {
+        let reply = format!("{} Cervejaria Ramiro is best for seafood. {}", "Lisbon has many areas to explore. ".repeat(20), "Book ahead on weekends. ".repeat(20));
+        let cut = best_passage(&reply, "Which seafood place did you suggest?", 120);
+        assert!(cut.starts_with("… Cervejaria Ramiro"), "{cut}");
+        assert!(cut.ends_with('…') && cut.chars().count() <= 124, "{cut}");
+        assert_eq!(best_passage("Short reply.", "anything", 120), "Short reply.");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn keeps_and_finds_messages_per_person() {
@@ -338,8 +424,8 @@ mod tests {
             msg("Melanie", "[1:56 pm on 9 May, 2023] He hid his bone in my slipper!"),
             msg("assistant", "Assistant replies are not kept."),
         ];
-        assert_eq!(record(&project, &said, &asha, "s1", Some("2023-05-08T00:00:00Z"), None).await.unwrap(), 3);
-        assert_eq!(record(&project, &said, &asha, "s1", None, None).await.unwrap(), 0, "the same messages are kept once");
+        assert_eq!(record(&project, &said, &asha, "s1", Some("2023-05-08T00:00:00Z"), false, None).await.unwrap(), 3);
+        assert_eq!(record(&project, &said, &asha, "s1", None, false, None).await.unwrap(), 0, "the same messages are kept once");
         let found = search(&project, "Where was the bone hidden? slipper", &asha, 5, None, None).await.unwrap();
         let top = &found[0];
         assert!(top.content.contains("slipper"), "{found:?}");
@@ -348,9 +434,13 @@ mod tests {
         let funny = search(&project, "funny dog Oliver", &asha, 5, None, None).await.unwrap();
         assert_eq!(funny[0].observed_at.as_deref(), Some("2023-05-08T00:00:00Z"), "else the caller's date");
         assert!(search(&project, "assistant replies", &asha, 5, None, None).await.unwrap().is_empty());
+        let advice = [msg("user", "Where should I eat in Lisbon?"), msg("assistant", "Try Cervejaria Ramiro for seafood.")];
+        assert_eq!(record(&project, &advice, &asha, "s2", None, true, None).await.unwrap(), 2, "kept when asked");
+        let told = search(&project, "seafood restaurant Ramiro", &asha, 5, None, None).await.unwrap();
+        assert_eq!(told[0].speaker, "assistant", "{told:?}");
         assert!(search(&project, "bone slipper", &ravi, 5, None, None).await.unwrap().is_empty(), "other people never see them");
         assert!(search(&project, "bone slipper", &asha, 5, None, Some("s1")).await.unwrap().is_empty(), "the current conversation can be left out");
-        assert_eq!(delete_all(&project, &asha).await.unwrap(), 3);
+        assert_eq!(delete_all(&project, &asha).await.unwrap(), 5);
         crate::commands::source_index::set_active_config(None);
     }
 }

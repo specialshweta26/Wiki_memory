@@ -86,6 +86,17 @@ class AgentMemory:
         except LlmWikiError:
             return ""
 
+    def context_prompt(self, query: str, *, max_tokens: int | None = None) -> str:
+        """The server's one-call context for ``query`` (profile, graph facts,
+        memories, earlier messages); falls back to ``recall_prompt`` when the
+        server has no context endpoint. Empty when nothing is known."""
+        if not query.strip():
+            return self.recall_prompt(query)
+        try:
+            return self.memory.context(query, max_tokens=max_tokens, **self.scope).context
+        except LlmWikiError:
+            return self.recall_prompt(query)
+
     def capture(self, user_input: str, reply: str, *, infer: bool = True) -> list[MemoryEvent]:
         """Store the turn; with ``infer`` the project's chat model extracts lasting memories."""
         if not user_input.strip() or not reply.strip():

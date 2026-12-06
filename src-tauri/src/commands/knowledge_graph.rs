@@ -176,6 +176,14 @@ CREATE TABLE IF NOT EXISTS llmwiki_kg_records (
     entity_id   bigint NOT NULL REFERENCES llmwiki_kg_entities(id) ON DELETE CASCADE,
     PRIMARY KEY (project_key, record_key)
 );
+-- Memories about an entity (commands/memory_graph.rs): the memory layer and
+-- the graph share entities, so memory search can follow graph links.
+CREATE TABLE IF NOT EXISTS llmwiki_kg_memory_links (
+    memory_id bigint NOT NULL,
+    entity_id bigint NOT NULL REFERENCES llmwiki_kg_entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (memory_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS llmwiki_kg_memory_links_entity ON llmwiki_kg_memory_links (entity_id);
 "#;
 
 pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -841,7 +849,8 @@ async fn clear_source_graph(client: &Client, key: &str, rel: &str) -> Result<(),
     client
         .execute(
             "DELETE FROM llmwiki_kg_entities n WHERE n.project_key = $1 AND NOT EXISTS \
-             (SELECT 1 FROM llmwiki_kg_facts f WHERE f.subject_id = n.id OR f.object_id = n.id)",
+             (SELECT 1 FROM llmwiki_kg_facts f WHERE f.subject_id = n.id OR f.object_id = n.id) \
+             AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_memory_links l WHERE l.entity_id = n.id)",
             &[&key],
         )
         .await
@@ -1084,15 +1093,8 @@ pub async fn learn_from_conversation(
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
-    // Only projects that built a graph from their documents learn into it.
-    let has_graph: bool = client
-        .query_one("SELECT EXISTS (SELECT 1 FROM llmwiki_kg_entities WHERE project_key = $1 AND cardinality(acl) = 0)", &[&key])
-        .await
-        .map_err(|err| db_error("graph check failed", err))?
-        .get(0);
-    if !has_graph {
-        return Ok(0);
-    }
+    // Every project learns, with or without a graph built from documents:
+    // a chat-only project (personal memory) gets its graph from what is said.
     let rel = format!("conversations/{}", session_id.trim());
     let hash = crate::commands::source_index::md5_hex(text);
     // Turns of the same conversation keep their evidence: they are all

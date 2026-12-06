@@ -12,7 +12,7 @@ What Agilitas-Mind now learns from use, how it is kept private, and how it is me
   - The extractor writes facts about named people ("Caroline joined a support group"), not only about "the user".
   - Events get absolute dates: each message carries the day it was said, and "yesterday" or "next month" is resolved against it.
   - Duplicates are merged, and changed facts replace older ones with history kept (`commands/memory.rs`).
-- **Graph facts.** What the person states also becomes knowledge-graph facts, with evidence pointing at the conversation (`conversations/<session id>`), extracted the same way as from documents (`knowledge_graph::learn_from_conversation`). This only happens in projects that already have a graph built from their documents.
+- **Graph facts.** What the person states also becomes knowledge-graph facts, with evidence pointing at the conversation (`conversations/<session id>`), extracted the same way as from documents (`knowledge_graph::learn_from_conversation`). Since 2026-12-05 this happens in every project, with or without a document graph (see [memory-graph-research.md](memory-graph-research.md)).
 - **Who triggers it.** The app's chat sets `learn: true` on its requests. API and MCP callers opt in, so scripts and tests do not fill anyone's memory.
 
 ## 1b. Answering from memory

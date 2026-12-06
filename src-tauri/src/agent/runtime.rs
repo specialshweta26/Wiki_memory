@@ -203,7 +203,7 @@ impl AgentRuntime {
             ];
             let scope = memory::MemoryScope { user_id: user_id.clone(), ..Default::default() };
             if let Err(err) =
-                memory::add_from_messages_opts(&project_path, &messages, &scope, &session_id, None, propose, &llm, embedding.as_ref()).await
+                memory::add_from_messages_opts(&project_path, &messages, &scope, &session_id, None, propose, false, &llm, embedding.as_ref()).await
             {
                 eprintln!("[Memory] learning from the conversation failed: {err}");
             }

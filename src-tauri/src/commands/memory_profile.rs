@@ -224,7 +224,7 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.6, metadata: serde_json::Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: Some("2024-03-01T00:00:00Z".into()), valid_to: None,
-            expires_at: None, replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), score: None,
+            expires_at: None, replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), score: None,
         };
         let prompt = profile_prompt(std::slice::from_ref(&m));
         assert!(prompt.contains("- [project context] [since 1 March 2024] Caroline works at Globex"), "{prompt}");

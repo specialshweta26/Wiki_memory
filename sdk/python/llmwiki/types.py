@@ -232,6 +232,28 @@ class MemoryAnswer:
 
 
 @dataclass
+class MemoryContext:
+    """What an agent should know before answering (``MemoryClient.context``).
+
+    ``context`` is the block to put in a prompt; the other fields are the
+    items it was built from. ``facts`` are dicts with ``statement``, ``date``,
+    ``source`` and ``confidence``; ``passages`` dicts with ``title``, ``path``
+    and ``text``.
+    """
+
+    project_id: str
+    context: str
+    profile: str | None
+    facts: list[dict[str, Any]]
+    memories: list[Memory]
+    messages: list[PastMessage]
+    passages: list[dict[str, Any]]
+    tokens: int
+    took_ms: int
+    skipped: list[str] = field(default_factory=list)
+
+
+@dataclass
 class SourcePassage:
     title: str
     path: str

@@ -81,3 +81,49 @@ def openai_memory_tools(
         return search_graph_text(client, query, scope)
 
     return [search_memory, save_memory, search_sources, search_wiki, search_knowledge_graph]
+
+
+def memory_instructions(
+    client: MemoryClient,
+    instructions: str,
+    *,
+    user_id: str = "",
+    agent_id: str = "",
+    run_id: str = "",
+    project_id: str | None = None,
+    max_tokens: int | None = None,
+):
+    """Dynamic instructions for an OpenAI Agents SDK ``Agent``: your
+    instructions plus the memory context for the latest user message.
+
+    ``Agent(name=..., instructions=memory_instructions(client, "You help...", user_id=uid))``.
+    The SDK calls it with the run context and the agent before each model call.
+    """
+
+    def build(run_context: Any, _agent: Any) -> str:
+        query = _latest_user_text(getattr(run_context, "context", None))
+        if not query:
+            return instructions
+        block = client.context(
+            query, user_id=user_id, agent_id=agent_id, run_id=run_id, project_id=project_id, max_tokens=max_tokens
+        ).context
+        return f"{instructions}\n\n# What you know\n{block}" if block else instructions
+
+    return build
+
+
+def _latest_user_text(context: Any) -> str:
+    """The latest user message from a run context: a string, a dict with
+    ``query`` or ``messages``, or an object with those attributes."""
+    if isinstance(context, str):
+        return context.strip()
+    query = context.get("query") if isinstance(context, dict) else getattr(context, "query", None)
+    if isinstance(query, str) and query.strip():
+        return query.strip()
+    messages = context.get("messages") if isinstance(context, dict) else getattr(context, "messages", None)
+    for message in reversed(messages or []):
+        role = message.get("role") if isinstance(message, dict) else getattr(message, "role", "")
+        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", "")
+        if role == "user" and isinstance(content, str) and content.strip():
+            return content.strip()
+    return ""

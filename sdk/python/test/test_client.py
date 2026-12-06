@@ -335,11 +335,63 @@ class ClientTests(unittest.TestCase):
         self.assertIn("research assistant", seen["system"])
         self.assertIn("fallible context", seen["system"])
 
+    def test_context_one_call(self):
+        script = Script(
+            [
+                (
+                    200,
+                    {
+                        "ok": True,
+                        "projectId": "p",
+                        "result": {
+                            "context": "## Known facts\n- Acme renewed (2026-03-01) [acme.pdf]",
+                            "profile": None,
+                            "facts": [{"statement": "Acme renewed", "date": "2026-03-01", "source": "acme.pdf", "confidence": 0.9}],
+                            "memories": [memory()],
+                            "messages": [],
+                            "passages": [],
+                            "tokens": 14,
+                            "tookMs": 42,
+                        },
+                    },
+                ),
+                (200, {"ok": True, "linked": 3}),
+            ]
+        )
+        client = MemoryClient(project_id="p", transport=script)
+        found = client.context("What about Acme?", user_id="asha", max_tokens=500, include=["facts", "memories"], graph=True)
+        body = json.loads(script.calls[0].body)
+        self.assertTrue(script.calls[0].url.endswith("/projects/p/context"))
+        self.assertEqual(body, {"query": "What about Acme?", "userId": "asha", "maxTokens": 500, "include": ["facts", "memories"], "graph": True})
+        self.assertIn("Acme renewed", found.context)
+        self.assertEqual((found.facts[0]["source"], found.memories[0].id, found.tokens, found.took_ms), ("acme.pdf", 7, 14, 42))
+        self.assertEqual(client.link_memories(), 3)
+        with self.assertRaises(ValueError):
+            client.context("  ")
+
+    def test_openai_agents_memory_instructions(self):
+        from llmwiki.integrations.openai_agents import memory_instructions
+
+        script = Script([(200, {"ok": True, "result": {"context": "- Asha prefers citations"}})])
+        client = MemoryClient(transport=script)
+        build = memory_instructions(client, "You help Asha.", user_id="asha")
+
+        class Run:
+            context = {"messages": [{"role": "user", "content": "How should I cite?"}]}
+
+        self.assertEqual(build(Run(), None), "You help Asha.\n\n# What you know\n- Asha prefers citations")
+        self.assertEqual(json.loads(script.calls[0].body)["query"], "How should I cite?")
+
+        class Empty:
+            context = None
+
+        self.assertEqual(build(Empty(), None), "You help Asha.", "no question, no lookup")
+
     def test_framework_helpers_and_missing_optional_packages(self):
         script = Script(
             [
-                (200, {"ok": True, "memories": [], "messages": []}),
-                (200, {"ok": True, "memories": [], "messages": []}),
+                (200, {"ok": True, "result": {"context": "", "facts": [], "memories": [], "messages": [], "passages": []}}),
+                (200, {"ok": True, "result": {"context": "", "facts": [], "memories": [], "messages": [], "passages": []}}),
                 (200, {"ok": True, "projectId": "p", "results": [{"id": 4, "memory": "beach", "event": "ADD"}]}),
                 (200, {"ok": True, "projectId": "p", "results": [{"id": 5, "memory": "beach", "event": "ADD"}]}),
             ]

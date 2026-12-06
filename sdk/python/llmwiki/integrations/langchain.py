@@ -18,8 +18,14 @@ def retrieve_context(
     agent_id: str = "",
     run_id: str = "",
     project_id: str | None = None,
+    max_tokens: int | None = None,
 ) -> str:
-    return search_memory_text(client, query, _scope(user_id, agent_id, run_id, project_id))
+    """The context block for ``query``: profile, graph facts, memories and
+    earlier messages (``MemoryClient.context``), ready for a prompt."""
+    block = client.context(
+        query, user_id=user_id, agent_id=agent_id, run_id=run_id, project_id=project_id, max_tokens=max_tokens
+    ).context
+    return block or "No relevant memories found."
 
 
 def save_interaction(

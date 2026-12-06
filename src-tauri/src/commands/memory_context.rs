@@ -1,0 +1,319 @@
+//! One call that returns what an agent should know before answering
+//! (plans/memory-graph-research.md, step 2).
+//!
+//! `POST /projects/{id}/context {query, userId?, agentId?, runId?, maxTokens?, include?}`
+//! returns a ready-to-paste context block plus the structured items it was
+//! built from. The layers, in packing order:
+//! 1. `profile`: the scope's cached profile. It is never rebuilt here;
+//!    consolidation rebuilds it.
+//! 2. `facts`: knowledge-graph facts about what the question names, with
+//!    their sources.
+//! 3. `memories`: memory search, with graph hops.
+//! 4. `messages`: past messages as written.
+//! 5. `passages`: document passages (off unless asked for: organisation
+//!    knowledge, for agents that don't search documents themselves).
+//!
+//! No language-model call runs on this path. Only the query is embedded, so
+//! it is fast enough for every agent turn.
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::commands::conversation::ConversationMessage;
+use crate::commands::knowledge_graph::GraphFact;
+use crate::commands::memory::{self, History, Memory, MemoryScope};
+use crate::commands::search::SearchEmbeddingConfig;
+use crate::commands::source_index::{active_client, project_key, SourceSearchOptions};
+
+pub const LAYERS: &[&str] = &["profile", "facts", "memories", "messages", "passages"];
+const DEFAULT_LAYERS: &[&str] = &["profile", "facts", "memories", "messages"];
+const DEFAULT_TOKENS: usize = 2_000;
+const MAX_TOKENS: usize = 32_000;
+/// Rough characters per token for budgets.
+const CHARS_PER_TOKEN: usize = 4;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextRequest {
+    pub query: String,
+    #[serde(default, flatten)]
+    pub scope: MemoryScope,
+    /// Budget for the whole block, in tokens (≈4 characters each). Default 2,000.
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    /// Layers to include (see `LAYERS`); default all but `passages`.
+    #[serde(default)]
+    pub include: Option<Vec<String>>,
+    /// Items fetched per layer before packing. Default 10.
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Follow graph links in memory search (default true).
+    #[serde(default)]
+    pub graph: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextFact {
+    pub statement: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// "path (p. 3)" of the first source; a conversation for facts learned in chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPassage {
+    pub title: String,
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextResult {
+    /// The block to put in a prompt: Markdown sections, best first, within the budget.
+    pub context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub facts: Vec<ContextFact>,
+    pub memories: Vec<Memory>,
+    pub messages: Vec<ConversationMessage>,
+    pub passages: Vec<ContextPassage>,
+    /// Estimated tokens in `context`.
+    pub tokens: usize,
+    pub took_ms: u128,
+    /// Layers that failed; the others are still returned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+}
+
+fn wanted(req: &ContextRequest) -> Result<Vec<String>, String> {
+    let layers: Vec<String> = match &req.include {
+        Some(list) => list.iter().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect(),
+        None => DEFAULT_LAYERS.iter().map(|l| l.to_string()).collect(),
+    };
+    if let Some(bad) = layers.iter().find(|l| !LAYERS.contains(&l.as_str())) {
+        return Err(format!("unknown layer {bad:?}; use {}", LAYERS.join(", ")));
+    }
+    Ok(layers)
+}
+
+fn fact_source(fact: &GraphFact) -> Option<String> {
+    let evidence = fact.evidence.first()?;
+    Some(match evidence.page {
+        Some(page) => format!("{} (p. {page})", evidence.source_path),
+        None => evidence.source_path.clone(),
+    })
+}
+
+/// Build the context. `viewer` is the person asking (private graph facts are theirs only).
+pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&SearchEmbeddingConfig>, viewer: &str) -> Result<ContextResult, String> {
+    let started = Instant::now();
+    let query = req.query.trim();
+    if query.is_empty() {
+        return Err("query is required".to_string());
+    }
+    let layers = wanted(req)?;
+    let on = |layer: &str| layers.iter().any(|l| l == layer);
+    let limit = req.limit.unwrap_or(10).clamp(1, 50);
+    let budget = req.max_tokens.unwrap_or(DEFAULT_TOKENS).clamp(100, MAX_TOKENS) * CHARS_PER_TOKEN;
+    // Embed the question once; every layer then finds it in the query cache
+    // instead of each calling the embedding service.
+    if let Some(cfg) = embedding.filter(|_| on("memories") || on("messages") || on("passages")) {
+        let _ = crate::commands::search::resolve_query_embedding(query, None, Some(cfg.clone())).await;
+    }
+
+    let profile_task = async {
+        if !on("profile") {
+            return Ok(None);
+        }
+        // No model: a cached profile or none (an empty scope or no cache yet).
+        match crate::commands::memory_profile::profile(project_path, &req.scope, None, false).await {
+            Ok(p) if !p.content.trim().is_empty() => Ok(Some(p.content)),
+            Ok(_) => Ok(None),
+            Err(err) if err.contains("Configure an LLM") => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+    let facts_task = async {
+        if !on("facts") {
+            return Ok(Vec::new());
+        }
+        let client = active_client().await?;
+        crate::commands::knowledge_graph::ensure_schema(&client).await?;
+        let found = crate::commands::knowledge_graph::graph_evidence(&client, &project_key(project_path), query, limit, viewer).await?;
+        Ok::<_, String>(
+            found
+                .map(|g| g.facts)
+                .unwrap_or_default()
+                .iter()
+                .filter(|f| f.superseded_by.is_none())
+                .map(|f| ContextFact { statement: f.statement.clone(), date: f.date.clone(), source: fact_source(f), confidence: f.confidence })
+                .collect(),
+        )
+    };
+    let memories_task = async {
+        if !on("memories") {
+            return Ok(Vec::new());
+        }
+        // Hops on unless asked otherwise: the block is packed to a token
+        // budget, and bringing in linked knowledge is what it is for.
+        memory::search_memories_graph(project_path, query, &req.scope, limit, embedding, History::Auto, false, Some(req.graph.unwrap_or(true))).await
+    };
+    let messages_task = async {
+        if !on("messages") {
+            return Ok(Vec::new());
+        }
+        crate::commands::conversation::search(project_path, query, &req.scope, limit, embedding, None).await
+    };
+    let passages_task = async {
+        if !on("passages") {
+            return Ok(Vec::new());
+        }
+        let options = SourceSearchOptions { top_k: limit as usize, max_chars: budget, prefer_paths: Vec::new(), viewer: viewer.to_string() };
+        Ok::<_, String>(
+            crate::commands::source_index::hybrid_search(project_path, query, embedding, &options)
+                .await?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| ContextPassage { title: r.title, path: r.path, text: r.snippet.unwrap_or_default() })
+                .filter(|p| !p.text.trim().is_empty())
+                .collect(),
+        )
+    };
+    let (profile, facts, memories, messages, passages) = tokio::join!(profile_task, facts_task, memories_task, messages_task, passages_task);
+
+    let mut out = ContextResult::default();
+    let mut skip = |layer: &str, err: String| {
+        eprintln!("[Context] {layer} skipped: {err}");
+        out.skipped.push(layer.to_string());
+    };
+    let profile = profile.unwrap_or_else(|e| { skip("profile", e); None });
+    let facts = facts.unwrap_or_else(|e| { skip("facts", e); Vec::new() });
+    let memories = memories.unwrap_or_else(|e| { skip("memories", e); Vec::new() });
+    let messages = messages.unwrap_or_else(|e| { skip("messages", e); Vec::new() });
+    let passages = passages.unwrap_or_else(|e| { skip("passages", e); Vec::new() });
+
+    let packed = pack(budget, profile.as_deref(), &facts, &memories, &messages, &passages);
+    out.context = packed.text;
+    out.tokens = out.context.chars().count().div_ceil(CHARS_PER_TOKEN);
+    out.profile = profile.filter(|_| packed.profile);
+    out.facts = facts.into_iter().take(packed.facts).collect();
+    out.memories = memories.into_iter().take(packed.memories).collect();
+    out.messages = messages.into_iter().take(packed.messages).collect();
+    out.passages = passages.into_iter().take(packed.passages).collect();
+    out.took_ms = started.elapsed().as_millis();
+    Ok(out)
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Packed {
+    text: String,
+    profile: bool,
+    facts: usize,
+    memories: usize,
+    messages: usize,
+    passages: usize,
+}
+
+/// Lay the layers out as Markdown sections, best items first, stopping
+/// each section when the next line would pass the budget (in characters).
+fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &[Memory], messages: &[ConversationMessage], passages: &[ContextPassage]) -> Packed {
+    let mut packed = Packed::default();
+    let mut text = String::new();
+    let fits = |text: &String, extra: usize| text.chars().count() + extra <= budget;
+
+    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+        let section = format!("## About this person\n{profile}\n\n");
+        if fits(&text, section.chars().count()) {
+            text.push_str(&section);
+            packed.profile = true;
+        }
+    }
+    let mut section = |title: &str, lines: Vec<String>, count: &mut usize, text: &mut String| {
+        let header = format!("## {title}\n");
+        let mut body = String::new();
+        for line in lines {
+            if !fits(text, header.chars().count() + body.chars().count() + line.chars().count() + 2) {
+                break;
+            }
+            body.push_str(&line);
+            body.push('\n');
+            *count += 1;
+        }
+        if !body.is_empty() {
+            text.push_str(&header);
+            text.push_str(&body);
+            text.push('\n');
+        }
+    };
+    let fact_lines = facts
+        .iter()
+        .map(|f| {
+            let date = f.date.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
+            let source = f.source.as_deref().map(|s| format!(" [{s}]")).unwrap_or_default();
+            format!("- {}{date}{source}", f.statement)
+        })
+        .collect();
+    section("Known facts", fact_lines, &mut packed.facts, &mut text);
+    let memory_lines = memories
+        .iter()
+        .map(|m| {
+            let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
+            let shared = if m.visibility == "shared" { " (team memory)" } else { "" };
+            format!("- {date}{}{shared}{}", m.content, memory::replaced_note(m))
+        })
+        .collect();
+    section("Memories (may be out of date; not evidence)", memory_lines, &mut packed.memories, &mut text);
+    let message_lines = messages
+        .iter()
+        .map(|m| {
+            let date = m.observed_at.as_deref().map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
+            format!("- {date}{}: {}", m.speaker, m.content)
+        })
+        .collect();
+    section("From earlier conversations", message_lines, &mut packed.messages, &mut text);
+    let passage_lines = passages.iter().map(|p| format!("- {} ({}): {}", p.title, p.path, p.text.replace('\n', " "))).collect();
+    section("From documents", passage_lines, &mut packed.passages, &mut text);
+    packed.text = text.trim_end().to_string();
+    packed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(statement: &str) -> ContextFact {
+        ContextFact { statement: statement.into(), date: Some("2026-03-01".into()), source: Some("contracts/acme.pdf (p. 2)".into()), confidence: 0.9 }
+    }
+
+    #[test]
+    fn layers_default_and_validate() {
+        let req = ContextRequest { query: "q".into(), ..Default::default() };
+        assert_eq!(wanted(&req).unwrap(), vec!["profile", "facts", "memories", "messages"]);
+        let req = ContextRequest { include: Some(vec!["Passages".into()]), ..req };
+        assert_eq!(wanted(&req).unwrap(), vec!["passages"]);
+        let req = ContextRequest { include: Some(vec!["gossip".into()]), ..req };
+        assert!(wanted(&req).unwrap_err().contains("gossip"));
+    }
+
+    #[test]
+    fn packing_keeps_order_and_budget() {
+        let facts = vec![fact("Acme renewed with us"), fact("Acme's owner is Priya")];
+        let packed = pack(10_000, Some("Works at Globex."), &facts, &[], &[], &[]);
+        assert!(packed.text.starts_with("## About this person\nWorks at Globex."));
+        assert!(packed.text.contains("- Acme renewed with us (2026-03-01) [contracts/acme.pdf (p. 2)]"));
+        assert_eq!((packed.profile, packed.facts), (true, 2));
+
+        // A budget for the profile and one fact only.
+        let small = pack(130, Some("Works at Globex."), &facts, &[], &[], &[]);
+        assert_eq!((small.profile, small.facts), (true, 1), "{}", small.text);
+        assert!(small.text.chars().count() <= 130);
+        assert_eq!(pack(10, None, &facts, &[], &[], &[]).text, "", "nothing fits, nothing is half-written");
+    }
+}

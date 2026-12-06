@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { LlmWikiError, MemoryClient, chatTurn, gatherEvidence, saveMemoryText, searchMemoryText } from "../src/index.js"
+import { LlmWikiError, MemoryClient, chatTurn, gatherEvidence, memoryMiddleware, saveMemoryText, searchMemoryText } from "../src/index.js"
 
 function memory(content = "User likes page citations") {
   return {
@@ -264,4 +264,54 @@ test("tool text and evidence gathering", async () => {
   const evidence = await gatherEvidence(client, "nile")
   assert.match(evidence, /raw\/a\.pdf/)
   assert.match(evidence, /no knowledge graph/)
+})
+
+test("context returns one prompt block and its parts", async () => {
+  const transport = script([
+    {
+      status: 200,
+      body: {
+        ok: true,
+        projectId: "p",
+        result: {
+          context: "## Known facts\n- Acme renewed [acme.pdf]",
+          facts: [{ statement: "Acme renewed", source: "acme.pdf", confidence: 0.9 }],
+          memories: [memory()],
+          messages: [],
+          passages: [],
+          tokens: 10,
+          tookMs: 31,
+        },
+      },
+    },
+    { status: 200, body: { ok: true, linked: 2 } },
+  ])
+  const client = new MemoryClient({ projectId: "p", fetch: transport.fetchImpl })
+  const found = await client.context("What about Acme?", { userId: "asha", maxTokens: 400, include: ["facts"], graph: false })
+  assert.ok(transport.calls[0].url.endsWith("/projects/p/context"))
+  assert.deepEqual(bodyOf(transport.calls[0]), { query: "What about Acme?", userId: "asha", maxTokens: 400, include: ["facts"], graph: false })
+  assert.equal(found.facts[0].source, "acme.pdf")
+  assert.equal(found.memories[0].id, 7)
+  assert.equal(found.tookMs, 31)
+  assert.equal(await client.linkMemories(), 2)
+  await assert.rejects(client.context("  "))
+})
+
+test("Vercel AI middleware adds the context as a system message", async () => {
+  const transport = script([
+    { status: 200, body: { ok: true, result: { context: "- Asha prefers citations" } } },
+    { status: 500, body: { ok: false, error: "down" } },
+  ])
+  const client = new MemoryClient({ fetch: transport.fetchImpl })
+  const errors: unknown[] = []
+  const middleware = memoryMiddleware({ client, userId: "asha", onError: (e) => errors.push(e) })
+  const prompt = [{ role: "user", content: [{ type: "text", text: "How should I cite?" }] }]
+  const params = await middleware.transformParams({ params: { prompt } })
+  const messages = params.prompt as Array<{ role: string; content: unknown }>
+  assert.equal(messages[0].role, "system")
+  assert.match(String(messages[0].content), /Asha prefers citations/)
+  assert.equal(bodyOf(transport.calls[0]).query, "How should I cite?")
+  const unchanged = await middleware.transformParams({ params: { prompt } })
+  assert.equal(unchanged.prompt, prompt, "a failed lookup leaves the call as it was")
+  assert.equal(errors.length, 1)
 })

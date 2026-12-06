@@ -158,12 +158,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "llm_wiki_memory",
-      description: "Long-term memory for agents and users, kept per project and scoped by user_id / agent_id / run_id. Memories are fallible context (preferences, corrections, facts users told you), never document evidence: cite documents with llm_wiki_search_sources. action 'add' stores content as given, or extracts memories from messages with the LLM (infer, default true), replacing older ones that changed (kept in history). 'search' finds relevant active memories and past messages; 'answer' answers query from memories and past messages (splitting it into several searches, and inferring what the evidence implies); 'list' shows them newest first; 'history' shows a memory's changes; 'update' edits one; 'delete' erases one for good.",
+      description: "Long-term memory for agents and users, kept per project and scoped by user_id / agent_id / run_id. Memories are fallible context (preferences, corrections, facts users told you), never document evidence: cite documents with llm_wiki_search_sources. action 'add' stores content as given, or extracts memories from messages with the LLM (infer, default true), replacing older ones that changed (kept in history). 'search' finds relevant active memories and past messages; 'context' returns one ready-to-use block for query (the person's profile, knowledge-graph facts with sources, memories reached through graph links, earlier messages) without any model call, best at the start of a turn; 'answer' answers query from memories and past messages (splitting it into several searches, and inferring what the evidence implies); 'list' shows them newest first; 'history' shows a memory's changes; 'update' edits one; 'delete' erases one for good.",
       inputSchema: {
         type: "object",
         properties: {
           project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
-          action: { type: "string", enum: ["add", "search", "answer", "list", "history", "update", "delete"], description: "Defaults to search." },
+          action: { type: "string", enum: ["add", "search", "context", "answer", "list", "history", "update", "delete"], description: "Defaults to search." },
           content: { type: "string", description: "add: one statement to remember. update: the new text." },
           messages: {
             type: "array",
@@ -175,8 +175,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             },
           },
           infer: { type: "boolean", description: "add with messages: extract with the LLM (default true); false stores each user message as is." },
+          assistant: { type: "boolean", description: "add with messages: also keep the assistant's replies and remember what it recommended or told the person, so 'what did you suggest?' can be answered later (default false)." },
           kind: { type: "string", enum: ["fact", "preference", "procedure", "project_context", "correction"], description: "add with content: the memory type. Defaults to fact." },
-          query: { type: "string", description: "search: what to look for. answer: the question." },
+          query: { type: "string", description: "search: what to look for. context and answer: the question." },
+          max_tokens: { type: "number", description: "context: cap on the block in tokens (default 2000)." },
           memory_id: { type: "number", description: "history, update, delete: the memory id." },
           user_id: { type: "string", description: "Whose memory. Filters search and list; set on add." },
           agent_id: { type: "string", description: "Which agent's memory." },
@@ -383,7 +385,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "llm_wiki_memory": {
         await assertMcpEnabled()
         const scope = await resolveProjectScope(args)
-        const action = enumArg(args.action, ["add", "search", "answer", "list", "history", "update", "delete"] as const, "search")
+        const action = enumArg(args.action, ["add", "search", "context", "answer", "list", "history", "update", "delete"] as const, "search")
         const who = { userId: optionalStringArg(args.user_id), agentId: optionalStringArg(args.agent_id), runId: optionalStringArg(args.run_id) }
         let result: Record<string, unknown>
         if (action === "add") {
@@ -398,12 +400,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             content,
             messages,
             infer: typeof args.infer === "boolean" ? args.infer : undefined,
+            assistant: typeof args.assistant === "boolean" ? args.assistant : undefined,
             kind: optionalStringArg(args.kind),
             expiresAt: optionalStringArg(args.expires_at),
             ...who,
           })
         } else if (action === "search") {
           result = await client.searchMemories(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit) })
+        } else if (action === "context") {
+          const found = await client.memoryContext(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit), maxTokens: numberArg(args.max_tokens) })
+          const block = typeof (found.result as { context?: unknown } | undefined)?.context === "string" ? String((found.result as { context: string }).context) : ""
+          return textResult(withActiveProject(block || "Nothing known about this yet.", scope.project, scope.id))
         } else if (action === "answer") {
           result = await client.answerFromMemory(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit) })
         } else if (action === "list") {

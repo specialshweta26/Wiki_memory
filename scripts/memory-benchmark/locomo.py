@@ -96,6 +96,17 @@ def sessions(conversation):
         yield key, conversation.get(f"{key}_date_time", ""), conversation[key]
 
 
+def session_epoch(when):
+    """LoCoMo session date ('1:56 pm on 8 May, 2023') -> Unix seconds (UTC), or None."""
+    from datetime import datetime, timezone
+    for fmt in ("%I:%M %p on %d %B, %Y", "%I:%M %p on %d %b, %Y"):
+        try:
+            return int(datetime.strptime(when.strip(), fmt).replace(tzinfo=timezone.utc).timestamp())
+        except (ValueError, AttributeError):
+            continue
+    return None
+
+
 def ingest(sample, base, token, project, batch):
     run = f"locomo-{sample['sample_id']}"
     added = 0
@@ -104,8 +115,10 @@ def ingest(sample, base, token, project, batch):
         # Like the app, which learns from each exchange: a few messages per call.
         for start in range(0, len(messages), batch or len(messages) or 1):
             part = messages[start : start + (batch or len(messages))]
-            result = api(base, token, f"/projects/{project}/memories",
-                         {"messages": part, "infer": True, "runId": run, "sessionId": f"{run}-{key}"})
+            body = {"messages": part, "infer": True, "runId": run, "sessionId": f"{run}-{key}"}
+            if session_epoch(when) is not None:
+                body["timestamp"] = session_epoch(when)  # dated when it was said
+            result = api(base, token, f"/projects/{project}/memories", body)
             added += len(result.get("results") or [])
     return added
 
@@ -125,10 +138,13 @@ def answer_with_product(item, base, token, project, key, model, limit, plan):
             "memories": len(result.get("memories") or []), "messages": len(result.get("messages") or []), "search_ms": elapsed}
 
 
-def answer_one(item, base, token, project, key, model, limit):
+def answer_one(item, base, token, project, key, model, limit, graph=None):
     run = item["run"]
     started = time.time()
-    found = api(base, token, f"/projects/{project}/memories/search", {"query": item["question"], "runId": run, "limit": limit})
+    body = {"query": item["question"], "runId": run, "limit": limit}
+    if graph is not None:
+        body["graph"] = graph
+    found = api(base, token, f"/projects/{project}/memories/search", body)
     memories = [m.get("content", "") for m in found.get("memories") or []]
     messages = [
         (f"  (after {m['context'][:200]})\n" if m.get("context") else "") + f"- {m.get('speaker', '')}: {m.get('content', '')}"
@@ -160,6 +176,7 @@ def main():
     parser.add_argument("--ingest-from", type=int, default=0, help="ingest only conversations from this index (earlier ones were ingested before)")
     parser.add_argument("--product", action="store_true", help="answer with the server's memory answer step (memories/answer)")
     parser.add_argument("--no-plan", action="store_true", help="with --product: one search per question")
+    parser.add_argument("--graph", choices=["on", "off"], help="memory search with or without knowledge-graph hops (default: the server's)")
     parser.add_argument("--out")
     args = parser.parse_args()
 
@@ -192,7 +209,8 @@ def main():
         if args.product:
             futures = [pool.submit(answer_with_product, item, base, token, args.project, key, model, args.limit, not args.no_plan) for item in items]
         else:
-            futures = [pool.submit(answer_one, item, base, token, args.project, key, model, args.limit) for item in items]
+            graph = None if args.graph is None else args.graph == "on"
+            futures = [pool.submit(answer_one, item, base, token, args.project, key, model, args.limit, graph) for item in items]
         for i, future in enumerate(concurrent.futures.as_completed(futures), 1):
             rows.append(future.result())
             if i % 25 == 0:

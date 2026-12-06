@@ -485,6 +485,14 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Post, ["projects", project_id, "memories", "answer"]) => handle_memory_answer(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "profile"]) => handle_memory_profile(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "forget-messages"]) => handle_forget_messages(host, project_id, body),
+        (&Method::Post, ["projects", project_id, "memories", "link"]) => handle_memory_link(host, project_id),
+        (&Method::Get, ["projects", project_id, "memories", "shared"]) => handle_memory_shared(host, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidate(host, project_id, body),
+        (&Method::Get, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidation(host, project_id),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "share"]) => handle_memory_share(host, project_id, memory_id),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "approve"]) => handle_memory_review(host, project_id, memory_id, true, body),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "reject"]) => handle_memory_review(host, project_id, memory_id, false, body),
+        (&Method::Post, ["projects", project_id, "context"]) => handle_context(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "events", event_id]) => handle_memory_event(host, project_id, event_id),
         (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
@@ -3336,14 +3344,14 @@ fn handle_tenant_request(
                 if req.run_async {
                     return match start_async_add(
                         home.clone(), identity.user.id.clone(), req.messages.clone(), req.scope.clone(),
-                        req.session_id.clone(), observed, llm, embedding.clone(),
+                        req.session_id.clone(), observed, req.assistant, llm, embedding.clone(),
                     ) {
                         Ok(event_id) => ok(json!({ "ok": true, "eventId": event_id, "status": "PENDING", "results": [] })),
                         Err(e) => err(500, e),
                     };
                 }
-                tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
-                    &home, &req.messages, &req.scope, &req.session_id, observed.as_deref(), &llm, embedding.as_ref(),
+                tauri::async_runtime::block_on(commands::memory::add_from_messages_opts(
+                    &home, &req.messages, &req.scope, &req.session_id, observed.as_deref(), false, req.assistant, &llm, embedding.as_ref(),
                 ))
             } else {
                 let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -3389,9 +3397,9 @@ fn handle_tenant_request(
                 Err(e) => return err(400, format!("Invalid JSON: {e}")),
             };
             let scope = commands::memory::MemoryScope { user_id: identity.user.id.clone(), ..req.scope };
-            match tauri::async_runtime::block_on(commands::memory::search_memories_opts(
+            match tauri::async_runtime::block_on(commands::memory::search_memories_graph(
                 &home, &req.query, &scope, req.limit.unwrap_or(10), embedding.as_ref(),
-                commands::memory::History::from_flag(req.include_replaced), req.rerank.unwrap_or(false),
+                commands::memory::History::from_flag(req.include_replaced), req.rerank.unwrap_or(false), req.graph,
             )) {
                 Ok(memories) => {
                     let (memories, _) = fit_budget(memories, req.max_tokens.map(|t| t.saturating_mul(4)), true, |m| m.content.chars().count());
@@ -3590,6 +3598,10 @@ struct MemoryAddRequest {
     /// With messages: extract memories with the LLM (default true).
     #[serde(default)]
     infer: Option<bool>,
+    /// Also keep the assistant's replies and remember what it recommended or
+    /// told the person (default false: only what people say is learned).
+    #[serde(default)]
+    assistant: bool,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default, flatten)]
@@ -3610,6 +3622,11 @@ struct MemoryAddRequest {
     /// (`GET …/memories/events/{id}` reports the outcome).
     #[serde(default, rename = "async")]
     run_async: bool,
+    /// `shared`: the team's or organisation's memory (everyone in the
+    /// project reads it). Waits for an editor's approval unless an editor
+    /// writes it. Default private.
+    #[serde(default)]
+    visibility: Option<String>,
 }
 
 impl MemoryAddRequest {
@@ -3634,29 +3651,55 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
     };
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
     let embedding = host.embedding();
+    let shared = commands::memory::normalize_visibility(req.visibility.as_deref()) == "shared";
+    // Editors write shared memory directly; anyone else proposes it.
+    let editor = host.check_write(&project).is_ok();
     let result = if !req.messages.is_empty() && req.infer.unwrap_or(true) {
         let Some(llm) = host.runtime_config(Some(&project.id)).llm else {
             return err(400, "Configure an LLM to extract memories from messages, or send infer: false");
         };
         let observed = req.observed();
+        if req.run_async && shared {
+            return err(400, "visibility shared is not available with async; send async: false");
+        }
         if req.run_async {
             let owner = host.memory_scope(Default::default()).user_id;
             return match start_async_add(
-                project.path.clone(), owner, req.messages.clone(), req.scope.clone(), req.session_id.clone(), observed, llm, embedding,
+                project.path.clone(), owner, req.messages.clone(), req.scope.clone(), req.session_id.clone(), observed, req.assistant, llm, embedding,
             ) {
                 Ok(event_id) => ok(json!({ "ok": true, "projectId": project.id, "eventId": event_id, "status": "PENDING", "results": [] })),
                 Err(e) => err(500, e),
             };
         }
-        tauri::async_runtime::block_on(commands::memory::add_from_messages_at(
-            &project.path,
-            &req.messages,
-            &req.scope,
-            &req.session_id,
-            observed.as_deref(),
-            &llm,
-            embedding.as_ref(),
-        ))
+        tauri::async_runtime::block_on(async {
+            let events = commands::memory::add_from_messages_opts(
+                &project.path,
+                &req.messages,
+                &req.scope,
+                &req.session_id,
+                observed.as_deref(),
+                false,
+                req.assistant,
+                &llm,
+                embedding.as_ref(),
+            )
+            .await?;
+            if !shared {
+                return Ok(events);
+            }
+            // Extracted privately, then shared: the shared copies are the results.
+            let mut out = Vec::new();
+            for event in events {
+                if matches!(event.event.as_str(), "ADD" | "UPDATE" | "REPLACE") {
+                    let copy = commands::memory::share_memory(&project.path, event.id, editor, embedding.as_ref()).await?;
+                    let status = if copy.status == "proposed" { "PROPOSE" } else { "ADD" };
+                    out.push(commands::memory::MemoryEvent { id: copy.id, memory: copy.content, event: status.to_string(), previous: None });
+                } else {
+                    out.push(event);
+                }
+            }
+            Ok(out)
+        })
     } else {
         let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             Some(content) => vec![content.to_string()],
@@ -3680,6 +3723,8 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
                             metadata: req.metadata.clone(),
                             expires_at: req.expires_at.clone(),
                             observed_at: req.observed(),
+                            visibility: shared.then(|| "shared".to_string()),
+                            status: (shared && !editor).then(|| "proposed".to_string()),
                             ..Default::default()
                         },
                         embedding.as_ref(),
@@ -3715,6 +3760,9 @@ struct MemorySearchRequest {
     /// Reorder memories with the configured reranker.
     #[serde(default)]
     rerank: Option<bool>,
+    /// Follow knowledge-graph links (memory_graph); absent = the server default.
+    #[serde(default)]
+    graph: Option<bool>,
 }
 
 /// Keep items, best first, while their text fits `max_tokens` (≈4 chars per
@@ -3743,14 +3791,15 @@ fn start_async_add(
     scope: commands::memory::MemoryScope,
     session_id: String,
     observed: Option<String>,
+    assistant: bool,
     llm: agent::provider::LlmConfig,
     embedding: Option<commands::search::SearchEmbeddingConfig>,
 ) -> Result<String, String> {
     let event_id = tauri::async_runtime::block_on(commands::memory_events::create(&project_path, &owner))?;
     let id = event_id.clone();
     tauri::async_runtime::spawn(async move {
-        let result = commands::memory::add_from_messages_at(
-            &project_path, &messages, &scope, &session_id, observed.as_deref(), &llm, embedding.as_ref(),
+        let result = commands::memory::add_from_messages_opts(
+            &project_path, &messages, &scope, &session_id, observed.as_deref(), false, assistant, &llm, embedding.as_ref(),
         )
         .await;
         if let Err(err) = commands::memory_events::finish(&id, &result).await {
@@ -3778,7 +3827,7 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     // Memories (the gist) and the messages as written (the details).
     let (memories, messages) = tauri::async_runtime::block_on(async {
         tokio::join!(
-            commands::memory::search_memories_opts(
+            commands::memory::search_memories_graph(
                 &project.path,
                 &req.query,
                 &req.scope,
@@ -3786,6 +3835,7 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
                 embedding.as_ref(),
                 commands::memory::History::from_flag(req.include_replaced),
                 req.rerank.unwrap_or(false),
+                req.graph,
             ),
             commands::conversation::search(&project.path, &req.query, &req.scope, limit, embedding.as_ref(), None)
         )
@@ -3815,6 +3865,173 @@ fn handle_memory_profile(host: &dyn ApiHost, project_id: &str, query: &str) -> A
     match tauri::async_runtime::block_on(commands::memory_profile::profile(&project.path, &scope, llm.as_ref(), refresh)) {
         Ok(profile) => ok(json!({ "ok": true, "projectId": project.id, "profile": profile })),
         Err(e) if e.contains("Configure an LLM") => err(400, e),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/context {query, userId?, agentId?, runId?, maxTokens?, include?, limit?, graph?}`:
+/// what an agent should know before answering, as one block plus its parts
+/// (memory_context). No language-model call on this path.
+fn handle_context(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let mut req: commands::memory_context::ContextRequest = match serde_json::from_str(body) {
+        Ok(req) => req,
+        Err(e) => return err(400, format!("Invalid JSON: {e}")),
+    };
+    if req.query.trim().is_empty() {
+        return err(400, "query is required");
+    }
+    req.scope = host.memory_scope(std::mem::take(&mut req.scope));
+    let embedding = host.embedding();
+    match tauri::async_runtime::block_on(commands::memory_context::build(&project.path, &req, embedding.as_ref(), &host.viewer())) {
+        Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
+        Err(e) if e.starts_with("unknown layer") => err(400, e),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/memories/shared?status=active|proposed&limit=`: the team's or
+/// organisation's memories (everyone who can open the project).
+fn handle_memory_shared(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    let status = params.get("status").map(String::as_str).unwrap_or("active");
+    let limit = params.get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
+    match tauri::async_runtime::block_on(commands::memory::list_shared(&project.path, status, limit)) {
+        Ok(memories) => ok(json!({ "ok": true, "projectId": project.id, "memories": memories })),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/memories/{id}/share`: share one of your memories with everyone in
+/// the project. Active at once when you can edit the project, else proposed.
+fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
+    let editor = host.check_write(&project).is_ok();
+    match tauri::async_runtime::block_on(commands::memory::share_memory(&project.path, id, editor, host.embedding().as_ref())) {
+        Ok(memory) => ok(json!({ "ok": true, "projectId": project.id, "memory": memory })),
+        Err(e) if e.contains("not current") => err(409, e),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/memories/{id}/approve {content?}` and `…/reject`: review a
+/// proposed memory. Shared proposals need someone who can edit the project;
+/// private ones, their own user.
+fn handle_memory_review(host: &dyn ApiHost, project_id: &str, raw_id: &str, approve: bool, body: &str) -> ApiResponse {
+    #[derive(Deserialize, Default)]
+    struct Review {
+        #[serde(default)]
+        content: Option<String>,
+    }
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let memory = match tauri::async_runtime::block_on(commands::memory::get_memory(&project.path, id)) {
+        Ok(Some(memory)) => memory,
+        Ok(None) => return err(404, format!("Unknown memory: {id}")),
+        Err(e) => return err(500, e),
+    };
+    if memory.visibility == "shared" {
+        if let Err(e) = host.check_write(&project) {
+            return err(403, e);
+        }
+    } else if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
+    if memory.status != "proposed" {
+        return err(409, format!("Memory {id} is not waiting for review"));
+    }
+    let review: Review = serde_json::from_str(body).unwrap_or_default();
+    let result = if approve {
+        tauri::async_runtime::block_on(commands::memory::approve_memory(&project.path, id, review.content.as_deref(), host.embedding().as_ref()))
+            .map(|m| json!({ "ok": true, "projectId": project.id, "memory": m }))
+    } else {
+        tauri::async_runtime::block_on(commands::memory::reject_memory(&project.path, id)).map(|done| json!({ "ok": true, "rejected": done }))
+    };
+    match result {
+        Ok(value) => ok(value),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/memories/consolidate {autoShareUsers?, maxProfiles?}`: tidy the
+/// project's memory now (links, duplicates, stale profiles, optional shared
+/// proposals). Needs edit access to the project.
+fn handle_memory_consolidate(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct Options {
+        #[serde(default)]
+        auto_share_users: Option<usize>,
+        #[serde(default)]
+        max_profiles: Option<usize>,
+    }
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    if let Err(e) = host.check_write(&project) {
+        return err(403, e);
+    }
+    let given: Options = if body.trim().is_empty() { Options::default() } else { serde_json::from_str(body).unwrap_or_default() };
+    let mut opts = commands::memory_consolidate::ConsolidateOptions::default();
+    if let Some(n) = given.max_profiles {
+        opts.max_profiles = n.min(200);
+    }
+    if let Some(n) = given.auto_share_users {
+        opts.auto_share_users = (n >= 2).then_some(n);
+    }
+    let llm = host.runtime_config(Some(&project.id)).llm;
+    match tauri::async_runtime::block_on(commands::memory_consolidate::consolidate(&project.path, llm.as_ref(), host.embedding().as_ref(), &opts)) {
+        Ok(report) => ok(json!({ "ok": true, "projectId": project.id, "report": report })),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/memories/consolidate`: when consolidation last ran and what it did.
+fn handle_memory_consolidation(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    match tauri::async_runtime::block_on(commands::memory_consolidate::last_report(&project.path)) {
+        Ok(Some((at, report))) => ok(json!({ "ok": true, "projectId": project.id, "lastRun": at, "report": report })),
+        Ok(None) => ok(json!({ "ok": true, "projectId": project.id, "lastRun": null })),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/memories/link`: link memories written before graph links existed
+/// to their knowledge-graph entities (memory_graph). Safe to repeat.
+fn handle_memory_link(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    match tauri::async_runtime::block_on(commands::memory_graph::link_existing(&project.path, 1_000_000)) {
+        Ok(linked) => ok(json!({ "ok": true, "projectId": project.id, "linked": linked })),
         Err(e) => err(500, e),
     }
 }

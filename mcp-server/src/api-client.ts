@@ -291,13 +291,17 @@ export class LlmWikiApiClient {
 
   async addMemory(
     projectId = "current",
-    input: { content?: string; messages?: Array<{ role: string; content: string }>; infer?: boolean; kind?: string; userId?: string; agentId?: string; runId?: string; expiresAt?: string },
+    input: { content?: string; messages?: Array<{ role: string; content: string }>; infer?: boolean; assistant?: boolean; kind?: string; userId?: string; agentId?: string; runId?: string; expiresAt?: string },
   ): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories`, { method: "POST", body: input })
   }
 
   async searchMemories(projectId = "current", query: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories/search`, { method: "POST", body: { query, ...scope } })
+  }
+
+  async memoryContext(projectId = "current", query: string, options: { userId?: string; agentId?: string; runId?: string; limit?: number; maxTokens?: number } = {}): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/context`, { method: "POST", body: { query, ...options } })
   }
 
   async answerFromMemory(projectId = "current", question: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {

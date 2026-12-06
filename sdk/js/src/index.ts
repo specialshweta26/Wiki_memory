@@ -10,11 +10,13 @@ export type {
   AddResult,
   ChatMessage,
   ChatTurn,
+  ContextInput,
   GraphFact,
   GraphSearch,
   HistoryEntry,
   Memory,
   MemoryAnswer,
+  MemoryContext,
   MemoryEvent,
   MemoryEventStatus,
   MemoryProfile,
@@ -25,3 +27,5 @@ export type {
   SourcePassage,
   WikiHit,
 } from "./types.js"
+export { memoryMiddleware } from "./integrations/vercel-ai.js"
+export type { MemoryMiddlewareOptions } from "./integrations/vercel-ai.js"

@@ -3,6 +3,13 @@
 //! so its API shape carries over). Stored in Postgres next to the source
 //! index.
 //!
+//! - `visibility`: `private` (default) memories are only their user's.
+//!   `shared` ones are the team's or the organisation's: everyone who can
+//!   open the project reads them in search, context and answers. A team is
+//!   a shared workspace; the organisation is its company workspace. Sharing
+//!   copies a memory (`share_memory`); the copy waits for an editor's
+//!   approval unless an editor shared it.
+//!
 //! - Memories are fallible context, never document evidence.
 //! - Every change is recorded in `llmwiki_memory_history`. A replaced memory
 //!   is closed (`valid_to`, set to when its replacement became true) instead
@@ -28,7 +35,7 @@ use tokio_postgres::Client;
 
 use crate::agent::provider::{LlmClient, LlmConfig};
 use crate::commands::search::SearchEmbeddingConfig;
-use crate::commands::source_index::{active_client, embed_texts, embedding_usable, project_key, vector_literal, write_lock_for};
+use crate::commands::source_index::{active_client, embedding_usable, project_key, vector_literal, write_lock_for};
 
 const RRF_K: f64 = 60.0;
 const DUPLICATE_SIMILARITY: f64 = 0.92;
@@ -110,9 +117,13 @@ CREATE INDEX IF NOT EXISTS llmwiki_memories_entities ON llmwiki_memories USING g
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 -- Upstream ids of the messages a memory was extracted from (forget_messages).
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS source_ids text[] NOT NULL DEFAULT '{}';
+-- private: only its user; shared: everyone who can open the project (a
+-- team's workspace, or the organisation's). See share_memory.
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'private';
+CREATE INDEX IF NOT EXISTS llmwiki_memories_shared ON llmwiki_memories (project_key) WHERE visibility = 'shared' AND valid_to IS NULL;
 "#;
 
-async fn ensure_schema(client: &Client) -> Result<(), String> {
+pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
     use std::sync::{Mutex, OnceLock};
     static READY: OnceLock<Mutex<std::collections::BTreeSet<usize>>> = OnceLock::new();
     let id = client as *const Client as usize;
@@ -185,8 +196,20 @@ pub struct Memory {
     /// `active`, or `proposed` while waiting for approval.
     #[serde(default = "active_status")]
     pub status: String,
+    /// `private` (only its user) or `shared` (everyone in the project).
+    #[serde(default = "private_visibility")]
+    pub visibility: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+}
+
+fn private_visibility() -> String {
+    "private".to_string()
+}
+
+/// `shared` or `private` (anything else).
+pub fn normalize_visibility(value: Option<&str>) -> &'static str {
+    if value.map(str::trim) == Some("shared") { "shared" } else { "private" }
 }
 
 fn active_status() -> String {
@@ -234,6 +257,12 @@ struct SearchOpts {
     touch: bool,
     /// Reorder the best candidates with the configured reranker, if any.
     rerank: bool,
+    /// Follow graph links from the question's entities and the best hits
+    /// (`memory_graph`): a fourth ranked list.
+    graph: bool,
+    /// Also read shared memories (the team's or organisation's), not only
+    /// the scope's user's own.
+    shared: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -270,6 +299,9 @@ pub struct NewMemory {
     /// Upstream ids of the messages it was extracted from.
     #[serde(default)]
     pub source_ids: Vec<String>,
+    /// `shared` for the team's or organisation's memory; default private.
+    #[serde(default)]
+    pub visibility: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -313,7 +345,7 @@ const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_
      to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(COALESCE(valid_from, observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), access_count, \
-     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities, status";
+     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities, status, visibility";
 
 /// Column of SELECT_COLUMNS holding days since the memory was last used.
 const IDLE_DAYS_COLUMN: usize = 20;
@@ -342,6 +374,7 @@ fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
         access_count: row.get(19),
         entities: row.get(21),
         status: row.get(22),
+        visibility: row.get(23),
         score: None,
     }
 }
@@ -479,6 +512,30 @@ pub fn asks_about_past(question: &str) -> bool {
     q.split_whitespace().any(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && (w.starts_with("19") || w.starts_with("20")))
 }
 
+/// What the assistant said (kept with `assistant: true`) ranks this much
+/// lower unless the question is about it, so long replies and "Assistant
+/// recommended …" memories don't crowd out what the person said.
+pub const ASSISTANT_WEIGHT: f64 = 0.5;
+
+/// Whether a question asks about what the assistant said ("the restaurant you
+/// recommended", "in our previous chat …"). English cues, like
+/// `asks_about_past`; a miss only leaves the assistant's words ranked lower.
+pub fn asks_about_assistant(question: &str) -> bool {
+    let q = format!(" {} ", question.to_lowercase().replace(['?', ',', '.', '!', '\'', '"'], " "));
+    const CUES: &[&str] = &[
+        " you recommended ", " you suggested ", " you said ", " you told ", " you mentioned ", " you gave ",
+        " you provided ", " you listed ", " you shared ", " you wrote ", " you came up ", " you created ", " you explained ",
+        " your recommendation", " your suggestion", " your answer", " did you ", " our previous ", " our last ", " our earlier ",
+        " we talked ", " we discussed ", " we chatted ",
+    ];
+    CUES.iter().any(|cue| q.contains(cue))
+}
+
+/// A memory of what the assistant said, as extraction writes it with `assistant: true`.
+fn is_assistant_memory(content: &str) -> bool {
+    content.starts_with("Assistant ") || content.starts_with("The assistant ")
+}
+
 fn normalize_kind(kind: Option<&str>) -> String {
     let kind = kind.unwrap_or("fact").trim().to_ascii_lowercase().replace([' ', '-'], "_");
     if KINDS.contains(&kind.as_str()) { kind } else { "fact".to_string() }
@@ -521,6 +578,24 @@ fn attribute_sources(memory: &str, messages: &[ChatMessage]) -> Vec<String> {
     };
     ids.dedup();
     ids
+}
+
+/// `scope_filter` for reads: with `shared`, the user condition also admits
+/// shared memories ("their own, or the team's"); agent and run still filter.
+pub(crate) fn read_filter(scope: &MemoryScope, first: usize, params: &mut Vec<String>, shared: bool) -> String {
+    let mut sql = String::new();
+    for (column, value) in [("user_id", &scope.user_id), ("agent_id", &scope.agent_id), ("run_id", &scope.run_id)] {
+        if !value.trim().is_empty() {
+            params.push(value.trim().to_string());
+            let n = first + params.len() - 1;
+            if column == "user_id" && shared {
+                sql.push_str(&format!(" AND (user_id = ${n} OR visibility = 'shared')"));
+            } else {
+                sql.push_str(&format!(" AND {column} = ${n}"));
+            }
+        }
+    }
+    sql
 }
 
 pub(crate) fn scope_filter(scope: &MemoryScope, first: usize, params: &mut Vec<String>) -> String {
@@ -570,7 +645,7 @@ fn default_expiry(kind: &str) -> Option<String> {
     Some(rfc3339(Utc::now() + chrono::Duration::days(days)))
 }
 
-async fn record(client: &Client, key: &str, memory_id: i64, event: &str, old: Option<&str>, new: Option<&str>, actor: &str) -> Result<(), String> {
+pub(crate) async fn record(client: &Client, key: &str, memory_id: i64, event: &str, old: Option<&str>, new: Option<&str>, actor: &str) -> Result<(), String> {
     client
         .execute(
             "INSERT INTO llmwiki_memory_history (memory_id, project_key, event, old_content, new_content, actor) VALUES ($1,$2,$3,$4,$5,$6)",
@@ -581,13 +656,13 @@ async fn record(client: &Client, key: &str, memory_id: i64, event: &str, old: Op
     Ok(())
 }
 
+/// Embed one text through the shared query-embedding cache
+/// (`search::resolve_query_embedding`): a question asked again, or asked of
+/// memories, messages and documents in one request, is embedded once.
 async fn embed_one(text: &str, embedding: Option<&SearchEmbeddingConfig>) -> Option<(String, i32, String)> {
     let cfg = embedding.filter(|cfg| embedding_usable(cfg))?;
-    match embed_texts(&[text.to_string()], cfg).await {
-        Ok(mut vectors) if !vectors.is_empty() && !vectors[0].is_empty() => {
-            let vector = vectors.remove(0);
-            Some((cfg.model.trim().to_string(), vector.len() as i32, vector_literal(&vector)))
-        }
+    match crate::commands::search::resolve_query_embedding(text, None, Some(cfg.clone())).await {
+        Ok(Some(vector)) if !vector.is_empty() => Some((cfg.model.trim().to_string(), vector.len() as i32, vector_literal(&vector))),
         Ok(_) => None,
         Err(err) => {
             eprintln!("[Memory] embedding skipped: {err}");
@@ -608,7 +683,7 @@ pub async fn add_memory(project_path: &str, input: NewMemory, embedding: Option<
     add_with_client(&client, &key, input, embedding).await
 }
 
-async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding: Option<&SearchEmbeddingConfig>) -> Result<MemoryEvent, String> {
+pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding: Option<&SearchEmbeddingConfig>) -> Result<MemoryEvent, String> {
     let content = clean_content(&input.content);
     if content.is_empty() {
         return Err("memory content is empty".to_string());
@@ -624,10 +699,11 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let valid_from = input.valid_from.as_deref().and_then(parse_when).map(rfc3339).or_else(|| observed_at.clone());
     let entities = merge_entities(&[&input.entities, &entity_keys(&content)]);
     let status = if input.status.as_deref() == Some("proposed") { "proposed" } else { "active" };
+    let visibility = normalize_visibility(input.visibility.as_deref());
     let expires_at = expires_at.or_else(|| default_expiry(&kind));
     let vector = embed_one(&content, embedding).await;
 
-    if let Some(existing) = find_duplicate(client, key, &input.scope, &content, vector.as_ref()).await? {
+    if let Some(existing) = find_duplicate(client, key, &input.scope, visibility, &content, vector.as_ref()).await? {
         client
             .execute(
                 "UPDATE llmwiki_memories SET updated_at = now(), \
@@ -637,6 +713,7 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
             .await
             .map_err(|err| db("memory refresh", err))?;
         record(client, key, existing.0, "CONFIRM", None, None, origin).await?;
+        link_entities(client, key, existing.0, &entities, &input.scope.user_id).await;
         // Saying it outright approves a pending proposal of the same thing.
         if status == "active" {
             let promoted = client
@@ -661,9 +738,9 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids, visibility) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
-             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20) RETURNING id",
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20, $21) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -685,6 +762,7 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
                 &entities,
                 &status,
                 &input.source_ids,
+                &visibility,
             ],
         )
         .await
@@ -692,21 +770,38 @@ async fn add_with_client(client: &Client, key: &str, input: NewMemory, embedding
     let id: i64 = row.get(0);
     let event = if status == "proposed" { "PROPOSE" } else { "ADD" };
     record(client, key, id, event, None, Some(&content), origin).await?;
+    link_entities(client, key, id, &entities, &input.scope.user_id).await;
     Ok(MemoryEvent { id, memory: content, event: event.to_string(), previous: None })
 }
 
+/// Link a memory to the graph entities it names. A failure is logged, never
+/// fails the write (`memory_graph::link_existing` retries later).
+async fn link_entities(client: &Client, key: &str, id: i64, entities: &[String], owner: &str) {
+    if let Err(err) = crate::commands::memory_graph::link(client, key, id, entities, owner).await {
+        eprintln!("[Memory] graph links for memory {id} failed: {err}");
+    }
+}
+
+/// The memory a new one repeats. Private memories repeat their own user's;
+/// shared ones repeat the team's whoever wrote them (one shared memory, not
+/// one per person who said it).
 async fn find_duplicate(
     client: &Client,
     key: &str,
     scope: &MemoryScope,
+    visibility: &str,
     content: &str,
     vector: Option<&(String, i32, String)>,
 ) -> Result<Option<(i64, String)>, String> {
     let mut params: Vec<String> = Vec::new();
+    let user = if visibility == "shared" {
+        "visibility = 'shared'".to_string()
+    } else {
+        format!("visibility = 'private' AND user_id = {}", exact_or_empty(scope.user_id.trim(), &mut params, 2))
+    };
     let sql = format!(
         "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status IN ('active', 'proposed') \
-         AND user_id = {u} AND agent_id = {a} AND run_id = {r}",
-        u = exact_or_empty(scope.user_id.trim(), &mut params, 2),
+         AND {user} AND agent_id = {a} AND run_id = {r}",
         a = exact_or_empty(scope.agent_id.trim(), &mut params, 2),
         r = exact_or_empty(scope.run_id.trim(), &mut params, 2),
     );
@@ -749,7 +844,7 @@ fn exact_or_empty(value: &str, params: &mut Vec<String>, first: usize) -> String
 /// Close a memory and point it at its replacement (kept in history and
 /// still searchable). It stopped being true when the replacement became
 /// true, and never before it started.
-async fn close_memory(client: &Client, key: &str, old_id: i64, new_id: Option<i64>, actor: &str) -> Result<Option<String>, String> {
+pub(crate) async fn close_memory(client: &Client, key: &str, old_id: i64, new_id: Option<i64>, actor: &str) -> Result<Option<String>, String> {
     let row = client
         .query_opt(
             "UPDATE llmwiki_memories SET valid_to = GREATEST(COALESCE(valid_from, observed_at, created_at), \
@@ -771,6 +866,7 @@ async fn close_memory(client: &Client, key: &str, old_id: i64, new_id: Option<i6
 const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the conversation, extract durable facts worth remembering about the people in it: who they are, their work, relationships, preferences, plans, the events they take part in, corrections and instructions. Rules:\n\
 - One atomic statement per memory, in the third person. When the conversation names the people, use their names (\"Caroline joined a support group\"); otherwise write \"User\" for the person talking to the assistant (\"User prefers page citations\").\n\
 - A message may start with a date in brackets: the day it was said. Give every event an absolute date: resolve \"yesterday\", \"last week\" or \"next month\" against that day and write the date in the memory (\"Caroline went to an LGBTQ support group on 7 May 2023\"). Never write a relative date.\n\
+- Date an event only from what the message says about when: a date, or a day it names (\"today\", \"just now\", \"yesterday\", \"last Saturday\", \"two weeks ago\"). When it gives none or only a vague time (\"lately\", \"recently\", \"a while ago\", \"once\"), never guess a date: write no date or time in the text (\"User has been to a Billie Eilish show in Philadelphia\") and omit date; the day it was said is stored separately.\n\
 - Only what the conversation states or the person confirms. Never invent.\n\
 - Learn only from what the people say. The assistant's replies are context for understanding them, never a source of facts, preferences or habits about the people.\n\
 - Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
@@ -780,6 +876,21 @@ const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the convers
 - Set \"replaces\" to an existing memory's number only when the new memory makes it no longer true (a changed job, home, plan, relationship or preference). A new fact about the same people that leaves the old one true is a separate memory without \"replaces\".\n\
 - If nothing is worth remembering, return {\"memories\": []}.\n\
 Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \"date\": \"2023-05-07\", \"entities\": [\"Caroline\"], \"replaces\": 2}]}";
+
+const PEOPLE_ONLY_RULE: &str = "- Learn only from what the people say. The assistant's replies are context for understanding them, never a source of facts, preferences or habits about the people.\n";
+
+const ASSISTANT_RULE: &str = "- Learn about the people only from what they say; the assistant's replies are never a source of facts, preferences or habits about them.\n\
+- Also remember what the assistant told or gave the person that they may ask about later: its recommendations, suggestions, named items, lists, numbers, instructions and answers, with the specifics (names, places, amounts, order). Write them as \"Assistant recommended ... to User\" or \"Assistant told User that ...\", kind fact. Skip generic advice with nothing specific to recall.\n";
+
+/// The extraction instructions; with `assistant`, what the assistant said is
+/// remembered too.
+fn extraction_system(assistant: bool) -> String {
+    if assistant {
+        EXTRACTION_SYSTEM.replace(PEOPLE_ONLY_RULE, ASSISTANT_RULE)
+    } else {
+        EXTRACTION_SYSTEM.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 struct Extracted {
@@ -834,36 +945,12 @@ fn parse_extracted(raw: &str, existing_count: usize) -> Result<Vec<Extracted>, S
 
 /// Extract memories from messages with the LLM and store them. Existing
 /// memories that the new ones replace are closed, with history. When the
-/// messages were said comes from a leading "[date]" on them, else now.
-pub async fn add_from_messages(
-    project_path: &str,
-    messages: &[ChatMessage],
-    scope: &MemoryScope,
-    session_id: &str,
-    llm: &LlmConfig,
-    embedding: Option<&SearchEmbeddingConfig>,
-) -> Result<Vec<MemoryEvent>, String> {
-    add_from_messages_at(project_path, messages, scope, session_id, None, llm, embedding).await
-}
-
-/// `add_from_messages` with when the messages were said (`observed_at`, any
-/// format `parse_when` reads). Without it, a leading "[date]" on the
-/// messages is used, else now.
-pub async fn add_from_messages_at(
-    project_path: &str,
-    messages: &[ChatMessage],
-    scope: &MemoryScope,
-    session_id: &str,
-    observed_at: Option<&str>,
-    llm: &LlmConfig,
-    embedding: Option<&SearchEmbeddingConfig>,
-) -> Result<Vec<MemoryEvent>, String> {
-    add_from_messages_opts(project_path, messages, scope, session_id, observed_at, false, llm, embedding).await
-}
-
-/// `add_from_messages_at`; with `propose`, extracted memories wait for the
+/// messages were said: `observed_at` (any format `parse_when` reads), else a
+/// leading "[date]" on them, else now. With `propose`, extracted memories wait for the
 /// person's approval (status `proposed`, event PROPOSE) and a replacement
-/// takes effect only when approved.
+/// takes effect only when approved. With `assistant`, the assistant's replies
+/// are kept as messages too and what it recommended or told the person is
+/// remembered ("Assistant recommended Cervejaria Ramiro to User").
 #[allow(clippy::too_many_arguments)]
 pub async fn add_from_messages_opts(
     project_path: &str,
@@ -872,6 +959,7 @@ pub async fn add_from_messages_opts(
     session_id: &str,
     observed_at: Option<&str>,
     propose: bool,
+    assistant: bool,
     llm: &LlmConfig,
     embedding: Option<&SearchEmbeddingConfig>,
 ) -> Result<Vec<MemoryEvent>, String> {
@@ -880,7 +968,7 @@ pub async fn add_from_messages_opts(
     }
     let observed = observed_at.and_then(parse_when).or_else(|| observed_from_messages(messages)).map(rfc3339);
     // The messages as written stay searchable next to what is extracted.
-    if let Err(err) = crate::commands::conversation::record(project_path, messages, scope, session_id, observed.as_deref(), embedding).await {
+    if let Err(err) = crate::commands::conversation::record(project_path, messages, scope, session_id, observed.as_deref(), assistant, embedding).await {
         eprintln!("[Memory] keeping the conversation failed: {err}");
     }
     let client = active_client().await?;
@@ -898,7 +986,7 @@ pub async fn add_from_messages_opts(
         }
     }
     let llm_client = LlmClient::new(llm.clone())?;
-    let raw = llm_client.generate_text(EXTRACTION_SYSTEM, &extraction_prompt(messages, &existing), &[]).await?;
+    let raw = llm_client.generate_text(&extraction_system(assistant), &extraction_prompt(messages, &existing), &[]).await?;
     let extracted = parse_extracted(&raw, existing.len())?;
     let quote: String = messages
         .iter()
@@ -907,7 +995,15 @@ pub async fn add_from_messages_opts(
         .map(|m| m.content.chars().take(300).collect())
         .unwrap_or_default();
     let mut events = Vec::new();
-    for item in extracted {
+    for mut item in extracted {
+        // A date the messages give no ground for is a guess: drop it.
+        if let Some(date) = item.date.clone() {
+            if !date_is_grounded(&date, observed.as_deref(), messages) {
+                item.text = without_event_date(&item.text, &date);
+                item.date = None;
+            }
+        }
+        item.text = without_mentioned_on(&item.text);
         let source_ids = attribute_sources(&item.text, messages);
         let event = add_with_client(
             &client,
@@ -950,6 +1046,72 @@ pub async fn add_from_messages_opts(
 }
 
 // ── Proposals ───────────────────────────────────────────────────────────
+
+/// Share a private memory with everyone in the project (the team's or the
+/// organisation's memory). A shared copy is written: active when
+/// `approved` (an editor shares), else proposed until an editor approves.
+/// When the copy becomes active the private original is closed, replaced by
+/// it, so its author doesn't see it twice. Returns the shared copy.
+pub async fn share_memory(project_path: &str, id: i64, approved: bool, embedding: Option<&SearchEmbeddingConfig>) -> Result<Memory, String> {
+    let original = get_memory(project_path, id).await?.ok_or_else(|| format!("Unknown memory: {id}"))?;
+    if original.visibility == "shared" {
+        return Ok(original);
+    }
+    if original.is_replaced() || original.status != "active" {
+        return Err(format!("Memory {id} is not current; share the memory that replaced it"));
+    }
+    let mut metadata = match original.metadata.clone() {
+        Value::Object(map) => map,
+        _ => Default::default(),
+    };
+    metadata.insert("replaces".into(), Value::from(id));
+    metadata.insert("sharedFrom".into(), Value::from(id));
+    let input = NewMemory {
+        content: original.content.clone(),
+        kind: Some(original.kind.clone()),
+        origin: Some(original.origin.clone()),
+        // Shared across the project's runs: the run it was said in no longer limits it.
+        scope: MemoryScope { user_id: original.user_id.clone(), agent_id: original.agent_id.clone(), run_id: String::new() },
+        quote: original.quote.clone(),
+        session_id: original.session_id.clone(),
+        metadata: Some(Value::Object(metadata)),
+        expires_at: original.expires_at.clone(),
+        observed_at: original.observed_at.clone(),
+        valid_from: original.valid_from.clone(),
+        entities: original.entities.clone(),
+        status: (!approved).then(|| "proposed".to_string()),
+        visibility: Some("shared".to_string()),
+        ..Default::default()
+    };
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let event = add_with_client(&client, &key, input, embedding).await?;
+    record(&client, &key, id, "SHARE", None, None, &original.user_id).await?;
+    if approved && event.id != id {
+        close_memory(&client, &key, id, Some(event.id), &original.user_id).await?;
+    }
+    get_memory(project_path, event.id).await?.ok_or_else(|| format!("Unknown memory: {}", event.id))
+}
+
+/// Shared memories of the project (`status`: active or proposed), newest first.
+pub async fn list_shared(project_path: &str, status: &str, limit: i64) -> Result<Vec<Memory>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let status = if status == "proposed" { "proposed" } else { "active" };
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND visibility = 'shared' AND status = $2 \
+                 AND valid_to IS NULL ORDER BY updated_at DESC LIMIT $3"
+            ),
+            &[&key, &status, &limit.clamp(1, 1_000)],
+        )
+        .await
+        .map_err(|err| db("shared memories", err))?;
+    Ok(rows.iter().map(row_to_memory).collect())
+}
 
 /// Memories waiting for approval in scope, newest first.
 pub async fn list_proposals(project_path: &str, scope: &MemoryScope, limit: i64) -> Result<Vec<Memory>, String> {
@@ -1080,9 +1242,26 @@ pub async fn search_memories_opts(
     history: History,
     rerank: bool,
 ) -> Result<Vec<Memory>, String> {
+    search_memories_graph(project_path, query, scope, limit, embedding, history, rerank, None).await
+}
+
+/// `search_memories_opts` with graph hops on or off (`None`: the server
+/// default, `LLM_WIKI_MEMORY_GRAPH`).
+#[allow(clippy::too_many_arguments)]
+pub async fn search_memories_graph(
+    project_path: &str,
+    query: &str,
+    scope: &MemoryScope,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    history: History,
+    rerank: bool,
+    graph: Option<bool>,
+) -> Result<Vec<Memory>, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    let opts = SearchOpts { keyword: true, history, touch: true, rerank };
+    let graph = graph.unwrap_or_else(crate::commands::memory_graph::hops_enabled);
+    let opts = SearchOpts { keyword: true, history, touch: true, rerank, graph, shared: true };
     search_with_client(&client, &project_key(project_path), query, scope, limit, embedding, opts).await
 }
 
@@ -1097,13 +1276,14 @@ async fn search_with_client(
 ) -> Result<Vec<Memory>, String> {
     let limit = limit.clamp(1, 100);
     let past = asks_about_past(query);
+    let about_assistant = asks_about_assistant(query);
     let with_replaced = match opts.history {
         History::Current => false,
         History::Auto => past,
         History::All => true,
     };
     let mut params: Vec<String> = Vec::new();
-    let filter = scope_filter(scope, 2, &mut params);
+    let filter = read_filter(scope, 2, &mut params, opts.shared);
     let current = if with_replaced { "" } else { " AND valid_to IS NULL" };
     let base = format!("project_key = $1 AND status = 'active'{current} AND (expires_at IS NULL OR expires_at > now()){filter}");
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
@@ -1167,31 +1347,52 @@ async fn search_with_client(
             *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
-    if fused.is_empty() {
+    // Then memories up to two graph hops from the best hits and from what
+    // the question names, scored just below the hit that led there; a hop to
+    // a memory already found raises it. A graph error never fails the search.
+    let mut hops: BTreeMap<i64, f64> = BTreeMap::new();
+    if opts.graph && (!names.is_empty() || !fused.is_empty()) {
+        match graph_hop_memories(client, key, &base, &params, &names, &fused, scope, vector.as_ref()).await {
+            Ok(found) => hops.extend(found),
+            Err(err) => eprintln!("[Memory] graph hops skipped: {err}"),
+        }
+    }
+    if fused.is_empty() && hops.is_empty() {
         return Ok(Vec::new());
     }
     // Re-rank every candidate before cutting to `limit`: relevance (RRF)
     // times recency, and replaced memories lower unless the past is asked.
-    let ids: Vec<i64> = fused.keys().copied().collect();
+    let ids: Vec<i64> = fused.keys().chain(hops.keys()).copied().collect();
     let rows = client
         .query(&format!("SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE id = ANY($1)"), &[&ids])
         .await
         .map_err(|err| db("memory fetch", err))?;
-    let mut out: Vec<Memory> = rows
+    let (mut out, mut hopped): (Vec<Memory>, Vec<Memory>) = rows
         .iter()
         .map(|row| {
             let mut memory = row_to_memory(row);
-            let relevance = fused.get(&memory.id).copied().unwrap_or(0.0);
+            // A hop to a memory search already found raises it: the two add up.
+            let relevance = fused.get(&memory.id).copied().unwrap_or(0.0) + hops.get(&memory.id).copied().unwrap_or(0.0);
             let idle_days: f64 = row.get(IDLE_DAYS_COLUMN);
-            memory.score = Some(final_score(relevance, &memory.kind, memory.confidence, idle_days, memory.is_replaced(), past));
+            let speaker = if !about_assistant && is_assistant_memory(&memory.content) { ASSISTANT_WEIGHT } else { 1.0 };
+            memory.score = Some(final_score(relevance, &memory.kind, memory.confidence, idle_days, memory.is_replaced(), past) * speaker);
             memory
         })
-        .collect();
+        .partition(|m| fused.contains_key(&m.id));
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     if opts.rerank {
         rerank_memories(query, &mut out).await;
     }
-    out.truncate(limit as usize);
+    hopped.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    // Hops come after the direct hits, never in place of them: under rank
+    // fusion a memory only reached through the graph can't outscore direct
+    // hits (they tie closely), and replacing the weakest direct hits lost list
+    // answers on LoCoMo. So a search returns up to `limit` direct hits plus up
+    // to `hop_slots(limit)` more (and any room the direct hits left).
+    let limit = limit as usize;
+    out.truncate(limit);
+    let extra = hop_slots(limit) + (limit - out.len());
+    out.extend(hopped.into_iter().take(extra));
     if opts.touch && !out.is_empty() {
         let used: Vec<i64> = out.iter().map(|m| m.id).collect();
         // Recency only; a failed stamp must not fail the search.
@@ -1206,6 +1407,137 @@ async fn search_with_client(
         }
     }
     Ok(out)
+}
+
+/// Memories reached through the graph from the best hits and from the
+/// question's entities (`memory_graph::hop_entities`), with hop scores: the
+/// score of the hit (or fact) that led there × `HOP_DECAY`.
+///
+/// - A hop may reach a memory search already found but ranked low. Its hop
+///   score is then added to its own (the caller sums them), so the next link
+///   of a chain moves up instead of being skipped.
+/// - Two hops: the first from the top direct hits, the second from the best
+///   memories the first reached.
+/// - A hop never raises the memory it started from, nor any memory on the
+///   path that led there, so hits can't raise each other in a circle.
+/// - Per entity, the closest in meaning first; at most `HOPS_PER_ENTITY` per
+///   entity and hop, `HOPS_PER_SEARCH` in all.
+#[allow(clippy::too_many_arguments)]
+async fn graph_hop_memories(
+    client: &Client,
+    key: &str,
+    base: &str,
+    params: &[String],
+    names: &[String],
+    fused: &BTreeMap<i64, f64>,
+    scope: &MemoryScope,
+    vector: Option<&(String, i32, String)>,
+) -> Result<Vec<(i64, f64)>, String> {
+    use crate::commands::memory_graph::{hop_entities, HOPS_PER_SEARCH, HOP_FROM_TOP};
+    let mut best: Vec<(i64, f64)> = fused.iter().map(|(id, score)| (*id, *score)).collect();
+    best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let top: Vec<(i64, f64)> = best.iter().take(HOP_FROM_TOP).copied().collect();
+    let facts_weight = top.first().map(|(_, s)| s * 0.75).unwrap_or(1.0 / (RRF_K + 1.0));
+    let entities = hop_entities(client, key, names, &top, facts_weight, &scope.user_id).await?;
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Memory → the memories on the path that reached it (never raised by it).
+    let mut path: HashMap<i64, Vec<i64>> = top.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    let first = hop_once(client, key, base, params, &entities, &path, vector).await?;
+    let mut scores: HashMap<i64, f64> = first.iter().map(|(id, (score, _))| (*id, *score)).collect();
+    // Second hop, from the best memories the first one reached.
+    let mut reached: Vec<(i64, f64)> = scores.iter().map(|(id, s)| (*id, *s)).collect();
+    reached.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    reached.truncate(HOP_FROM_TOP);
+    if !reached.is_empty() {
+        for (id, _) in &reached {
+            let parent = first.get(id).map(|(_, from)| *from).unwrap_or(0);
+            let mut before = path.get(&parent).cloned().unwrap_or_default();
+            before.push(parent);
+            path.insert(*id, before);
+        }
+        let next = hop_entities(client, key, names, &reached, 0.0, &scope.user_id).await?;
+        if !next.is_empty() {
+            for (id, (score, _)) in hop_once(client, key, base, params, &next, &path, vector).await? {
+                let slot = scores.entry(id).or_insert(0.0);
+                *slot = slot.max(score);
+            }
+        }
+    }
+    let mut out: Vec<(i64, f64)> = scores.into_iter().collect();
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(HOPS_PER_SEARCH);
+    Ok(out)
+}
+
+/// One hop: memories linked to `entities` (entity → score of what led there
+/// and the memory it came from), scored by entity × `HOP_DECAY`, a little
+/// higher when closer in meaning; at most `HOPS_PER_ENTITY` per entity. A
+/// memory is never raised through an entity that came from itself or from a
+/// memory whose `path` holds it. Returns memory → (score, memory it came from).
+async fn hop_once(
+    client: &Client,
+    key: &str,
+    base: &str,
+    params: &[String],
+    entities: &HashMap<i64, (f64, i64)>,
+    path: &HashMap<i64, Vec<i64>>,
+    vector: Option<&(String, i32, String)>,
+) -> Result<HashMap<i64, (f64, i64)>, String> {
+    use crate::commands::memory_graph::{HOPS_PER_ENTITY, HOP_DECAY};
+    let entity_ids: Vec<i64> = entities.keys().copied().collect();
+    let n = params.len();
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    for p in params {
+        refs.push(p);
+    }
+    refs.push(&entity_ids);
+    let distance = match vector {
+        Some((model, dims, literal)) => {
+            refs.push(model);
+            refs.push(dims);
+            refs.push(literal);
+            format!(
+                "CASE WHEN embedding_model = ${} AND dims = ${} THEN embedding::text::vector <=> ${}::text::vector ELSE 1.0 END",
+                n + 3, n + 4, n + 5
+            )
+        }
+        None => "1.0".to_string(),
+    };
+    // Columns of `base` belong only to llmwiki_memories, so the join is unambiguous.
+    let sql = format!(
+        "SELECT id, l.entity_id, ({distance})::float8 FROM llmwiki_memories JOIN llmwiki_kg_memory_links l ON l.memory_id = id \
+         WHERE {base} AND l.entity_id = ANY(${}::bigint[]) ORDER BY 3 LIMIT 400",
+        n + 2
+    );
+    let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("memory graph hop search", err))?;
+    let mut per_entity: HashMap<i64, usize> = HashMap::new();
+    let mut scores: HashMap<i64, (f64, i64)> = HashMap::new();
+    for row in &rows {
+        let (id, entity, distance): (i64, i64, f64) = (row.get(0), row.get(1), row.get(2));
+        let Some((weight, from)) = entities.get(&entity).copied() else { continue };
+        if id == from || path.get(&from).is_some_and(|before| before.contains(&id)) {
+            continue;
+        }
+        let taken = per_entity.entry(entity).or_insert(0);
+        if *taken >= HOPS_PER_ENTITY {
+            continue;
+        }
+        *taken += 1;
+        let score = weight * HOP_DECAY * (1.0 - 0.1 * distance.clamp(0.0, 1.0));
+        let slot = scores.entry(id).or_insert((0.0, from));
+        if score > slot.0 {
+            *slot = (score, from);
+        }
+    }
+    Ok(scores)
+}
+
+/// Extra results for memories reached through graph hops, after the direct
+/// hits: a quarter of the limit, at least one.
+fn hop_slots(limit: usize) -> usize {
+    if limit < 2 { 0 } else { (limit / 4).max(1) }
 }
 
 /// Ranking score: relevance (RRF) × recency × trust, × REPLACED_WEIGHT for a
@@ -1360,6 +1692,7 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
             .await
             .map_err(|err| db("memory history erase", err))?;
         record(&client, &key, id, "DELETE", None, None, "user").await?;
+        crate::commands::memory_graph::unlink(&client, &[id]).await?;
     }
     Ok(deleted > 0)
 }
@@ -1389,6 +1722,7 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
             .execute("DELETE FROM llmwiki_memory_history WHERE project_key = $1 AND memory_id = ANY($2)", &[&key, &ids])
             .await
             .map_err(|err| db("memory history erase", err))?;
+        crate::commands::memory_graph::unlink(&client, &ids).await?;
     }
     Ok(ids.len() as u64)
 }
@@ -1465,6 +1799,65 @@ fn plausible_event_date(date: Option<String>, observed: Option<&str>, conversati
     (close || conversation.contains(&year)).then_some(date)
 }
 
+/// Words that say when something happened. Without any of them (or a
+/// digit) in what the people said, an event date other than the day it was
+/// said can only be a guess. English cues, like `asks_about_past`. Seasons
+/// are left out: they name no day ("the Summer Nights festival"), and "last
+/// summer" is caught by "last".
+const TIME_CUES: &[&str] = &[
+    "today", "tonight", "yesterday", "tomorrow", "ago", "last", "next", "week", "weekend", "month", "year", "earlier",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february", "march", "april",
+    "may", "june", "july", "august", "september", "october", "november", "december", "christmas", "easter", "birthday", "holiday", "vacation",
+];
+
+/// Whether an extracted event date has ground: it is the day the messages
+/// were said, or the people's own words (without the "[date]" prefix, and
+/// not the assistant's) mention a time. A cue only lets a date through; it
+/// never invents one.
+fn date_is_grounded(date: &str, observed: Option<&str>, messages: &[ChatMessage]) -> bool {
+    let (Some(when), Some(said)) = (parse_when(date), observed.and_then(parse_when)) else { return true };
+    if when.date_naive() == said.date_naive() {
+        return true;
+    }
+    messages.iter().filter(|m| m.role != "assistant").any(|m| {
+        let content = m.content.trim_start();
+        let words = match content.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((_, rest)) => rest,
+            None => content,
+        }
+        .to_lowercase();
+        words.chars().any(|c| c.is_ascii_digit())
+            || words.split(|c: char| !c.is_alphanumeric()).any(|w| TIME_CUES.iter().any(|cue| w == *cue))
+    })
+}
+
+/// The memory text without a guessed event date: " on 24 June 2023" (or
+/// "June 24, 2023", "2023-06-24") is removed. The day it was said is kept
+/// separately as observed_at, so the text doesn't repeat it.
+fn without_event_date(text: &str, date: &str) -> String {
+    let Some(when) = parse_when(date) else { return text.to_string() };
+    let forms = [when.format("%-d %B %Y").to_string(), when.format("%B %-d, %Y").to_string(), when.format("%Y-%m-%d").to_string(), when.format("%-d %b %Y").to_string()];
+    for form in forms {
+        for lead in [" on ", " in ", " at ", " "] {
+            let needle = format!("{lead}{form}");
+            if let Some(at) = text.find(&needle) {
+                let rest = text[at + needle.len()..].trim_end_matches('.');
+                return format!("{}{rest}.", &text[..at]);
+            }
+        }
+    }
+    text.to_string()
+}
+
+/// Drops a trailing ", mentioned on <day>" the model may still add: the day
+/// said is stored as observed_at, and repeating it only lengthens the text.
+fn without_mentioned_on(text: &str) -> String {
+    match text.rfind(", mentioned on ") {
+        Some(at) if text.len() - at <= 40 => format!("{}.", text[..at].trim_end_matches('.')),
+        _ => text.to_string(),
+    }
+}
+
 /// Text up to the end of its first sentence (". ", "! ", "? " or a line break).
 fn first_sentence(text: &str) -> &str {
     let mut end = text.len();
@@ -1508,7 +1901,7 @@ pub async fn context_memories(
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
-    let opts = SearchOpts { keyword: true, history: History::Auto, touch: true, rerank: false };
+    let opts = SearchOpts { keyword: true, history: History::Auto, touch: true, rerank: false, graph: crate::commands::memory_graph::hops_enabled(), shared: true };
     let mut out = search_with_client(&client, &key, query, scope, CONTEXT_MEMORIES, embedding, opts).await?;
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
@@ -1739,6 +2132,32 @@ mod tests {
         assert_eq!(canonical("User prefers: page-citations!"), "user prefers page citations");
         assert_eq!(parse_expiry(Some("2026-12-31")).unwrap().as_deref(), Some("2026-12-31T23:59:59Z"));
         assert!(parse_expiry(Some("next week")).is_err());
+        let said = Some("2023-04-08T11:13:00Z");
+        let msg = |role: &str, text: &str| ChatMessage { id: None, role: role.into(), content: text.into() };
+        let vague = [msg("user", "[2023/04/08 (Sat) 11:13] I've been to a lot of great concerts lately, like the Billie Eilish show in Philly."), msg("assistant", "On 7 April 2023 many shows ran.")];
+        assert!(!date_is_grounded("2023-04-07", said, &vague), "'lately' gives no date; the prefix and the assistant don't count");
+        assert!(date_is_grounded("2023-04-08", said, &vague), "the day it was said is fine");
+        assert!(date_is_grounded("2023-04-07", said, &[msg("user", "[2023/04/08 (Sat) 11:13] I saw Billie Eilish yesterday.")]));
+        assert!(!date_is_grounded("2023-06-24", said, &[msg("user", "We had fun at the \"Summer Nights\" festival!")]), "a season names no day");
+        assert_eq!(
+            without_event_date("User enjoyed a Billie Eilish concert in Philadelphia on 7 April 2023.", "2023-04-07"),
+            "User enjoyed a Billie Eilish concert in Philadelphia."
+        );
+        assert_eq!(
+            without_event_date("User saw the Hogwarts show on 24 June 2023 and found it breathtaking.", "2023-06-24"),
+            "User saw the Hogwarts show and found it breathtaking."
+        );
+        assert_eq!(without_mentioned_on("User attended a music festival in Brooklyn, mentioned on 2023-04-01."), "User attended a music festival in Brooklyn.");
+        assert_eq!(without_mentioned_on("User likes jazz."), "User likes jazz.");
+        assert!(asks_about_assistant("Can you remind me of the Italian restaurant in Rome you recommended?"));
+        assert!(asks_about_assistant("I'm going back to our previous chat about the rotation sheet."));
+        assert!(!asks_about_assistant("How many fish are there in my aquariums?"));
+        assert!(!asks_about_assistant("Can you recommend some recent conferences I might like?"), "a new request, not past advice");
+        assert!(is_assistant_memory("Assistant recommended Cervejaria Ramiro to User") && !is_assistant_memory("User likes Ramiro"));
+        assert!(EXTRACTION_SYSTEM.contains(PEOPLE_ONLY_RULE));
+        assert_eq!(extraction_system(false), EXTRACTION_SYSTEM);
+        let with_assistant = extraction_system(true);
+        assert!(!with_assistant.contains(PEOPLE_ONLY_RULE) && with_assistant.contains("Assistant recommended"));
         let prompt = extraction_prompt(&[ChatMessage { id: None, role: "user".into(), content: "hi".into() }], &[(55, "User is a student".into())]);
         assert!(prompt.contains("1: User is a student") && !prompt.contains("55"));
         let block = memory_prompt_block(&[]).is_none();
@@ -1803,7 +2222,7 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.9, metadata: Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
-            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), score: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), score: None,
         };
         assert_eq!(replaced_note(&m), "");
         m.valid_to = Some("2024-03-01T00:00:00Z".into());
@@ -1849,6 +2268,74 @@ mod tests {
         let items = parse_extracted(raw, 0).unwrap();
         assert_eq!(items[0].date.as_deref(), Some("2023-05-07T00:00:00Z"));
         assert_eq!(items[1].date, None, "an unreadable date is dropped, not stored");
+    }
+
+    /// Shared (team) memory: proposals wait, approval shares with everyone,
+    /// and a private memory never reaches anyone else.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn shared_memory_and_leaks_against_postgres() {
+        use crate::commands::source_index::{set_active_config, tests::fake_embedding_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let project = std::env::temp_dir().join(format!("llm-wiki-shared-{}", uuid::Uuid::new_v4())).to_string_lossy().to_string();
+        let asha = MemoryScope { user_id: "asha".into(), ..Default::default() };
+        let ravi = MemoryScope { user_id: "ravi".into(), ..Default::default() };
+        let add = |content: &str, scope: &MemoryScope| NewMemory { content: content.into(), scope: scope.clone(), ..Default::default() };
+        let texts = |found: &[Memory]| found.iter().map(|m| m.content.clone()).collect::<Vec<_>>();
+
+        let salary = add_memory(&project, add("Asha's salary is 90k", &asha), Some(&embedding)).await.unwrap();
+        let launch = add_memory(&project, add("The Orion launch moved to June", &asha), Some(&embedding)).await.unwrap();
+
+        // Proposed: nobody else sees it yet, and the author still has the original.
+        let proposal = share_memory(&project, launch.id, false, Some(&embedding)).await.unwrap();
+        assert_eq!((proposal.visibility.as_str(), proposal.status.as_str()), ("shared", "proposed"));
+        assert!(search_memories(&project, "When is the Orion launch?", &ravi, 10, Some(&embedding)).await.unwrap().is_empty());
+        assert_eq!(list_shared(&project, "proposed", 10).await.unwrap().len(), 1);
+
+        // Approved: everyone reads it; its author sees it once.
+        approve_memory(&project, proposal.id, None, Some(&embedding)).await.unwrap();
+        let ravi_sees = search_memories(&project, "When is the Orion launch?", &ravi, 10, Some(&embedding)).await.unwrap();
+        assert_eq!(texts(&ravi_sees), vec!["The Orion launch moved to June".to_string()]);
+        let asha_sees = search_memories(&project, "When is the Orion launch?", &asha, 10, Some(&embedding)).await.unwrap();
+        assert_eq!(asha_sees.iter().filter(|m| m.content.contains("Orion")).count(), 1, "{:?}", texts(&asha_sees));
+        assert_eq!(asha_sees[0].visibility, "shared");
+
+        // Leaks: Asha's private memory reaches nobody else, by any read.
+        for query in ["What is Asha's salary?", "salary 90k", "Asha"] {
+            let found = search_memories(&project, query, &ravi, 20, Some(&embedding)).await.unwrap();
+            assert!(found.iter().all(|m| m.id != salary.id), "{query}: {:?}", texts(&found));
+        }
+        assert!(list_memories(&project, &ravi, 50, true).await.unwrap().iter().all(|m| m.user_id == "ravi"));
+        let context = context_memories(&project, "Asha salary", &ravi, Some(&embedding)).await.unwrap();
+        assert!(context.iter().all(|m| m.id != salary.id));
+
+        // The same shared fact from someone else is the same memory.
+        let again = add_memory(
+            &project,
+            NewMemory { visibility: Some("shared".into()), ..add("The Orion launch moved to June", &ravi) },
+            Some(&embedding),
+        )
+        .await
+        .unwrap();
+        assert_eq!((again.event.as_str(), again.id), ("UPDATE", proposal.id));
+
+        // Ravi deleting all of his memories leaves the team's and Asha's.
+        delete_all(&project, &ravi).await.unwrap();
+        assert!(get_memory(&project, proposal.id).await.unwrap().is_some());
+        assert!(get_memory(&project, salary.id).await.unwrap().is_some());
+        delete_all(&project, &MemoryScope::default()).await.unwrap();
+    }
+
+    #[test]
+    fn hops_get_a_quarter_of_the_slots() {
+        assert_eq!(hop_slots(1), 0);
+        assert_eq!(hop_slots(3), 1);
+        assert_eq!(hop_slots(10), 2);
+        assert_eq!(hop_slots(40), 10);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2001,7 +2488,7 @@ mod tests {
 
         // Forgetting messages deleted upstream takes the memories drawn from them.
         let said = |id: &str, text: &str| ChatMessage { role: "Asha".into(), content: text.into(), id: Some(id.into()) };
-        crate::commands::conversation::record(&project, &[said("m1", "I moved to Goa."), said("m2", "I like tea.")], &asha, "s-forget", None, None)
+        crate::commands::conversation::record(&project, &[said("m1", "I moved to Goa."), said("m2", "I like tea.")], &asha, "s-forget", None, false, None)
             .await
             .unwrap();
         let from_m1 = add_memory(&project, NewMemory { source_ids: vec!["m1".into()], ..add("User moved to Goa", &asha, "fact") }, Some(&embedding)).await.unwrap();

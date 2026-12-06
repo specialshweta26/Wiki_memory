@@ -561,6 +561,14 @@ async fn merge_inner(client: &tokio_postgres::Client, key: &str, keep: i64, merg
     let mut names: Vec<String> = vec![gone_name.clone()];
     names.extend(gone_aliases.iter().cloned());
     let keys: Vec<String> = names.iter().map(|n| canonical_key(n)).filter(|k| !k.is_empty()).collect();
+    // Memories about the merged entity are now about the kept one.
+    client
+        .execute(
+            "INSERT INTO llmwiki_kg_memory_links (memory_id, entity_id) SELECT memory_id, $2 FROM llmwiki_kg_memory_links WHERE entity_id = $1 ON CONFLICT DO NOTHING",
+            &[&merge, &keep],
+        )
+        .await
+        .map_err(db("merge memory links failed"))?;
     client.execute("DELETE FROM llmwiki_kg_entities WHERE id = $1", &[&merge]).await.map_err(db("merge delete failed"))?;
     client
         .execute(

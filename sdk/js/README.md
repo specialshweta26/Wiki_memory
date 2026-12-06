@@ -65,6 +65,23 @@ const saved = await saveMemoryText(client, "Cite page numbers.", { userId: "asha
 
 Snake_case scope keys (`user_id`, `filters`) are accepted so Mem0 snippets move over with a small edit.
 
+## One call before each turn: `context`
+
+```ts
+const found = await client.context("What did we decide about Orion?", { userId: "asha", maxTokens: 1500 })
+// found.context: profile, graph facts with sources, memories (with graph hops and team memory), earlier messages
+```
+
+### Vercel AI SDK
+
+```ts
+import { wrapLanguageModel } from "ai"
+import { memoryMiddleware } from "llmwiki"
+const model = wrapLanguageModel({ model: openai("gpt-4o"), middleware: memoryMiddleware({ client, userId: "asha" }) })
+```
+
+Before each model call, the middleware puts the context for the latest user message in a system message. If the lookup fails, the call goes ahead unchanged.
+
 ## Mastra
 
 ```ts

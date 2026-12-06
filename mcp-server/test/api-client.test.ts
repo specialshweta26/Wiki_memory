@@ -363,6 +363,7 @@ test("memory calls use the scoped memory routes and methods", async () => {
   await client.updateMemory("p1", 7, "User prefers short answers")
   await client.deleteMemory("p1", 7)
   await client.memoryHistory("p1", 7)
+  await client.memoryContext("p1", "What about Acme?", { userId: "asha", maxTokens: 300 })
 
   assert.deepEqual(
     calls.map((c) => `${c.method ?? "GET"} ${c.url.replace("http://localhost:19828/api/v1", "")}`),
@@ -373,8 +374,10 @@ test("memory calls use the scoped memory routes and methods", async () => {
       "PATCH /projects/p1/memories/7",
       "DELETE /projects/p1/memories/7",
       "GET /projects/p1/memories/7/history",
+      "POST /projects/p1/context",
     ],
   )
+  assert.deepEqual(JSON.parse(calls[6]!.body!), { query: "What about Acme?", userId: "asha", maxTokens: 300 })
   assert.equal(JSON.parse(calls[0]!.body!).userId, "asha")
   assert.equal(JSON.parse(calls[1]!.body!).limit, 5)
 })

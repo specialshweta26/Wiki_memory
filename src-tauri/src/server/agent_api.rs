@@ -98,6 +98,8 @@ impl ApiHost for ServerHost<'_> {
     fn check_memory(&self, project: &ProjectEntry, id: i64) -> Result<(), ApiResponse> {
         match super::block_on(crate::commands::memory::get_memory(&project.path, id)) {
             Ok(Some(memory)) if memory.user_id == self.identity.user.id => Ok(()),
+            // The team's memory: whoever may edit the project may change it.
+            Ok(Some(memory)) if memory.visibility == "shared" && self.check_write(project).is_ok() => Ok(()),
             Ok(_) => Err(crate::api_server::err(404, format!("Unknown memory: {id}"))),
             Err(e) => Err(crate::api_server::err(500, e)),
         }
