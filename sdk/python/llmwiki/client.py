@@ -168,6 +168,53 @@ class MemoryClient:
             status=_text(payload, "status") or "SUCCEEDED",
         )
 
+    def add_episode(
+        self,
+        content: str | None = None,
+        *,
+        data: Mapping[str, Any] | None = None,
+        source: str | None = None,
+        user_id: str = "",
+        agent_id: str = "",
+        run_id: str = "",
+        infer: bool | None = None,
+        session_id: str | None = None,
+        timestamp: int | str | None = None,
+        visibility: str | None = None,
+        project_id: str | None = None,
+    ) -> AddResult:
+        """Store a raw event (an email, a ticket, a CRM update, a tool result)
+        and extract memories from it. Pass ``content`` for text or ``data`` for
+        a JSON record; ``source`` names where it came from ("Salesforce")."""
+        if (content is None) == (data is None):
+            raise ValueError("add_episode takes content or data, not both")
+        scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=None)
+        body: dict[str, Any] = {**_scope_body(scope)}
+        if data is not None:
+            body["type"], body["data"] = "json", dict(data)
+        else:
+            body["type"], body["content"] = "text", content
+        for key, value in (("source", source), ("infer", infer), ("sessionId", session_id), ("timestamp", timestamp), ("visibility", visibility)):
+            if value is not None and str(value).strip():
+                body[key] = value
+        payload = self._request("POST", self._project_path(project_id, "/episodes"), body=body)
+        raw = payload.get("results")
+        if not isinstance(raw, list):
+            raise LlmWikiError("episode add response is missing results")
+        return AddResult(
+            project_id=_text(payload, "projectId"),
+            results=[MemoryEvent.from_json(item) for item in raw if isinstance(item, dict)],
+            event_id=None,
+            status=_text(payload, "status") or "SUCCEEDED",
+        )
+
+    def conflicts(self, *, user_id: str = "", project_id: str | None = None) -> list[dict[str, Any]]:
+        """Contradictions consolidation found that this user may see: between
+        two shared memories, or a shared one and one of the user's own."""
+        query = f"?userId={urllib.parse.quote(user_id, safe='')}" if user_id else ""
+        payload = self._request("GET", self._project_path(project_id, "/memories/conflicts") + query)
+        return [c for c in payload.get("conflicts") or [] if isinstance(c, dict)]
+
     def sync_documents(
         self,
         connector: str,

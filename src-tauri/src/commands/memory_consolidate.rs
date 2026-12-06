@@ -14,6 +14,12 @@
 //!    different people independently hold the same private memory, a shared
 //!    copy is proposed for an editor to approve. Off by default, because the
 //!    proposal shows the reviewer what those people said.
+//! 5. **Conflicts:** with a model configured, shared memories are checked
+//!    against similar shared and private ones, at most `max_conflict_checks`
+//!    pairs a run, each pair once. A contradiction is kept in
+//!    `llmwiki_memory_conflicts` with both memories and a reason. One between
+//!    two shared memories is the team's to see; one with a private memory only
+//!    that memory's owner sees (`list_conflicts`), so nothing private leaks.
 //!
 //! Each run's report is kept in `llmwiki_memory_consolidations`. The server
 //! runs it every `LLM_WIKI_MEMORY_CONSOLIDATE_MINUTES` (default 60, 0 = off)
@@ -43,18 +49,43 @@ CREATE TABLE IF NOT EXISTS llmwiki_memory_consolidations (
     last_run    timestamptz NOT NULL DEFAULT now(),
     report      jsonb       NOT NULL DEFAULT '{}'::jsonb
 );
+-- Pairs of memories checked for contradiction (conflict false: they agree).
+-- viewer: '' for two shared memories, else the private memory's owner.
+CREATE TABLE IF NOT EXISTS llmwiki_memory_conflicts (
+    id          bigserial   PRIMARY KEY,
+    project_key text        NOT NULL,
+    a_id        bigint      NOT NULL,
+    b_id        bigint      NOT NULL,
+    viewer      text        NOT NULL DEFAULT '',
+    conflict    boolean     NOT NULL,
+    reason      text        NOT NULL DEFAULT '',
+    status      text        NOT NULL DEFAULT 'open',
+    checked_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (project_key, a_id, b_id)
+);
 "#;
+
+/// Two memories at least this similar are checked for contradiction.
+const CONFLICT_SIMILARITY: f64 = 0.75;
+
+const CONFLICT_SYSTEM: &str = "You check pairs of statements from a team's memory. \
+For each numbered pair, decide whether both cannot be true at the same time: they say different things about the same \
+fact (a date, a number, a place, an owner, a decision). Different topics, added detail, or a change over time that one \
+statement itself describes are not contradictions. Reply with JSON only: {\"conflicts\":[{\"pair\":1,\"reason\":\"one short sentence\"}]} \
+listing only the pairs that contradict; {\"conflicts\":[]} when none do.";
 
 #[derive(Debug, Clone)]
 pub struct ConsolidateOptions {
     pub max_profiles: usize,
     /// Propose a shared memory when this many people hold the same one (None: off).
     pub auto_share_users: Option<usize>,
+    /// Pairs checked for contradiction per run (0: off).
+    pub max_conflict_checks: usize,
 }
 
 impl Default for ConsolidateOptions {
     fn default() -> Self {
-        Self { max_profiles: 20, auto_share_users: auto_share_from_env() }
+        Self { max_profiles: 20, auto_share_users: auto_share_from_env(), max_conflict_checks: 40 }
     }
 }
 
@@ -70,6 +101,8 @@ pub struct ConsolidateReport {
     pub merged: usize,
     pub profiles_rebuilt: usize,
     pub share_proposals: usize,
+    pub conflicts_checked: usize,
+    pub conflicts_found: usize,
     pub took_ms: u128,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
@@ -115,6 +148,15 @@ pub async fn consolidate(
         match propose_shared(&client, &key, users, embedding).await {
             Ok(n) => report.share_proposals = n,
             Err(err) => report.errors.push(format!("shared proposals: {err}")),
+        }
+    }
+    if let Some(llm) = llm.filter(|_| opts.max_conflict_checks > 0) {
+        match find_conflicts(&client, &key, llm, opts.max_conflict_checks).await {
+            Ok((checked, found)) => {
+                report.conflicts_checked = checked;
+                report.conflicts_found = found;
+            }
+            Err(err) => report.errors.push(format!("conflicts: {err}")),
         }
     }
     report.took_ms = started.elapsed().as_millis();
@@ -230,11 +272,153 @@ async fn propose_shared(client: &Client, key: &str, users: usize, embedding: Opt
         };
         // An existing shared memory of the same thing absorbs it (UPDATE).
         let event = memory::add_with_client(client, key, input, embedding).await?;
+        // Everyone who holds it supports the shared copy (erasing one keeps it).
+        client
+            .execute(
+                "UPDATE llmwiki_memories SET supporters = ARRAY(SELECT DISTINCT unnest(supporters || $2::text[])) WHERE id = $1",
+                &[&event.id, &held_by],
+            )
+            .await
+            .map_err(|err| format!("shared supporters: {err}"))?;
         if event.event == "PROPOSE" || event.event == "ADD" {
             proposed += 1;
         }
     }
     Ok(proposed)
+}
+
+/// Check unchecked pairs (a shared memory and a similar shared or private
+/// one) for contradiction with one model call. Returns (checked, conflicts).
+async fn find_conflicts(client: &Client, key: &str, llm: &LlmConfig, max: usize) -> Result<(usize, usize), String> {
+    let rows = client
+        .query(
+            "SELECT s.id, s.content, o.id, o.content, o.visibility, o.user_id \
+             FROM (SELECT * FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
+                   AND visibility = 'shared' AND embedding IS NOT NULL ORDER BY updated_at DESC LIMIT $2) s \
+             CROSS JOIN LATERAL ( \
+                 SELECT o.id, o.content, o.visibility, o.user_id FROM llmwiki_memories o \
+                 WHERE o.project_key = s.project_key AND o.valid_to IS NULL AND o.status = 'active' AND o.id <> s.id \
+                 AND (o.visibility = 'private' OR o.id < s.id) AND o.embedding_model = s.embedding_model AND o.dims = s.dims \
+                 AND lower(o.content) <> lower(s.content) \
+                 AND 1 - (o.embedding::text::vector <=> s.embedding::text::vector) >= $3 \
+                 ORDER BY o.embedding::text::vector <=> s.embedding::text::vector LIMIT 3) o \
+             WHERE NOT EXISTS (SELECT 1 FROM llmwiki_memory_conflicts c WHERE c.project_key = $1 AND c.a_id = s.id AND c.b_id = o.id) \
+             LIMIT $4",
+            &[&key, &RECENT_MEMORIES, &CONFLICT_SIMILARITY, &(max as i64)],
+        )
+        .await
+        .map_err(|err| format!("conflict candidates: {err}"))?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    let prompt = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. A: {}\n   B: {}", i + 1, r.get::<_, String>(1), r.get::<_, String>(3)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reply = crate::agent::provider::LlmClient::new(llm.clone())?.generate_text(CONFLICT_SYSTEM, &prompt, &[]).await?;
+    let verdicts = parse_conflicts(&reply, rows.len())?;
+    let mut found = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let (a, b): (i64, i64) = (row.get(0), row.get(2));
+        let viewer: String = if row.get::<_, String>(4) == "shared" { String::new() } else { row.get(5) };
+        let reason = verdicts.get(&(i + 1));
+        found += usize::from(reason.is_some());
+        client
+            .execute(
+                "INSERT INTO llmwiki_memory_conflicts (project_key, a_id, b_id, viewer, conflict, reason) VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (project_key, a_id, b_id) DO NOTHING",
+                &[&key, &a, &b, &viewer, &reason.is_some(), &reason.cloned().unwrap_or_default()],
+            )
+            .await
+            .map_err(|err| format!("conflict record: {err}"))?;
+    }
+    Ok((rows.len(), found))
+}
+
+/// `{"conflicts":[{"pair":1,"reason":"…"}]}` → pair number → reason. Pairs
+/// outside 1..=pairs are dropped; a reply without JSON is an error, so the
+/// pairs stay unchecked and are tried again next run.
+fn parse_conflicts(reply: &str, pairs: usize) -> Result<std::collections::BTreeMap<usize, String>, String> {
+    let start = reply.find('{').ok_or("conflict reply has no JSON")?;
+    let end = reply.rfind('}').ok_or("conflict reply has no JSON")?;
+    let json: Value = serde_json::from_str(&reply[start..=end]).map_err(|err| format!("conflict reply: {err}"))?;
+    Ok(json
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let pair = c.get("pair").and_then(Value::as_u64)? as usize;
+            let reason = c.get("reason").and_then(Value::as_str).unwrap_or("").trim().chars().take(300).collect::<String>();
+            (1..=pairs).contains(&pair).then_some((pair, reason))
+        })
+        .collect())
+}
+
+/// A contradiction between two current memories, for whoever may see both.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConflict {
+    pub id: i64,
+    pub reason: String,
+    pub a: memory::Memory,
+    pub b: memory::Memory,
+}
+
+/// Open conflicts `viewer` may see: between two shared memories, or between
+/// a shared memory and one of the viewer's own. Both must still be current.
+pub async fn list_conflicts(project_path: &str, viewer: &str, limit: i64) -> Result<Vec<MemoryConflict>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let key = project_key(project_path);
+    let rows = client
+        .query(
+            "SELECT c.id, c.reason, c.a_id, c.b_id FROM llmwiki_memory_conflicts c \
+             JOIN llmwiki_memories a ON a.id = c.a_id AND a.valid_to IS NULL AND a.status = 'active' \
+             JOIN llmwiki_memories b ON b.id = c.b_id AND b.valid_to IS NULL AND b.status = 'active' \
+             WHERE c.project_key = $1 AND c.conflict AND c.status = 'open' AND (c.viewer = '' OR c.viewer = $2) \
+             ORDER BY c.checked_at DESC LIMIT $3",
+            &[&key, &viewer.trim(), &limit.clamp(1, 500)],
+        )
+        .await
+        .map_err(|err| format!("conflicts: {err}"))?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let (a, b) = (memory::get_memory(project_path, row.get(2)).await?, memory::get_memory(project_path, row.get(3)).await?);
+        if let (Some(a), Some(b)) = (a, b) {
+            out.push(MemoryConflict { id: row.get(0), reason: row.get(1), a, b });
+        }
+    }
+    Ok(out)
+}
+
+/// Mark a conflict resolved or not a conflict, for one `viewer` may see.
+pub async fn dismiss_conflict(project_path: &str, id: i64, viewer: &str) -> Result<bool, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let n = client
+        .execute(
+            "UPDATE llmwiki_memory_conflicts SET status = 'dismissed' WHERE id = $1 AND project_key = $2 AND (viewer = '' OR viewer = $3)",
+            &[&id, &project_key(project_path), &viewer.trim()],
+        )
+        .await
+        .map_err(|err| format!("conflict dismiss: {err}"))?;
+    Ok(n > 0)
+}
+
+/// Erased memories take their conflict rows (and the reasons quoting them) along.
+pub(crate) async fn forget_conflicts(client: &Client, key: &str, ids: &[i64]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    ensure_schema(client).await?;
+    client
+        .execute("DELETE FROM llmwiki_memory_conflicts WHERE project_key = $1 AND (a_id = ANY($2) OR b_id = ANY($2))", &[&key, &ids])
+        .await
+        .map_err(|err| format!("conflict erase: {err}"))?;
+    Ok(())
 }
 
 /// Projects whose memories changed since their last consolidation (or never ran).
@@ -275,6 +459,14 @@ pub fn interval_minutes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_replies_are_parsed() {
+        let found = parse_conflicts("Sure:\n{\"conflicts\":[{\"pair\":2,\"reason\":\"May against June\"},{\"pair\":9}]}", 3).unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), vec![(2, "May against June".to_string())]);
+        assert!(parse_conflicts("{\"conflicts\":[]}", 3).unwrap().is_empty());
+        assert!(parse_conflicts("no idea", 3).is_err());
+    }
 
     #[test]
     fn auto_share_is_off_unless_two_or_more() {
@@ -320,7 +512,7 @@ mod tests {
         for user in ["asha", "ravi", "meera"] {
             add_memory(&project, add("The office wifi password rotates every Monday", user), Some(&embedding)).await.unwrap();
         }
-        let opts = ConsolidateOptions { max_profiles: 0, auto_share_users: Some(4) };
+        let opts = ConsolidateOptions { max_profiles: 0, auto_share_users: Some(4), max_conflict_checks: 0 };
         let report = consolidate(&project, None, Some(&embedding), &opts).await.unwrap();
         assert_eq!(report.merged, 1, "{report:?}");
         assert_eq!(report.share_proposals, 0, "three people is fewer than four");
@@ -328,7 +520,7 @@ mod tests {
         let current = list_memories(&project, &scope("asha"), 50, false).await.unwrap();
         assert!(current.iter().any(|m| m.id == copy) && current.iter().all(|m| m.id != first.id), "the newer one stays");
 
-        let opts = ConsolidateOptions { max_profiles: 0, auto_share_users: Some(3) };
+        let opts = ConsolidateOptions { max_profiles: 0, auto_share_users: Some(3), max_conflict_checks: 0 };
         let report = consolidate(&project, None, Some(&embedding), &opts).await.unwrap();
         assert_eq!((report.merged, report.share_proposals), (0, 1), "{report:?}");
         let proposals = list_shared(&project, "proposed", 10).await.unwrap();

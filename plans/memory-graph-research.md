@@ -300,6 +300,28 @@ Runs per scope on the worker queue, cheap jobs first:
     - try a third hop only from second-hop memories that match the question;
     - re-run LongMemEval with hops on.
 
+**Gaps against §4 closed (2026-12-07).**
+- **Erasure (§4.5):** `DELETE …/memories?userId=` now keeps shared memories that others also stated. Each shared memory has `supporters`: the people who stated it, approved it from their own memory, or held it when consolidation proposed it. On erasing a person:
+  - they leave every supporters list;
+  - a shared memory they wrote passes to another supporter;
+  - one only they supported is deleted;
+  - their name is cleared from memory history;
+  - graph entities and facts only they could see are deleted, and they are removed from the `acl` of the rest (`memory_graph::forget_owner`).
+  - Postgres test: `shared_memory_and_leaks_against_postgres`.
+- **Contradictions (§4.2, §4.4):** consolidation step 5 checks up to 40 unchecked pairs per run (a shared memory and a similar shared or private one, cosine ≥ 0.75) with one model call, and keeps the verdicts in `llmwiki_memory_conflicts`.
+  - `GET …/memories/conflicts` lists conflicts between two shared memories to everyone, and conflicts with a private memory only to that memory's owner. `POST …/memories/conflicts/{id}/dismiss` closes one.
+  - Erased memories take their conflict rows with them.
+  - The model call itself is not yet exercised against Postgres; only the reply parser has a test.
+- **Episodes (§4.5):** `POST …/episodes` takes `type` `text` (`content`), `json` (`data`, flattened to "field: value" lines) or `message`, plus `source`. The episode goes through the same path as `POST …/memories`: the conversation store, then extraction. Python `add_episode` and `conflicts`, JS `addEpisode`.
+- **Adapters:** `llmwiki.integrations.claude_agent` for the Claude Agent SDK. It builds the memory system prompt, an MCP server entry and a turn save, without importing the SDK. The CrewAI adapter already existed.
+- **Still open:**
+  - separate `org` and `team` scopes (today a project is the team or organisation boundary);
+  - automatic promotion when N users agree is still opt-in;
+  - community summaries;
+  - `/context` p95 under 300 ms for first-time questions (the embedding call dominates);
+  - scale tests at 100k–1M memories;
+  - BEAM.
+
 ## 7. Against Mem0 and Cognee on equal settings (2026-12-06)
 
 **Why Mem0 says 94–95% on LongMemEval.** That figure (94.4% at top 200, 94.8% at top 50) is Mem0's **managed Platform**, not its open-source version, run on Mem0's own harness (`memory-benchmarks`) with:

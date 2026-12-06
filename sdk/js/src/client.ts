@@ -8,6 +8,7 @@ import type {
   HistoryEntry,
   Memory,
   ContextInput,
+  EpisodeInput,
   MemoryAnswer,
   MemoryContext,
   MemoryEvent,
@@ -93,6 +94,21 @@ export class MemoryClient {
       eventId: optionalText(payload, "eventId"),
       status: text(payload, "status") || "SUCCEEDED",
     }
+  }
+
+  /** Store a raw event (text or a JSON record) and extract memories from it. */
+  async addEpisode(input: EpisodeInput): Promise<AddResult> {
+    if ((input.content === undefined) === (input.data === undefined)) throw new Error("addEpisode takes content or data, not both")
+    const scope = resolveScope(input, this.projectId)
+    const body: Record<string, unknown> = { ...scopeBody(scope) }
+    if (input.data !== undefined) Object.assign(body, { type: "json", data: input.data })
+    else Object.assign(body, { type: "text", content: input.content })
+    for (const key of ["source", "infer", "sessionId", "timestamp", "visibility"] as const) {
+      const value = input[key]
+      if (value !== undefined && String(value).trim()) body[key] = value
+    }
+    const payload = await this.request("POST", projectPath(scope.projectId, "/episodes"), { body })
+    return { projectId: text(payload, "projectId"), results: events(payload.results), eventId: undefined, status: text(payload, "status") || "SUCCEEDED" }
   }
 
   /** How an `async: true` add ended: PENDING, SUCCEEDED (with results) or FAILED. */

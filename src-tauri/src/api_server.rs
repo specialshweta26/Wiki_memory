@@ -487,12 +487,17 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Post, ["projects", project_id, "memories", "forget-messages"]) => handle_forget_messages(host, project_id, body),
         (&Method::Post, ["projects", project_id, "memories", "link"]) => handle_memory_link(host, project_id),
         (&Method::Get, ["projects", project_id, "memories", "shared"]) => handle_memory_shared(host, project_id, query),
+        (&Method::Get, ["projects", project_id, "memories", "conflicts"]) => handle_memory_conflicts(host, project_id, query),
+        (&Method::Post, ["projects", project_id, "memories", "conflicts", conflict_id, "dismiss"]) => {
+            handle_memory_conflict_dismiss(host, project_id, conflict_id, query)
+        }
         (&Method::Post, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidate(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidation(host, project_id),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "share"]) => handle_memory_share(host, project_id, memory_id),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "approve"]) => handle_memory_review(host, project_id, memory_id, true, body),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "reject"]) => handle_memory_review(host, project_id, memory_id, false, body),
         (&Method::Post, ["projects", project_id, "context"]) => handle_context(host, project_id, body),
+        (&Method::Post, ["projects", project_id, "episodes"]) => handle_episode_add(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "events", event_id]) => handle_memory_event(host, project_id, event_id),
         (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
@@ -3640,6 +3645,82 @@ impl MemoryAddRequest {
     }
 }
 
+/// `POST …/episodes`: a raw event of any kind, as Zep's episodes. `type`:
+/// - `message` (default with `messages`): a conversation, as `POST …/memories`;
+/// - `text`: `content`, e.g. an email, a ticket or a tool result;
+/// - `json`: `data`, e.g. a CRM update or a webhook payload, flattened to
+///   "field: value" lines.
+/// `source` names where it came from ("Salesforce", "support email") and is
+/// kept with the text. Everything else (userId, sessionId, timestamp, infer,
+/// visibility, async) is as for `POST …/memories`: the episode is kept in the
+/// conversation store and memories are extracted from it.
+fn handle_episode_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
+    let Ok(Value::Object(mut req)) = serde_json::from_str::<Value>(body) else {
+        return err(400, "Invalid JSON: expected an object");
+    };
+    match episode_messages(&req) {
+        Ok(Some(messages)) => {
+            req.insert("messages".into(), messages);
+            req.remove("content");
+        }
+        Ok(None) => {}
+        Err(e) => return err(400, e),
+    }
+    for field in ["type", "data", "source"] {
+        req.remove(field);
+    }
+    handle_memory_add(host, project_id, &Value::Object(req).to_string())
+}
+
+/// The messages an episode becomes (None: `messages` were sent as they are).
+fn episode_messages(req: &serde_json::Map<String, Value>) -> Result<Option<Value>, String> {
+    let kind = req.get("type").and_then(Value::as_str).unwrap_or(if req.contains_key("messages") { "message" } else { "text" });
+    let source = req.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let text = match kind {
+        "message" => return if req.contains_key("messages") { Ok(None) } else { Err("type message needs messages".into()) },
+        "text" => req.get("content").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).ok_or("type text needs content")?.to_string(),
+        "json" => {
+            let data = req.get("data").filter(|d| !d.is_null()).ok_or("type json needs data")?;
+            let mut lines = Vec::new();
+            flatten_episode(data, "", &mut lines);
+            if lines.is_empty() {
+                return Err("data has no fields".into());
+            }
+            lines.join("\n")
+        }
+        other => return Err(format!("Unknown episode type {other}: use message, text or json")),
+    };
+    let content = match source {
+        Some(source) => format!("From {source}:\n{text}"),
+        None => text,
+    };
+    Ok(Some(json!([{ "role": "user", "content": content }])))
+}
+
+/// `{"deal": {"stage": "won"}}` → "deal.stage: won"; arrays of values are joined.
+fn flatten_episode(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten_episode(v, &key, out);
+            }
+        }
+        Value::Array(items) if items.iter().all(|i| !i.is_object() && !i.is_array()) => {
+            let joined = items.iter().map(|i| i.as_str().map(str::to_string).unwrap_or_else(|| i.to_string())).collect::<Vec<_>>().join(", ");
+            out.push(format!("{prefix}: {joined}"));
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                flatten_episode(v, &format!("{prefix}[{i}]"), out);
+            }
+        }
+        Value::Null => {}
+        Value::String(s) => out.push(format!("{prefix}: {s}")),
+        other => out.push(format!("{prefix}: {other}")),
+    }
+}
+
 fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
@@ -3905,6 +3986,37 @@ fn handle_memory_shared(host: &dyn ApiHost, project_id: &str, query: &str) -> Ap
     let limit = params.get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
     match tauri::async_runtime::block_on(commands::memory::list_shared(&project.path, status, limit)) {
         Ok(memories) => ok(json!({ "ok": true, "projectId": project.id, "memories": memories })),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `GET …/memories/conflicts?userId=`: contradictions consolidation found that
+/// the caller may see, between two shared memories or between a shared one and
+/// one of the caller's own (never someone else's private memory).
+fn handle_memory_conflicts(host: &dyn ApiHost, project_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let viewer = host.memory_scope(memory_scope_from_query(query)).user_id;
+    let limit = parse_query(query).get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
+    match tauri::async_runtime::block_on(commands::memory_consolidate::list_conflicts(&project.path, &viewer, limit)) {
+        Ok(conflicts) => ok(json!({ "ok": true, "projectId": project.id, "conflicts": conflicts })),
+        Err(e) => err(500, e),
+    }
+}
+
+/// `POST …/memories/conflicts/{id}/dismiss`: resolved, or not a real conflict.
+fn handle_memory_conflict_dismiss(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let Ok(id) = raw_id.parse::<i64>() else { return err(400, format!("Invalid conflict id: {raw_id}")) };
+    let viewer = host.memory_scope(memory_scope_from_query(query)).user_id;
+    match tauri::async_runtime::block_on(commands::memory_consolidate::dismiss_conflict(&project.path, id, &viewer)) {
+        Ok(true) => ok(json!({ "ok": true, "id": id, "status": "dismissed" })),
+        Ok(false) => err(404, format!("No conflict {id}")),
         Err(e) => err(500, e),
     }
 }
@@ -4621,6 +4733,24 @@ fn load_source_watch_config(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn episodes_become_messages() {
+        let req = |v: Value| v.as_object().unwrap().clone();
+        let json = episode_messages(&req(json!({"type": "json", "source": "Salesforce", "data": {"deal": {"stage": "won", "owners": ["Asha", "Ravi"]}, "amount": 1200}})))
+            .unwrap()
+            .unwrap();
+        let content = json[0]["content"].as_str().unwrap();
+        assert!(content.starts_with("From Salesforce:\n"), "{content}");
+        for line in ["amount: 1200", "deal.owners: Asha, Ravi", "deal.stage: won"] {
+            assert!(content.lines().any(|l| l == line), "{line} in {content}");
+        }
+        let text = episode_messages(&req(json!({"content": "Ticket 42: refund approved"}))).unwrap().unwrap();
+        assert_eq!(text[0]["content"], "Ticket 42: refund approved");
+        assert!(episode_messages(&req(json!({"messages": []}))).unwrap().is_none());
+        assert!(episode_messages(&req(json!({"type": "json", "data": {}}))).is_err());
+        assert!(episode_messages(&req(json!({"type": "video"}))).is_err());
+    }
 
     #[test]
     fn memory_search_budget_keeps_best_items_that_fit() {

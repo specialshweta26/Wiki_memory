@@ -18,6 +18,7 @@ from llmwiki.loop import gather_evidence, langgraph_turn, message_text  # noqa: 
 from llmwiki.integrations.crewai import crewai_memory_tools, remember_result, user_context  # noqa: E402
 from llmwiki.integrations.langchain import langchain_memory_tools, retrieve_context, save_interaction  # noqa: E402
 from llmwiki.integrations.openai_agents import openai_memory_tools  # noqa: E402
+from llmwiki.integrations.claude_agent import memory_mcp_server, memory_system_prompt  # noqa: E402
 
 
 class Script:
@@ -334,6 +335,28 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result["messages"][0]["content"], "Use page numbers.")
         self.assertIn("research assistant", seen["system"])
         self.assertIn("fallible context", seen["system"])
+
+    def test_episode_conflicts_and_claude_agent(self):
+        script = Script(
+            [
+                (200, {"ok": True, "projectId": "p", "results": [{"id": 9, "memory": "Acme deal is won", "event": "ADD"}]}),
+                (200, {"ok": True, "projectId": "p", "conflicts": [{"id": 1, "reason": "May against June"}]}),
+                (200, {"ok": True, "projectId": "p", "result": {"context": "- Acme deal is won", "memories": [], "messages": []}}),
+            ]
+        )
+        client = MemoryClient(api_key="tok", project_id="p", transport=script)
+        added = client.add_episode(data={"deal": "Acme", "stage": "won"}, source="Salesforce", user_id="asha")
+        body = json.loads(script.calls[0].body)
+        self.assertTrue(script.calls[0].url.endswith("/projects/p/episodes"))
+        self.assertEqual(body, {"userId": "asha", "type": "json", "data": {"deal": "Acme", "stage": "won"}, "source": "Salesforce"})
+        self.assertEqual(added.results[0].id, 9)
+        with self.assertRaises(ValueError):
+            client.add_episode("text", data={"a": 1})
+        self.assertEqual(client.conflicts(user_id="a b")[0]["reason"], "May against June")
+        self.assertTrue(script.calls[1].url.endswith("/memories/conflicts?userId=a%20b"))
+        self.assertEqual(memory_system_prompt(client, "Acme?", "Be brief.", user_id="asha"), "Be brief.\n\n# What you know\n- Acme deal is won")
+        server = memory_mcp_server(client)
+        self.assertEqual((server["type"], server["env"]["LLM_WIKI_API_TOKEN"]), ("stdio", "tok"))
 
     def test_context_one_call(self):
         script = Script(

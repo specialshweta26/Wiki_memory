@@ -121,6 +121,10 @@ ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS source_ids text[] NOT NULL
 -- team's workspace, or the organisation's). See share_memory.
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'private';
 CREATE INDEX IF NOT EXISTS llmwiki_memories_shared ON llmwiki_memories (project_key) WHERE visibility = 'shared' AND valid_to IS NULL;
+-- Who stated a shared memory. Erasing one of them keeps it for the others
+-- (delete_all); it goes only when nobody else supports it.
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS supporters text[] NOT NULL DEFAULT '{}';
+UPDATE llmwiki_memories SET supporters = ARRAY[user_id] WHERE visibility = 'shared' AND user_id <> '' AND cardinality(supporters) = 0;
 "#;
 
 pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -707,8 +711,10 @@ pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory
         client
             .execute(
                 "UPDATE llmwiki_memories SET updated_at = now(), \
-                 entities = ARRAY(SELECT DISTINCT e FROM unnest(entities || $2::text[]) AS e) WHERE id = $1",
-                &[&existing.0, &entities],
+                 entities = ARRAY(SELECT DISTINCT e FROM unnest(entities || $2::text[]) AS e), \
+                 supporters = CASE WHEN visibility = 'shared' AND $3 <> '' AND NOT $3 = ANY(supporters) \
+                 THEN supporters || $3::text ELSE supporters END WHERE id = $1",
+                &[&existing.0, &entities, &input.scope.user_id.trim()],
             )
             .await
             .map_err(|err| db("memory refresh", err))?;
@@ -738,9 +744,10 @@ pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids, visibility) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids, visibility, supporters) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
-             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20, $21) RETURNING id",
+             COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20, $21, \
+             CASE WHEN $21 = 'shared' AND $2 <> '' THEN ARRAY[$2::text] ELSE '{}'::text[] END) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -1693,6 +1700,7 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
             .map_err(|err| db("memory history erase", err))?;
         record(&client, &key, id, "DELETE", None, None, "user").await?;
         crate::commands::memory_graph::unlink(&client, &[id]).await?;
+        crate::commands::memory_consolidate::forget_conflicts(&client, &key, &[id]).await?;
     }
     Ok(deleted > 0)
 }
@@ -1704,6 +1712,10 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
+    let user = scope.user_id.trim();
+    if !user.is_empty() {
+        release_shared(&client, &key, user).await?;
+    }
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
@@ -1723,8 +1735,35 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
             .await
             .map_err(|err| db("memory history erase", err))?;
         crate::commands::memory_graph::unlink(&client, &ids).await?;
+        crate::commands::memory_consolidate::forget_conflicts(&client, &key, &ids).await?;
+    }
+    // Erasing a person (not one of their agents or runs): their name leaves the
+    // history of memories that stay, and their private graph entities and facts go.
+    if !user.is_empty() && scope.agent_id.trim().is_empty() && scope.run_id.trim().is_empty() {
+        client
+            .execute("UPDATE llmwiki_memory_history SET actor = '' WHERE project_key = $1 AND actor = $2", &[&key, &user])
+            .await
+            .map_err(|err| db("memory history actor erase", err))?;
+        crate::commands::memory_graph::forget_owner(&client, &key, user).await?;
     }
     Ok(ids.len() as u64)
+}
+
+/// Before erasing `user`: shared memories others also stated stay. The user
+/// leaves their supporters, and one written by the user passes to another
+/// supporter, so the scoped delete that follows no longer matches it. Shared
+/// memories only the user supported are left to that delete.
+async fn release_shared(client: &Client, key: &str, user: &str) -> Result<u64, String> {
+    let kept = client
+        .execute(
+            "UPDATE llmwiki_memories SET supporters = array_remove(supporters, $2), \
+             user_id = CASE WHEN user_id = $2 THEN (array_remove(supporters, $2))[1] ELSE user_id END, updated_at = now() \
+             WHERE project_key = $1 AND visibility = 'shared' AND $2 = ANY(supporters) AND cardinality(array_remove(supporters, $2)) > 0",
+            &[&key, &user],
+        )
+        .await
+        .map_err(|err| db("shared memory release", err))?;
+    Ok(kept)
 }
 
 pub async fn memory_history(project_path: &str, id: i64) -> Result<Vec<MemoryHistoryEntry>, String> {
@@ -2323,10 +2362,17 @@ mod tests {
         .unwrap();
         assert_eq!((again.event.as_str(), again.id), ("UPDATE", proposal.id));
 
-        // Ravi deleting all of his memories leaves the team's and Asha's.
+        // Erasing Asha, who wrote the shared memory, keeps it for Ravi, who
+        // stated it too; her private memory and her name in history go.
+        delete_all(&project, &asha).await.unwrap();
+        let kept = get_memory(&project, proposal.id).await.unwrap().expect("Ravi still supports it");
+        assert_eq!(kept.user_id, "ravi");
+        assert!(get_memory(&project, salary.id).await.unwrap().is_none());
+        assert!(memory_history(&project, proposal.id).await.unwrap().iter().all(|h| h.actor != "asha"));
+
+        // Erasing Ravi, its last supporter, removes it.
         delete_all(&project, &ravi).await.unwrap();
-        assert!(get_memory(&project, proposal.id).await.unwrap().is_some());
-        assert!(get_memory(&project, salary.id).await.unwrap().is_some());
+        assert!(get_memory(&project, proposal.id).await.unwrap().is_none());
         delete_all(&project, &MemoryScope::default()).await.unwrap();
     }
 

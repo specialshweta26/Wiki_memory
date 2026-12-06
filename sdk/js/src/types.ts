@@ -106,6 +106,19 @@ export interface MemoryContext {
   skipped: string[]
 }
 
+export interface EpisodeInput extends ScopeInput {
+  /** Text of the event (an email, a ticket, a tool result). */
+  content?: string
+  /** A JSON record (a CRM update, a webhook payload); flattened to "field: value" lines. */
+  data?: Record<string, unknown>
+  /** Where it came from, e.g. "Salesforce". */
+  source?: string
+  infer?: boolean
+  sessionId?: string
+  timestamp?: number | string
+  visibility?: "private" | "shared"
+}
+
 export interface ContextInput extends ScopeInput {
   /** Cap on the block, in tokens (default 2,000). */
   maxTokens?: number

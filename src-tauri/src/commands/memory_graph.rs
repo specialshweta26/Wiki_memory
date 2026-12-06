@@ -129,6 +129,32 @@ pub(crate) async fn unlink(client: &Client, memory_ids: &[i64]) -> Result<(), St
     Ok(())
 }
 
+/// Erasing `owner`: graph entities and facts only they could see go; those
+/// they shared with others stay, without them in the `acl`. Entities and facts
+/// everyone sees (an empty `acl`) are untouched.
+pub(crate) async fn forget_owner(client: &Client, key: &str, owner: &str) -> Result<(), String> {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return Ok(());
+    }
+    ensure_graph(client).await?;
+    let only = vec![owner.to_string()];
+    for table in ["llmwiki_kg_facts", "llmwiki_kg_entities"] {
+        client
+            .execute(format!("DELETE FROM {table} WHERE project_key = $1 AND acl = $2::text[]").as_str(), &[&key, &only])
+            .await
+            .map_err(|err| db("graph owner erase", err))?;
+        client
+            .execute(
+                format!("UPDATE {table} SET acl = array_remove(acl, $2) WHERE project_key = $1 AND $2 = ANY(acl)").as_str(),
+                &[&key, &owner],
+            )
+            .await
+            .map_err(|err| db("graph owner acl", err))?;
+    }
+    Ok(())
+}
+
 /// Entities to follow for a search, each with the score a memory reached
 /// through it starts from, and the memory it came from (0 for a fact):
 /// - entities of the best hits (`top`, id and score) that the question
