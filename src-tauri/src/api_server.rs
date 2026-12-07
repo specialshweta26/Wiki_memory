@@ -486,6 +486,7 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Get, ["projects", project_id, "memories", "profile"]) => handle_memory_profile(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "forget-messages"]) => handle_forget_messages(host, project_id, body),
         (&Method::Post, ["projects", project_id, "memories", "link"]) => handle_memory_link(host, project_id),
+        (_, ["projects", project_id, "memories", "blocks", rest @ ..]) => handle_memory_blocks(host, method, project_id, rest, query, body),
         (&Method::Get, ["projects", project_id, "memories", "shared"]) => handle_memory_shared(host, project_id, query),
         (&Method::Get, ["projects", project_id, "memories", "conflicts"]) => handle_memory_conflicts(host, project_id, query),
         (&Method::Post, ["projects", project_id, "memories", "conflicts", conflict_id, "dismiss"]) => {
@@ -4022,7 +4023,8 @@ fn handle_memory_conflicts(host: &dyn ApiHost, project_id: &str, query: &str) ->
     };
     let viewer = host.memory_scope(memory_scope_from_query(query)).user_id;
     let limit = parse_query(query).get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
-    match tauri::async_runtime::block_on(commands::memory_consolidate::list_conflicts(&project.path, &viewer, limit)) {
+    let teams = tauri::async_runtime::block_on(commands::memory_org::team_names(&host.org_caller(&viewer))).unwrap_or_default();
+    match tauri::async_runtime::block_on(commands::memory_consolidate::list_conflicts(&project.path, &viewer, &teams, limit)) {
         Ok(conflicts) => ok(json!({ "ok": true, "projectId": project.id, "conflicts": conflicts })),
         Err(e) => err(500, e),
     }
@@ -4045,6 +4047,103 @@ fn handle_memory_conflict_dismiss(host: &dyn ApiHost, project_id: &str, raw_id: 
 
 /// `POST …/memories/{id}/share`: share one of your memories with everyone in
 /// the project. Active at once when you can edit the project, else proposed.
+// ── Core memory blocks (commands/memory_blocks.rs) ─────────────────────
+
+/// `…/memories/blocks`: an agent's always-in-prompt memory. The scope comes
+/// from `userId` and `agentId` (query or body); `shared: true` means a block
+/// for everyone in the project (or every person, with `agentId`), which only
+/// project editors may change. The hosted server pins `userId` to the caller.
+///
+/// - `GET  blocks`: every block that applies to the scope
+/// - `GET  blocks/{label}`, `GET blocks/{label}/history`
+/// - `POST|PUT blocks/{label} {value, description?, limit?, readOnly?, expectedVersion?}`: write it whole
+/// - `POST blocks/{label}/append {text}`, `POST blocks/{label}/replace {old, new}`
+/// - `DELETE blocks/{label}`
+fn handle_memory_blocks(host: &dyn ApiHost, method: &Method, project_id: &str, rest: &[&str], query: &str, body: &str) -> ApiResponse {
+    use commands::memory_blocks as blocks;
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let params = parse_query(query);
+    let json: Value = if body.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let field = |name: &str| json.get(name).and_then(Value::as_str).map(str::to_string).or_else(|| params.get(name).cloned());
+    let shared = json.get("shared").and_then(Value::as_bool).unwrap_or(false) || params.get("shared").is_some_and(|v| v == "true" || v == "1");
+    let asked = commands::memory::MemoryScope { user_id: field("userId").unwrap_or_default(), agent_id: field("agentId").unwrap_or_default(), ..Default::default() };
+    let pinned = host.memory_scope(asked.clone());
+    let scope = commands::memory::MemoryScope {
+        user_id: if shared { String::new() } else { pinned.user_id.clone() },
+        agent_id: asked.agent_id.trim().to_string(),
+        ..Default::default()
+    };
+    let editor = host.check_write(&project).is_ok();
+    let actor = if pinned.user_id.is_empty() { scope.agent_id.clone() } else { pinned.user_id.clone() };
+    let writes = !matches!(method, &Method::Get);
+    if writes && scope.user_id.is_empty() && !editor {
+        return err(403, "Only a project editor can change blocks shared across the project");
+    }
+    let fail = |e: String| {
+        if e.starts_with("Unknown") {
+            err(404, e)
+        } else if e.starts_with("Only") {
+            err(403, e)
+        } else if e.starts_with("Conflict") {
+            err(409, e)
+        } else if e.contains(" failed") {
+            err(500, e)
+        } else {
+            err(400, e)
+        }
+    };
+    let run = |f: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + '_>>| tauri::async_runtime::block_on(f);
+    let result = match (method, rest) {
+        (&Method::Get, []) => {
+            // Reading: every block that applies, including shared ones.
+            let read = commands::memory::MemoryScope { user_id: pinned.user_id.clone(), agent_id: scope.agent_id.clone(), ..Default::default() };
+            run(Box::pin(async move { blocks::list(&project.path, &read).await.map(|b| json!({ "blocks": b })) }))
+        }
+        (&Method::Get, [label]) => run(Box::pin(async {
+            match blocks::get(&project.path, &scope, label).await? {
+                Some(b) => Ok(json!({ "block": b })),
+                None => Err(format!("Unknown block: {label}")),
+            }
+        })),
+        (&Method::Get, [label, "history"]) => run(Box::pin(async { blocks::history(&project.path, &scope, label).await.map(|h| json!({ "history": h })) })),
+        (&Method::Post | &Method::Put, [label]) => {
+            let Some(value) = json.get("value").and_then(Value::as_str) else {
+                return err(400, "value is required");
+            };
+            let opts: blocks::BlockOptions = serde_json::from_value(json.clone()).unwrap_or_default();
+            run(Box::pin(async { blocks::set(&project.path, &scope, label, value, &opts, &actor, editor).await.map(|b| json!({ "block": b })) }))
+        }
+        (&Method::Post, [label, "append"]) => {
+            let text = field("text").unwrap_or_default();
+            run(Box::pin(async { blocks::append(&project.path, &scope, label, &text, &actor, editor).await.map(|b| json!({ "block": b })) }))
+        }
+        (&Method::Post, [label, "replace"]) => {
+            let (old, new) = (field("old").unwrap_or_default(), field("new").unwrap_or_default());
+            run(Box::pin(async { blocks::replace(&project.path, &scope, label, &old, &new, &actor, editor).await.map(|b| json!({ "block": b })) }))
+        }
+        (&Method::Delete, [label]) => run(Box::pin(async { blocks::delete(&project.path, &scope, label, editor).await.map(|d| json!({ "removed": d })) })),
+        _ => return err(404, "Not found"),
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            value["projectId"] = json!(project.id);
+            ok(value)
+        }
+        Err(e) => fail(e),
+    }
+}
+
 // ── Organisation and team memory (commands/memory_org.rs) ───────────────
 
 /// The organisation memory a project read takes for this caller: their org

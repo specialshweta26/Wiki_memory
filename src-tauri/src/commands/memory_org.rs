@@ -123,6 +123,30 @@ async fn role_in(client: &Client, caller: &OrgCaller, team: &str) -> Result<Opti
     Ok(roles(client, caller).await?.into_iter().find(|(t, _)| t == team).map(|(_, role)| role))
 }
 
+/// The names of the caller's teams.
+pub async fn team_names(caller: &OrgCaller) -> Result<Vec<String>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    Ok(roles(&client, caller).await?.into_iter().map(|(t, _)| t).collect())
+}
+
+/// The organisation a project belongs to: its workspace's on the hosted
+/// server, else `local` (the desktop, or a project outside any workspace).
+pub async fn org_for_project(client: &Client, project_path: &str) -> String {
+    let key = project_key(project_path);
+    let found = client
+        .query_opt(
+            "SELECT org_id FROM llmwiki_workspaces WHERE project_path = $1 OR project_path = $2 LIMIT 1",
+            &[&project_path, &key],
+        )
+        .await;
+    match found {
+        Ok(Some(row)) => row.get(0),
+        // No row, or no tenancy tables at all (the desktop).
+        _ => "local".to_string(),
+    }
+}
+
 /// Teams the caller belongs to; an admin sees every team of the organisation.
 pub async fn teams(caller: &OrgCaller) -> Result<Vec<Team>, String> {
     let client = active_client().await?;

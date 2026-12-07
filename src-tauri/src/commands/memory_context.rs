@@ -26,8 +26,8 @@ use crate::commands::memory::{self, History, Memory, MemoryScope};
 use crate::commands::search::SearchEmbeddingConfig;
 use crate::commands::source_index::{active_client, project_key, SourceSearchOptions};
 
-pub const LAYERS: &[&str] = &["profile", "facts", "memories", "messages", "passages"];
-const DEFAULT_LAYERS: &[&str] = &["profile", "facts", "memories", "messages"];
+pub const LAYERS: &[&str] = &["blocks", "profile", "facts", "memories", "messages", "passages"];
+const DEFAULT_LAYERS: &[&str] = &["blocks", "profile", "facts", "memories", "messages"];
 const DEFAULT_TOKENS: usize = 2_000;
 const MAX_TOKENS: usize = 32_000;
 /// Rough characters per token for budgets.
@@ -73,6 +73,27 @@ pub struct ContextFact {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContextConflict {
+    pub memory_id: i64,
+    pub other_id: i64,
+    /// What the other memory is: "organisation memory", "team X memory", …
+    pub other_scope: String,
+    pub other: String,
+    pub reason: String,
+}
+
+/// How a memory is named to the reader by its scope.
+fn scope_label(m: &Memory) -> String {
+    match m.visibility.as_str() {
+        "shared" => "project memory".to_string(),
+        "team" => format!("team {} memory", m.team),
+        "org" => "organisation memory".to_string(),
+        _ => "a personal memory".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContextPassage {
     pub title: String,
     pub path: String,
@@ -90,6 +111,12 @@ pub struct ContextResult {
     pub memories: Vec<Memory>,
     pub messages: Vec<ConversationMessage>,
     pub passages: Vec<ContextPassage>,
+    /// Core memory blocks (memory_blocks), always first in `context`.
+    pub blocks: Vec<crate::commands::memory_blocks::MemoryBlock>,
+    /// Open contradictions touching the memories returned, the caller may
+    /// see (memory_consolidate): each memory id with what it contradicts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ContextConflict>,
     /// Estimated tokens in `context`.
     pub tokens: usize,
     pub took_ms: u128,
@@ -203,7 +230,14 @@ pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&
                 .collect(),
         )
     };
-    let (profile, facts, memories, messages, passages) = tokio::join!(profile_task, facts_task, memories_task, messages_task, passages_task);
+    let blocks_task = async {
+        if !on("blocks") {
+            return Ok(Vec::new());
+        }
+        crate::commands::memory_blocks::list(project_path, &req.scope).await
+    };
+    let (profile, facts, memories, messages, passages, blocks) =
+        tokio::join!(profile_task, facts_task, memories_task, messages_task, passages_task, blocks_task);
 
     let mut out = ContextResult::default();
     let mut skip = |layer: &str, err: String| {
@@ -215,9 +249,51 @@ pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&
     let memories = memories.unwrap_or_else(|e| { skip("memories", e); Vec::new() });
     let messages = messages.unwrap_or_else(|e| { skip("messages", e); Vec::new() });
     let passages = passages.unwrap_or_else(|e| { skip("passages", e); Vec::new() });
+    let blocks = blocks.unwrap_or_else(|e| { skip("blocks", e); Vec::new() });
 
-    let packed = pack(budget, profile.as_deref(), &facts, &memories, &messages, &passages);
-    out.context = packed.text;
+    // Contradictions with what the caller may see, shown next to the memory
+    // so an agent's lesson that breaks a team or organisation rule is flagged.
+    if !memories.is_empty() {
+        let teams = match &req.org {
+            Some(read) => crate::commands::memory_org::team_names(&read.caller).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        match crate::commands::memory_consolidate::list_conflicts(project_path, &req.scope.user_id, &teams, 200).await {
+            Ok(found) => {
+                for c in found {
+                    for (this, other) in [(&c.a, &c.b), (&c.b, &c.a)] {
+                        if memories.iter().any(|m| m.id == this.id) {
+                            out.conflicts.push(ContextConflict {
+                                memory_id: this.id,
+                                other_id: other.id,
+                                other_scope: scope_label(other),
+                                other: other.content.clone(),
+                                reason: c.reason.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) => skip("conflicts", e),
+        }
+    }
+    let noted: Vec<Memory> = memories
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            for c in out.conflicts.iter().filter(|c| c.memory_id == m.id) {
+                m.content.push_str(&format!(" [contradicts {}: \"{}\"]", c.other_scope, c.other));
+            }
+            m
+        })
+        .collect();
+
+    // Core memory comes first and whole: it is what must never be missed.
+    let core = crate::commands::memory_blocks::render(&blocks);
+    let left = budget.saturating_sub(core.chars().count() + 1);
+    let packed = pack(left, profile.as_deref(), &facts, &noted, &messages, &passages);
+    out.context = [core.trim_end(), packed.text.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    out.blocks = blocks;
     out.tokens = out.context.chars().count().div_ceil(CHARS_PER_TOKEN);
     out.profile = profile.filter(|_| packed.profile);
     out.facts = facts.into_iter().take(packed.facts).collect();
@@ -317,7 +393,7 @@ mod tests {
     #[test]
     fn layers_default_and_validate() {
         let req = ContextRequest { query: "q".into(), ..Default::default() };
-        assert_eq!(wanted(&req).unwrap(), vec!["profile", "facts", "memories", "messages"]);
+        assert_eq!(wanted(&req).unwrap(), vec!["blocks", "profile", "facts", "memories", "messages"]);
         let req = ContextRequest { include: Some(vec!["Passages".into()]), ..req };
         assert_eq!(wanted(&req).unwrap(), vec!["passages"]);
         let req = ContextRequest { include: Some(vec!["gossip".into()]), ..req };

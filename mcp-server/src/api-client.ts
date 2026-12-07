@@ -296,6 +296,28 @@ export class LlmWikiApiClient {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories`, { method: "POST", body: input })
   }
 
+  /** Core memory blocks: `action` list | get | set | append | replace | delete. */
+  async coreMemory(
+    projectId = "current",
+    action: string,
+    input: { label?: string; value?: string; text?: string; old?: string; new?: string; userId?: string; agentId?: string; shared?: boolean; limit?: number },
+  ): Promise<Record<string, unknown>> {
+    const base = `/projects/${encodeURIComponent(projectId)}/memories/blocks`
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries({ userId: input.userId, agentId: input.agentId, shared: input.shared ? "true" : undefined })) {
+      if (value !== undefined && value !== "") params.set(key, String(value))
+    }
+    const query = params.toString() ? `?${params.toString()}` : ""
+    if (action === "list") return this.request(`${base}${query}`)
+    const path = `${base}/${encodeURIComponent(input.label ?? "")}`
+    const scope = { userId: input.userId, agentId: input.agentId, shared: input.shared }
+    if (action === "get") return this.request(`${path}${query}`)
+    if (action === "delete") return this.request(`${path}${query}`, { method: "DELETE" })
+    if (action === "append") return this.request(`${path}/append`, { method: "POST", body: { text: input.text, ...scope } })
+    if (action === "replace") return this.request(`${path}/replace`, { method: "POST", body: { old: input.old, new: input.new ?? "", ...scope } })
+    return this.request(path, { method: "POST", body: { value: input.value ?? "", limit: input.limit, ...scope } })
+  }
+
   /** Make a project memory the team's or the organisation's. */
   async promoteMemory(projectId = "current", memoryId: number, input: { visibility: string; team?: string; userId?: string }): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}/promote`, { method: "POST", body: input })

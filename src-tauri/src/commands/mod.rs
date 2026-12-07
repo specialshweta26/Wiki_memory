@@ -15,6 +15,7 @@ pub mod fs;
 pub mod knowledge_graph;
 pub mod memory;
 pub mod memory_answer;
+pub mod memory_blocks;
 pub mod memory_consolidate;
 pub mod memory_context;
 pub mod memory_events;

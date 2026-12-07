@@ -58,6 +58,7 @@ class AgentMemory:
         descriptions: Mapping[str, str] | None = None,
         standing_limit: int = 10,
         recall_limit: int = 8,
+        core_memory: bool = False,
     ):
         self.memory = memory
         self.knowledge = knowledge
@@ -68,6 +69,8 @@ class AgentMemory:
         self.descriptions = dict(descriptions or {})
         self.standing_limit = standing_limit
         self.recall_limit = recall_limit
+        # Tools to edit core memory blocks (always in the prompt via context_prompt).
+        self.core_memory = core_memory
 
     @property
     def scope(self) -> dict[str, str]:
@@ -127,6 +130,12 @@ class AgentMemory:
             "When the user states a lasting preference, goal, or fact about themselves, call save_memory. "
             "When they say a remembered thing is wrong, find it with search_memory and call correct_memory; call forget_memory when they ask you to forget it."
         )
+        if self.core_memory:
+            lines.append(
+                "Your core memory (the 'Core memory' sections) is always in front of you. Keep it short and current: "
+                "core_memory_append adds what you must never forget about this user or your task (block 'human' or 'task'); "
+                "core_memory_replace fixes or removes a line that changed. Put everything else in save_memory."
+            )
         return "\n".join(lines)
 
     def turn(self, user_input: str, generate: Callable[[str, str], str], *, instructions: str = "", capture: bool = True) -> ChatTurn:
@@ -190,6 +199,30 @@ class AgentMemory:
                 self._forget_memory,
             ),
         ]
+        if self.core_memory:
+            label = {"type": "string", "description": "The block: human (about this user), task (the current plan), persona (you), or another label."}
+            specs += [
+                ToolSpec(
+                    "core_memory_append",
+                    "Add one line to a core memory block that stays in your prompt. For what must never be missed; keep blocks short.",
+                    {"type": "object", "properties": {"label": label, "text": {"type": "string", "description": "The line to add."}}, "required": ["label", "text"]},
+                    self._core_append,
+                ),
+                ToolSpec(
+                    "core_memory_replace",
+                    "Replace an exact passage of a core memory block (copy it as shown); an empty new_text deletes it.",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "label": label,
+                            "old_text": {"type": "string", "description": "The exact passage to replace; it must occur once."},
+                            "new_text": {"type": "string", "description": "The new text, or empty to delete."},
+                        },
+                        "required": ["label", "old_text", "new_text"],
+                    },
+                    self._core_replace,
+                ),
+            ]
         if self.knowledge is not None:
             name = self.knowledge_name
             specs += [
@@ -288,6 +321,26 @@ class AgentMemory:
             if expected and actual and actual != expected:
                 return f"No memory #{memory_id} for this user."
         return ""
+
+    def _block_scope(self, label: str) -> dict[str, str]:
+        # Persona is the agent's own (every user); other blocks are about this user for this agent.
+        if label.strip().lower() == "persona":
+            return {"agent_id": self.agent_id}
+        return {"user_id": self.user_id, "agent_id": self.agent_id}
+
+    def _core_append(self, label: str, text: str) -> str:
+        try:
+            block = self.memory.append_block(label, text, shared=label.strip().lower() == "persona", **self._block_scope(label))
+        except (LlmWikiError, ValueError) as exc:
+            return f"Could not update core memory: {exc}"
+        return f"Core memory '{block.get('label', label)}' now reads:\n{block.get('value', '')}"
+
+    def _core_replace(self, label: str, old_text: str, new_text: str) -> str:
+        try:
+            block = self.memory.replace_block(label, old_text, new_text, shared=label.strip().lower() == "persona", **self._block_scope(label))
+        except (LlmWikiError, ValueError) as exc:
+            return f"Could not update core memory: {exc}"
+        return f"Core memory '{block.get('label', label)}' now reads:\n{block.get('value', '')}"
 
     def _search_sources(self, query: str) -> str:
         assert self.knowledge is not None

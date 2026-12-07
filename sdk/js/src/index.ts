@@ -22,6 +22,8 @@ export type {
   MemoryProfile,
   MemorySearch,
   MemoryScopeName,
+  MemoryBlock,
+  BlockScope,
   PastMessage,
   ScopeInput,
   SearchInput,

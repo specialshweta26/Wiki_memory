@@ -341,8 +341,39 @@ Runs per scope on the worker queue, cheap jobs first:
     - promotion and approval close originals;
     - erasing one supporter keeps the shared fact;
     - only leads, admins and authors who can see a memory may delete it.
+- **Core memory blocks (agent memory, 2026-12-07 night):** `commands/memory_blocks.rs`. These are short named texts an agent keeps in its prompt and edits itself, as in Letta.
+  - **Scope.** A block has a label (`persona`, `human`, `task`, `rules`…), its text, a character limit (default 2,000), an optional description, and read-only and version fields. It is scoped by project, `user_id` and `agent_id`:
+    - only `agent_id` set: the agent's own (its persona);
+    - only `user_id` set: about that person, for every agent;
+    - neither set: the project's;
+    - a reader gets every block that applies to them, at most 20.
+  - **Editing.** `set` writes the whole text, `append` adds a line, and `replace` swaps an exact passage, which must occur once.
+    - Going over the limit is refused, asking the agent to shorten.
+    - `expectedVersion` refuses a stale write (HTTP 409).
+    - Read-only blocks, and blocks shared across the project, change only for project editors.
+    - Every change is kept in history. Erasing a person deletes their blocks and that history, and clears their name from other blocks' history.
+  - **In `/context`.** `blocks` is the first layer and on by default. Blocks come first and whole, as "Core memory: label (whose)" sections; the other layers pack into the rest of the budget.
+  - **Routes:** `…/memories/blocks` (GET, POST/PUT `{label}`, `{label}/append`, `{label}/replace`, `{label}/history`, DELETE).
+  - **SDKs and MCP:**
+    - Python and JS clients: `blocks`, `block`, `set_block`, `append_block`, `replace_block`, `delete_block`.
+    - `AgentMemory(core_memory=True)` adds the tools `core_memory_append` and `core_memory_replace`, plus a line in its instructions. `persona` is the agent's shared block; other labels are per user. The framework adapters get these tools through `AgentMemory`.
+    - MCP tool `llm_wiki_core_memory`.
+  - **Test:** `blocks_against_postgres`.
+- **Conflicts across scopes (2026-12-07 night).** Consolidation checks project memories against the organisation's: everyone's, including agents' lessons, private or shared.
+  - **Check.** It pairs each with similar `org` and `team` memories from the project's organisation store (cosine ≥ 0.75), makes the same single model call, and records the verdicts with `b_key` set to that store.
+  - **The project's organisation** comes from its workspace on the hosted server, else `local`.
+  - **Who sees a conflict.** `GET …/memories/conflicts` and `/context` show a conflict only to someone who may see both memories:
+    - a private memory's owner;
+    - for a team memory, members of that team.
+  - **`/context`** adds `[contradicts organisation memory: "…"]` to the memory's line and returns structured `conflicts`. An agent's lesson that breaks an organisation or team rule is shown with the rule next to it.
+  - **Deleting** either memory removes the conflict.
+  - **Test:** `org_conflicts_and_core_memory_against_postgres` covers:
+    - candidates are paired once;
+    - visibility by team and by owner;
+    - blocks come first in `/context`, and the conflict note appears there;
+    - deleting a memory removes its conflict.
+  - **Not tested here:** the model's verdict itself, as with project conflicts.
 - **Still open:**
-  - conflicts across scopes (a personal memory against an org one); consolidation compares memories within one project or store;
   - extraction straight into team or org memory (today: extract privately, then promote);
   - extending `scripts/memory-benchmark/org_memory.py` to teams and org scope;
   - automatic promotion when N users agree is still opt-in;

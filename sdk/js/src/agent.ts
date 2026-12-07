@@ -31,6 +31,8 @@ export interface AgentMemoryOptions {
   descriptions?: Record<string, string>
   standingLimit?: number
   recallLimit?: number
+  /** Add core_memory_append / core_memory_replace tools for blocks that stay in the prompt. */
+  coreMemory?: boolean
 }
 
 const QUERY: JsonSchema = { type: "object", properties: { query: { type: "string", description: "What to look for." } }, required: ["query"] }
@@ -51,6 +53,7 @@ export class AgentMemory {
   readonly descriptions: Record<string, string>
   readonly standingLimit: number
   readonly recallLimit: number
+  readonly coreMemory: boolean
 
   constructor(options: AgentMemoryOptions) {
     this.memory = options.memory
@@ -62,6 +65,13 @@ export class AgentMemory {
     this.descriptions = options.descriptions ?? {}
     this.standingLimit = options.standingLimit ?? 10
     this.recallLimit = options.recallLimit ?? 8
+    this.coreMemory = options.coreMemory ?? false
+  }
+
+  /** Persona is the agent's own (every user); other blocks are about this user for this agent. */
+  private blockScope(label: string) {
+    const persona = label.trim().toLowerCase() === "persona"
+    return persona ? { agentId: this.agentId, shared: true } : { userId: this.userId, agentId: this.agentId }
   }
 
   get scope() {
@@ -115,6 +125,13 @@ export class AgentMemory {
         "When the user states a lasting preference, goal, or fact about themselves, call save_memory. " +
         "When they say a remembered thing is wrong, find it with search_memory and call correct_memory; call forget_memory when they ask you to forget it.",
     )
+    if (this.coreMemory) {
+      lines.push(
+        "Your core memory (the 'Core memory' sections) is always in front of you. Keep it short and current: " +
+          "core_memory_append adds what you must never forget about this user or your task (block 'human' or 'task'); " +
+          "core_memory_replace fixes or removes a line that changed. Put everything else in save_memory.",
+      )
+    }
     return lines.join("\n")
   }
 
@@ -209,6 +226,34 @@ export class AgentMemory {
         }),
       },
     ]
+    if (this.coreMemory) {
+      const label = { type: "string", description: "The block: human (about this user), task (the current plan), persona (you), or another label." }
+      const shown = (block: { label: string; value: string }) => `Core memory '${block.label}' now reads:\n${block.value}`
+      specs.push(
+        {
+          name: "core_memory_append",
+          description: "Add one line to a core memory block that stays in your prompt. For what must never be missed; keep blocks short.",
+          parameters: { type: "object", properties: { label, text: { type: "string", description: "The line to add." } }, required: ["label", "text"] },
+          run: guard("Could not update core memory", async ({ label: l, text }) => shown(await this.memory.appendBlock(String(l), String(text), this.blockScope(String(l))))),
+        },
+        {
+          name: "core_memory_replace",
+          description: "Replace an exact passage of a core memory block (copy it as shown); an empty new_text deletes it.",
+          parameters: {
+            type: "object",
+            properties: {
+              label,
+              old_text: { type: "string", description: "The exact passage to replace; it must occur once." },
+              new_text: { type: "string", description: "The new text, or empty to delete." },
+            },
+            required: ["label", "old_text", "new_text"],
+          },
+          run: guard("Could not update core memory", async ({ label: l, old_text, new_text }) =>
+            shown(await this.memory.replaceBlock(String(l), String(old_text), String(new_text ?? ""), this.blockScope(String(l)))),
+          ),
+        },
+      )
+    }
     const knowledge = this.knowledge
     if (knowledge) {
       const name = this.knowledgeName

@@ -201,6 +201,28 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "llm_wiki_core_memory",
+      description:
+        "Core memory: short named blocks that are always in the agent's context (llm_wiki_memory action 'context' puts them first), for what must never be missed: who the agent is (persona), what it knows about this person (human), the current task's plan (task), standing rules. Keep them short; put everything else in llm_wiki_memory. action 'list' shows every block that applies to user_id and agent_id; 'append' adds a line; 'replace' swaps an exact passage (it must occur once; empty new deletes it); 'set' writes a block whole; 'get' and 'delete' work on one. A block over its character limit is refused: shorten it first. shared: true is a block for everyone in the project (with agent_id: that agent's own, such as persona); only editors change those, and read-only rules.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          action: { type: "string", enum: ["list", "get", "set", "append", "replace", "delete"], description: "Defaults to list." },
+          label: { type: "string", description: "The block: persona, human, task, rules, or another label (letters, digits, _ and -)." },
+          value: { type: "string", description: "set: the block's whole text." },
+          text: { type: "string", description: "append: the line to add." },
+          old: { type: "string", description: "replace: the exact passage to replace." },
+          new: { type: "string", description: "replace: the new text; empty deletes the passage." },
+          limit: { type: "number", description: "set: the block's character limit (default 2000)." },
+          user_id: { type: "string", description: "Whose block." },
+          agent_id: { type: "string", description: "Which agent's block." },
+          shared: { type: "boolean", description: "A block for everyone in the project rather than this user." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
       name: "llm_wiki_knowledge_graph",
       description: "Evidence-backed knowledge graph of the project's source documents: typed facts (subject, predicate, object, dates) extracted from the original text, each cited to the document and page. action 'search' returns the facts about the people, organisations, places, products or concepts named in query — use it for relationship, who/what/when and multi-hop questions, then read the cited passages with llm_wiki_search_sources for detail. 'status' reports entities, facts and build progress; 'build' extracts the graph from indexed sources in the background.",
       inputSchema: {
@@ -446,6 +468,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 ? await client.updateMemory(scope.id, id, stringArg(args.content, "content"))
                 : await client.deleteMemory(scope.id, id)
         }
+        return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
+      }
+      case "llm_wiki_core_memory": {
+        await assertMcpEnabled()
+        const scope = await resolveProjectScope(args)
+        const action = enumArg(args.action, ["list", "get", "set", "append", "replace", "delete"] as const, "list")
+        if (action !== "list" && !optionalStringArg(args.label)) throw new Error(`${action} needs label`)
+        const result = await client.coreMemory(scope.id, action, {
+          label: optionalStringArg(args.label),
+          value: typeof args.value === "string" ? args.value : undefined,
+          text: optionalStringArg(args.text),
+          old: typeof args.old === "string" ? args.old : undefined,
+          new: typeof args.new === "string" ? args.new : undefined,
+          limit: numberArg(args.limit),
+          userId: optionalStringArg(args.user_id),
+          agentId: optionalStringArg(args.agent_id),
+          shared: boolArg(args.shared, false),
+        })
         return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
       }
       case "llm_wiki_knowledge_graph": {

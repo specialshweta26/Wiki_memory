@@ -1753,6 +1753,16 @@ pub async fn list_memories(project_path: &str, scope: &MemoryScope, limit: i64, 
     Ok(rows.iter().map(row_to_memory).collect())
 }
 
+/// A memory by id in any project or organisation store (for links between
+/// stores, such as a conflict with an organisation memory).
+pub(crate) async fn memory_by_id(client: &Client, id: i64) -> Result<Option<Memory>, String> {
+    let row = client
+        .query_opt(&format!("SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE id = $1"), &[&id])
+        .await
+        .map_err(|err| db("memory get", err))?;
+    Ok(row.as_ref().map(row_to_memory))
+}
+
 pub async fn get_memory(project_path: &str, id: i64) -> Result<Option<Memory>, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
@@ -1836,6 +1846,7 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
     if !user.is_empty() {
         release_shared(&client, &key, user).await?;
     }
+    crate::commands::memory_blocks::forget(&client, &key, scope).await?;
     let mut params: Vec<String> = Vec::new();
     let filter = scope_filter(scope, 2, &mut params);
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];

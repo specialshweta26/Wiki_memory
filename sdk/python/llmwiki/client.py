@@ -516,6 +516,66 @@ class MemoryClient:
             skipped=[x for x in result.get("skipped") or [] if isinstance(x, str)],
         )
 
+    # ── Core memory blocks ──────────────────────────────────────────────
+    # Short named texts always in the agent's prompt (``context`` puts them
+    # first). ``shared=True`` is a block for everyone in the project (with
+    # ``agent_id``: that agent's own, e.g. its persona); editors only.
+
+    def blocks(self, *, user_id: str = "", agent_id: str = "", project_id: str | None = None) -> list[dict[str, Any]]:
+        """Every block that applies to this user and agent."""
+        query = {"userId": user_id, "agentId": agent_id}
+        payload = self._request("GET", self._project_path(project_id, "/memories/blocks"), query=query)
+        return [b for b in payload.get("blocks") or [] if isinstance(b, dict)]
+
+    def block(self, label: str, *, user_id: str = "", agent_id: str = "", shared: bool = False, project_id: str | None = None) -> dict[str, Any]:
+        query = {"userId": user_id, "agentId": agent_id, "shared": "true" if shared else None}
+        return self._request("GET", self._block_path(project_id, label), query=query).get("block") or {}
+
+    def set_block(
+        self,
+        label: str,
+        value: str,
+        *,
+        user_id: str = "",
+        agent_id: str = "",
+        shared: bool = False,
+        description: str | None = None,
+        limit: int | None = None,
+        read_only: bool | None = None,
+        expected_version: int | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Write a block whole. Over its character limit is an error; ``expected_version``
+        refuses the write when someone changed it since you read it."""
+        body: dict[str, Any] = {"value": value, "userId": user_id, "agentId": agent_id, "shared": shared}
+        for key, item in (("description", description), ("limit", limit), ("readOnly", read_only), ("expectedVersion", expected_version)):
+            if item is not None:
+                body[key] = item
+        return self._request("POST", self._block_path(project_id, label), body=body).get("block") or {}
+
+    def append_block(self, label: str, text: str, *, user_id: str = "", agent_id: str = "", shared: bool = False, project_id: str | None = None) -> dict[str, Any]:
+        body = {"text": text, "userId": user_id, "agentId": agent_id, "shared": shared}
+        return self._request("POST", self._block_path(project_id, label) + "/append", body=body).get("block") or {}
+
+    def replace_block(
+        self, label: str, old: str, new: str, *, user_id: str = "", agent_id: str = "", shared: bool = False, project_id: str | None = None
+    ) -> dict[str, Any]:
+        """Swap one exact passage (it must occur once); an empty ``new`` deletes it."""
+        body = {"old": old, "new": new, "userId": user_id, "agentId": agent_id, "shared": shared}
+        return self._request("POST", self._block_path(project_id, label) + "/replace", body=body).get("block") or {}
+
+    def delete_block(self, label: str, *, user_id: str = "", agent_id: str = "", shared: bool = False, project_id: str | None = None) -> bool:
+        query = {"userId": user_id, "agentId": agent_id, "shared": "true" if shared else None}
+        return bool(self._request("DELETE", self._block_path(project_id, label), query=query).get("removed"))
+
+    def block_history(self, label: str, *, user_id: str = "", agent_id: str = "", shared: bool = False, project_id: str | None = None) -> list[dict[str, Any]]:
+        query = {"userId": user_id, "agentId": agent_id, "shared": "true" if shared else None}
+        payload = self._request("GET", self._block_path(project_id, label) + "/history", query=query)
+        return [h for h in payload.get("history") or [] if isinstance(h, dict)]
+
+    def _block_path(self, project_id: str | None, label: str) -> str:
+        return self._project_path(project_id, f"/memories/blocks/{urllib.parse.quote(label, safe='')}")
+
     # ── Organisation and team memory ─────────────────────────────────────
 
     def promote(

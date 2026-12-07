@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS llmwiki_memory_conflicts (
     checked_at  timestamptz NOT NULL DEFAULT now(),
     UNIQUE (project_key, a_id, b_id)
 );
+-- b_key: set when b is in another store (the organisation's, `org:<id>`).
+ALTER TABLE llmwiki_memory_conflicts ADD COLUMN IF NOT EXISTS b_key text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS llmwiki_memory_conflicts_b ON llmwiki_memory_conflicts (b_key, b_id) WHERE b_key <> '';
 "#;
 
 /// Two memories at least this similar are checked for contradiction.
@@ -164,6 +167,16 @@ pub async fn consolidate(
                 report.conflicts_found = found;
             }
             Err(err) => report.errors.push(format!("conflicts: {err}")),
+        }
+        // Then the project's memories, people's and agents' alike, against
+        // the organisation's and its teams' (rules an agent's lessons must not break).
+        let org = crate::commands::memory_org::store_key(&crate::commands::memory_org::org_for_project(&client, project_path).await);
+        match find_org_conflicts(&client, &key, &org, llm, opts.max_conflict_checks).await {
+            Ok((checked, found)) => {
+                report.conflicts_checked += checked;
+                report.conflicts_found += found;
+            }
+            Err(err) => report.errors.push(format!("organisation conflicts: {err}")),
         }
     }
     report.took_ms = started.elapsed().as_millis();
@@ -326,6 +339,59 @@ async fn find_conflicts(client: &Client, key: &str, llm: &LlmConfig, max: usize)
         .join("\n");
     let reply = crate::agent::provider::LlmClient::new(llm.clone())?.generate_text(CONFLICT_SYSTEM, &prompt, &[]).await?;
     let verdicts = parse_conflicts(&reply, rows.len())?;
+    record_verdicts(client, key, "", &rows, &verdicts).await
+}
+
+/// Check unchecked pairs of a recent project memory (anyone's, shared or
+/// private) and a similar organisation or team memory from `org_key`, with
+/// one model call. Returns (checked, conflicts).
+async fn find_org_conflicts(client: &Client, key: &str, org_key: &str, llm: &LlmConfig, max: usize) -> Result<(usize, usize), String> {
+    let rows = org_conflict_candidates(client, key, org_key, max).await?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+    let prompt = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. A: {}\n   B: {}", i + 1, r.get::<_, String>(1), r.get::<_, String>(3)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reply = crate::agent::provider::LlmClient::new(llm.clone())?.generate_text(CONFLICT_SYSTEM, &prompt, &[]).await?;
+    let verdicts = parse_conflicts(&reply, rows.len())?;
+    record_verdicts(client, key, org_key, &rows, &verdicts).await
+}
+
+/// Unchecked (project memory, similar organisation memory) pairs, as rows
+/// of a id, a text, b id, b text, a's visibility, a's user.
+async fn org_conflict_candidates(client: &Client, key: &str, org_key: &str, max: usize) -> Result<Vec<tokio_postgres::Row>, String> {
+    client
+        .query(
+            "SELECT s.id, s.content, o.id, o.content, s.visibility, s.user_id \
+             FROM (SELECT * FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
+                   AND visibility IN ('private', 'shared') AND embedding IS NOT NULL ORDER BY updated_at DESC LIMIT $3) s \
+             CROSS JOIN LATERAL ( \
+                 SELECT o.id, o.content FROM llmwiki_memories o \
+                 WHERE o.project_key = $2 AND o.valid_to IS NULL AND o.status = 'active' AND o.visibility IN ('org', 'team') \
+                 AND o.embedding_model = s.embedding_model AND o.dims = s.dims AND lower(o.content) <> lower(s.content) \
+                 AND 1 - (o.embedding::text::vector <=> s.embedding::text::vector) >= $4 \
+                 ORDER BY o.embedding::text::vector <=> s.embedding::text::vector LIMIT 2) o \
+             WHERE NOT EXISTS (SELECT 1 FROM llmwiki_memory_conflicts c WHERE c.project_key = $1 AND c.a_id = s.id AND c.b_id = o.id) \
+             LIMIT $5",
+            &[&key, &org_key, &RECENT_MEMORIES, &CONFLICT_SIMILARITY, &(max as i64)],
+        )
+        .await
+        .map_err(|err| format!("organisation conflict candidates: {err}"))
+}
+
+/// Store each checked pair (`rows`: a id, a text, b id, b text, a's
+/// visibility, a's user) with its verdict. Returns (checked, conflicts).
+async fn record_verdicts(
+    client: &Client,
+    key: &str,
+    b_key: &str,
+    rows: &[tokio_postgres::Row],
+    verdicts: &std::collections::BTreeMap<usize, String>,
+) -> Result<(usize, usize), String> {
     let mut found = 0;
     for (i, row) in rows.iter().enumerate() {
         let (a, b): (i64, i64) = (row.get(0), row.get(2));
@@ -334,9 +400,9 @@ async fn find_conflicts(client: &Client, key: &str, llm: &LlmConfig, max: usize)
         found += usize::from(reason.is_some());
         client
             .execute(
-                "INSERT INTO llmwiki_memory_conflicts (project_key, a_id, b_id, viewer, conflict, reason) VALUES ($1, $2, $3, $4, $5, $6) \
+                "INSERT INTO llmwiki_memory_conflicts (project_key, a_id, b_id, viewer, conflict, reason, b_key) VALUES ($1, $2, $3, $4, $5, $6, $7) \
                  ON CONFLICT (project_key, a_id, b_id) DO NOTHING",
-                &[&key, &a, &b, &viewer, &reason.is_some(), &reason.cloned().unwrap_or_default()],
+                &[&key, &a, &b, &viewer, &reason.is_some(), &reason.cloned().unwrap_or_default(), &b_key],
             )
             .await
             .map_err(|err| format!("conflict record: {err}"))?;
@@ -374,26 +440,30 @@ pub struct MemoryConflict {
     pub b: memory::Memory,
 }
 
-/// Open conflicts `viewer` may see: between two shared memories, or between
-/// a shared memory and one of the viewer's own. Both must still be current.
-pub async fn list_conflicts(project_path: &str, viewer: &str, limit: i64) -> Result<Vec<MemoryConflict>, String> {
+/// Open conflicts `viewer` may see: between two shared memories, between a
+/// shared memory and one of the viewer's own, and between either and an
+/// organisation memory or a memory of one of `teams`. All must be current.
+pub async fn list_conflicts(project_path: &str, viewer: &str, teams: &[String], limit: i64) -> Result<Vec<MemoryConflict>, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
+    let teams = teams.to_vec();
     let rows = client
         .query(
             "SELECT c.id, c.reason, c.a_id, c.b_id FROM llmwiki_memory_conflicts c \
-             JOIN llmwiki_memories a ON a.id = c.a_id AND a.valid_to IS NULL AND a.status = 'active' \
-             JOIN llmwiki_memories b ON b.id = c.b_id AND b.valid_to IS NULL AND b.status = 'active' \
+             JOIN llmwiki_memories a ON a.id = c.a_id AND a.project_key = $1 AND a.valid_to IS NULL AND a.status = 'active' \
+             JOIN llmwiki_memories b ON b.id = c.b_id AND b.project_key = CASE WHEN c.b_key = '' THEN $1 ELSE c.b_key END \
+                  AND b.valid_to IS NULL AND b.status = 'active' \
              WHERE c.project_key = $1 AND c.conflict AND c.status = 'open' AND (c.viewer = '' OR c.viewer = $2) \
+             AND (b.visibility <> 'team' OR b.team = ANY($4)) \
              ORDER BY c.checked_at DESC LIMIT $3",
-            &[&key, &viewer.trim(), &limit.clamp(1, 500)],
+            &[&key, &viewer.trim(), &limit.clamp(1, 500), &teams],
         )
         .await
         .map_err(|err| format!("conflicts: {err}"))?;
     let mut out = Vec::new();
     for row in &rows {
-        let (a, b) = (memory::get_memory(project_path, row.get(2)).await?, memory::get_memory(project_path, row.get(3)).await?);
+        let (a, b) = (memory::memory_by_id(&client, row.get(2)).await?, memory::memory_by_id(&client, row.get(3)).await?);
         if let (Some(a), Some(b)) = (a, b) {
             out.push(MemoryConflict { id: row.get(0), reason: row.get(1), a, b });
         }
@@ -422,7 +492,10 @@ pub(crate) async fn forget_conflicts(client: &Client, key: &str, ids: &[i64]) ->
     }
     ensure_schema(client).await?;
     client
-        .execute("DELETE FROM llmwiki_memory_conflicts WHERE project_key = $1 AND (a_id = ANY($2) OR b_id = ANY($2))", &[&key, &ids])
+        .execute(
+            "DELETE FROM llmwiki_memory_conflicts WHERE (project_key = $1 AND (a_id = ANY($2) OR b_id = ANY($2))) OR (b_key = $1 AND b_id = ANY($2))",
+            &[&key, &ids],
+        )
         .await
         .map_err(|err| format!("conflict erase: {err}"))?;
     Ok(())
@@ -545,5 +618,77 @@ mod tests {
         assert_eq!(consolidate(&project, None, Some(&embedding), &opts).await.unwrap().share_proposals, 0, "proposed once");
         assert!(last_report(&project).await.unwrap().is_some());
         crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+    }
+
+    /// Run with LLM_WIKI_TEST_PG_URL set: `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn org_conflicts_and_core_memory_against_postgres() {
+        use crate::commands::memory::{add_memory, delete_memory};
+        use crate::commands::memory_org::{self as org, OrgCaller, OrgRead};
+        use crate::commands::source_index::{set_active_config, tests::fake_embedding_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let e = Some(&embedding);
+        let project = std::env::temp_dir().join(format!("llm-wiki-orgconflict-{}", uuid::Uuid::new_v4())).to_string_lossy().to_string();
+        let org_id = format!("test-org-{}", uuid::Uuid::new_v4());
+        let org_key = org::store_key(&org_id);
+        let admin = OrgCaller::new(&org_id, "boss", true);
+        let asha = OrgCaller::new(&org_id, "asha", false);
+        let note = |text: &str, visibility: &str, team: &str| NewMemory { content: text.into(), visibility: Some(visibility.into()), team: team.into(), ..Default::default() };
+
+        // The agent Ada learned a limit from Asha; the organisation and the support team set others.
+        let ada = MemoryScope { user_id: "asha".into(), agent_id: "ada".into(), ..Default::default() };
+        let lesson = add_memory(&project, NewMemory { content: "Support agents may approve refunds up to 500 dollars".into(), scope: ada.clone(), ..Default::default() }, e)
+            .await
+            .unwrap();
+        let rule = org::add(&admin, note("Support agents may approve refunds up to 100 dollars", "org", ""), e).await.unwrap();
+        let team_rule = org::add(&admin, note("Support agents may approve refunds up to 50 dollars", "team", "support"), e).await.unwrap();
+
+        // Candidates pair the lesson with both; the verdicts are recorded as a model would give them.
+        let client = active_client().await.unwrap();
+        let key = project_key(&project);
+        let rows = org_conflict_candidates(&client, &key, &org_key, 10).await.unwrap();
+        let pairs: Vec<(i64, i64)> = rows.iter().map(|r| (r.get(0), r.get(2))).collect();
+        assert!(pairs.contains(&(lesson.id, rule.id)) && pairs.contains(&(lesson.id, team_rule.id)), "{pairs:?}");
+        let verdicts = (1..=rows.len()).map(|i| (i, "The limits differ".to_string())).collect();
+        record_verdicts(&client, &key, &org_key, &rows, &verdicts).await.unwrap();
+        assert!(org_conflict_candidates(&client, &key, &org_key, 10).await.unwrap().is_empty(), "pairs are checked once");
+
+        // Asha sees the org conflict; the team one only once she is in the team; Ravi sees neither (her memory is private).
+        let others = |found: Vec<MemoryConflict>| found.into_iter().map(|c| c.b.id).collect::<Vec<_>>();
+        assert_eq!(others(list_conflicts(&project, "asha", &[], 10).await.unwrap()), vec![rule.id]);
+        let mut both = others(list_conflicts(&project, "asha", &["support".to_string()], 10).await.unwrap());
+        both.sort();
+        let mut want = vec![rule.id, team_rule.id];
+        want.sort();
+        assert_eq!(both, want);
+        assert!(list_conflicts(&project, "ravi", &["support".to_string()], 10).await.unwrap().is_empty(), "a private memory's conflict leaked");
+
+        // /context: core memory first, and the lesson flagged against the organisation's rule.
+        crate::commands::memory_blocks::set(&project, &MemoryScope::default(), "rules", "Escalate refunds you can't approve.", &Default::default(), "boss", true)
+            .await
+            .unwrap();
+        let req = crate::commands::memory_context::ContextRequest {
+            query: "How much can support agents approve for refunds".into(),
+            scope: ada.clone(),
+            include: Some(vec!["blocks".into(), "memories".into()]),
+            org: OrgRead::from_scopes(asha.clone(), None),
+            ..Default::default()
+        };
+        let built = crate::commands::memory_context::build(&project, &req, e, "asha").await.unwrap();
+        assert!(built.context.starts_with("## Core memory: rules (project)\nEscalate refunds"), "{}", built.context);
+        assert!(built.context.contains("up to 500 dollars [contradicts organisation memory: \"Support agents may approve refunds up to 100 dollars\"]"), "{}", built.context);
+        assert!(built.conflicts.iter().any(|c| c.memory_id == lesson.id && c.other_id == rule.id));
+        assert!(!built.conflicts.iter().any(|c| c.other_id == team_rule.id), "a team's conflict shown to a non-member");
+
+        // Deleting the organisation's rule takes its conflict rows along.
+        assert!(delete_memory(&org_key, rule.id).await.unwrap());
+        assert!(list_conflicts(&project, "asha", &["support".to_string()], 10).await.unwrap().iter().all(|c| c.b.id != rule.id));
+
+        crate::commands::memory_blocks::delete(&project, &MemoryScope::default(), "rules", true).await.unwrap();
+        crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+        crate::commands::memory::delete_all(&org_key, &MemoryScope::default()).await.unwrap();
     }
 }

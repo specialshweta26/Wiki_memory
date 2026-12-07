@@ -16,6 +16,8 @@ import type {
   MemoryProfile,
   MemorySearch,
   MemoryScopeName,
+  MemoryBlock,
+  BlockScope,
   PastMessage,
   ScopeInput,
   SearchInput,
@@ -228,6 +230,50 @@ export class MemoryClient {
   }
 
   /** Link memories written before graph links existed to their graph entities. */
+  // ── Core memory blocks ─────────────────────────────────────────────
+
+  /** Every block that applies to this user and agent (`context` puts them first). */
+  async blocks(options: BlockScope = {}): Promise<MemoryBlock[]> {
+    const raw = (await this.request("GET", `${this.blockPath(options)}${orgQuery({ userId: options.userId, agentId: options.agentId })}`)).blocks
+    return Array.isArray(raw) ? (raw.filter(isRecord) as unknown as MemoryBlock[]) : []
+  }
+
+  async block(label: string, options: BlockScope = {}): Promise<MemoryBlock> {
+    return record((await this.request("GET", `${this.blockPath(options, label)}${blockQuery(options)}`)).block, "block") as unknown as MemoryBlock
+  }
+
+  /** Write a block whole; over its limit is an error, and `expectedVersion` refuses a stale write. */
+  async setBlock(
+    label: string,
+    value: string,
+    options: BlockScope & { description?: string; limit?: number; readOnly?: boolean; expectedVersion?: number } = {},
+  ): Promise<MemoryBlock> {
+    const { projectId: _p, ...rest } = options
+    const body: Record<string, unknown> = { value, ...rest }
+    return record((await this.request("POST", this.blockPath(options, label), { body })).block, "block") as unknown as MemoryBlock
+  }
+
+  async appendBlock(label: string, text: string, options: BlockScope = {}): Promise<MemoryBlock> {
+    const { projectId: _p, ...rest } = options
+    return record((await this.request("POST", `${this.blockPath(options, label)}/append`, { body: { text, ...rest } })).block, "block") as unknown as MemoryBlock
+  }
+
+  /** Swap one exact passage (it must occur once); an empty `next` deletes it. */
+  async replaceBlock(label: string, old: string, next: string, options: BlockScope = {}): Promise<MemoryBlock> {
+    const { projectId: _p, ...rest } = options
+    const body = { old, new: next, ...rest }
+    return record((await this.request("POST", `${this.blockPath(options, label)}/replace`, { body })).block, "block") as unknown as MemoryBlock
+  }
+
+  async deleteBlock(label: string, options: BlockScope = {}): Promise<boolean> {
+    return Boolean((await this.request("DELETE", `${this.blockPath(options, label)}${blockQuery(options)}`)).removed)
+  }
+
+  private blockPath(options: BlockScope, label?: string): string {
+    const scope = resolveScope({ projectId: options.projectId }, this.projectId)
+    return projectPath(scope.projectId, `/memories/blocks${label === undefined ? "" : `/${encodeURIComponent(label)}`}`)
+  }
+
   // ── Organisation and team memory ────────────────────────────────────
 
   /** Make a project memory the team's (`visibility: "team"`, `team`) or the
@@ -465,6 +511,10 @@ function normalizeMessages(messages: ChatMessage[] | undefined): ChatMessage[] {
     if (!message.role?.trim() || !message.content?.trim()) throw new Error("each message needs a role and content")
     return { role: message.role.trim(), content: message.content.trim() }
   })
+}
+
+function blockQuery(options: BlockScope): string {
+  return orgQuery({ userId: options.userId, agentId: options.agentId, shared: options.shared ? "true" : undefined })
 }
 
 /** `?key=value&…` from the set options, or "". */

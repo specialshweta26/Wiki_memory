@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from llmwiki import (  # noqa: E402
+    AgentMemory,
     LlmWikiError,
     MemoryClient,
     chat_turn,
@@ -387,6 +388,31 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(script.calls[5].body)["scopes"], ["user", "team"])
         self.assertEqual(client.org_forget_user("ravi"), 3)
         self.assertEqual(script.calls[6].method, "DELETE")
+
+    def test_core_memory_blocks(self):
+        block = {"id": 1, "label": "human", "value": "Asha prefers email.", "version": 2}
+        script = Script(
+            [
+                (200, {"ok": True, "projectId": "p", "block": block}),
+                (200, {"ok": True, "projectId": "p", "block": block}),
+                (409, {"ok": False, "error": "Conflict: block human is at version 2, not 1; read it again"}),
+                (200, {"ok": True, "projectId": "p", "blocks": [block]}),
+            ]
+        )
+        client = MemoryClient(api_key="tok", project_id="p", transport=script)
+        agent = AgentMemory(client, user_id="asha", agent_id="ada", core_memory=True)
+        names = [spec.name for spec in agent.tools()]
+        self.assertIn("core_memory_append", names)
+        self.assertIn("core_memory_replace", names)
+        self.assertIn("Asha prefers email.", agent.call_tool("core_memory_append", {"label": "human", "text": "Asha prefers email."}))
+        self.assertTrue(script.calls[0].url.endswith("/projects/p/memories/blocks/human/append"))
+        self.assertEqual(json.loads(script.calls[0].body), {"text": "Asha prefers email.", "userId": "asha", "agentId": "ada", "shared": False})
+        agent.call_tool("core_memory_replace", {"label": "persona", "old_text": "a", "new_text": "b"})
+        self.assertEqual(json.loads(script.calls[1].body), {"old": "a", "new": "b", "userId": "", "agentId": "ada", "shared": True})
+        with self.assertRaises(LlmWikiError):
+            client.set_block("human", "x", user_id="asha", expected_version=1)
+        self.assertEqual(client.blocks(user_id="asha", agent_id="ada")[0]["label"], "human")
+        self.assertNotIn("core_memory_append", [s.name for s in AgentMemory(client).tools()])
 
     def test_context_one_call(self):
         script = Script(

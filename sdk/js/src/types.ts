@@ -33,6 +33,29 @@ export interface Memory {
   score?: number
 }
 
+/** A core memory block: short text always in the agent's prompt. */
+export interface MemoryBlock {
+  id: number
+  label: string
+  value: string
+  description: string
+  userId: string
+  agentId: string
+  limit: number
+  readOnly: boolean
+  version: number
+  updatedBy: string
+  updatedAt: string
+}
+
+/** Whose block: `shared` means everyone in the project (with agentId: that agent's own); editors only. */
+export interface BlockScope {
+  userId?: string
+  agentId?: string
+  shared?: boolean
+  projectId?: string
+}
+
 /** Memory scopes a read takes from; default all. */
 export type MemoryScopeName = "user" | "project" | "team" | "org"
 
