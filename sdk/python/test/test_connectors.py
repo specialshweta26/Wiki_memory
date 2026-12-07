@@ -164,7 +164,7 @@ class MoreSourcesTest(unittest.TestCase):
             "snowflake://u:p@xy1/DB/PUBLIC?warehouse=WH",
         )
         self.assertEqual(kinds.sql_url({"engine": "bigquery", "project": "proj", "dataset": "sales"}, ctx), "bigquery://proj/sales")
-        self.assertEqual(kinds.sql_url({"engine": "databricks", "host": "adb.net", "http_path": "/sql/1", "token": "t"}, ctx), "databricks://token:t@adb.net?http_path=%2Fsql%2F1")
+        self.assertEqual(kinds.sql_url({"engine": "databricks", "host": "adb.net", "http_path": "/sql/1", "token": "t", "schema": "gold"}, ctx), "databricks://token:t@adb.net?http_path=%2Fsql%2F1&schema=gold")
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(kinds.sql_url({"engine": "duckdb", "file": os.path.join(tmp, "x.duckdb")}, Context(roots=[Path(tmp).resolve()])), f"duckdb:///{Path(tmp).resolve()}/x.duckdb")
 
@@ -200,3 +200,43 @@ class NameGuessTest(unittest.TestCase):
         self.assertIsNone(kinds.guess_name_column(["ord_sts"]), "a status is not a name: use the ID")
         self.assertEqual(kinds.guess_name_column(["code", "title"]), "title")
         self.assertEqual(kinds.guess_name_column(["prd_name", "brnd"]), "prd_name")
+
+
+class WorkerSideLoopTests(unittest.TestCase):
+    def test_check_ins_and_probes_go_on_during_a_long_sync(self):
+        import threading
+        import time
+        from pathlib import Path
+        from unittest import mock
+
+        from llmwiki import connector_worker as worker
+
+        calls: list[str] = []
+        probes = [{"id": "p1", "kind": "nope", "action": "test", "config": {}, "secrets": {}}]
+        lock = threading.Lock()
+
+        def fake_post(server, token, path, body):
+            with lock:
+                calls.append(path)
+                if path.endswith("/probes/claim"):
+                    return {"probe": probes.pop()} if probes else {}
+            return {}
+
+        with mock.patch.object(worker, "_post", fake_post), mock.patch.object(worker, "parent_alive", lambda: True):
+            side = worker.SideLoop("http://x", "t", "w", [], Path("."), hello_every=0.05, probe_poll=0.01)
+            side.start()
+            self.assertTrue(side.checked_in.wait(2))
+            time.sleep(0.4)  # the main thread is "syncing" all this time
+            side.stop()
+            side.join(2)
+        hellos = [c for c in calls if c.endswith("/hello")]
+        self.assertGreaterEqual(len(hellos), 3, "check-ins stopped")
+        self.assertIn("/api/v1/worker/connectors/probes/p1/finish", calls, "a probe waited for the sync")
+
+    def test_databricks_needs_a_schema(self):
+        from llmwiki.connectors import sql_url, Context
+
+        values = {"engine": "databricks", "host": "h", "http_path": "/sql/1.0/warehouses/a", "token": "t", "catalog": "c"}
+        with self.assertRaisesRegex(ValueError, "schema"):
+            sql_url(values, Context(roots=[], state_dir=Path(".")))
+        self.assertIn("schema=gold", sql_url({**values, "schema": "gold"}, Context(roots=[], state_dir=Path("."))))

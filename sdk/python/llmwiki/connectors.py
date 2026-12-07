@@ -385,6 +385,9 @@ def sql_url(values: dict[str, Any], ctx: Context) -> str:
         host = str(values.get("host") or "").strip()
         if not host or not values.get("http_path"):
             raise ValueError("enter the Databricks host and HTTP path")
+        if not str(values.get("schema") or "").strip():
+            # Without one, the driver asks Databricks for a schema named "None".
+            raise ValueError("enter the Databricks schema under Advanced → Schema (for example gold)")
         params = "&".join(f"{k}={_q(values[k])}" for k in ("http_path", "catalog", "schema") if values.get(k))
         return f"databricks://token:{_q(values.get('token'))}@{host}?{params}"
     if engine not in DRIVERS:

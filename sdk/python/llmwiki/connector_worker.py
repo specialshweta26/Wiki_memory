@@ -32,6 +32,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -48,6 +49,8 @@ from llmwiki.connectors import resolve_env, sqlalchemy_url  # noqa: F401 - re-ex
 
 SUMMARY_KEYS = ("added", "updated", "unchanged", "deleted", "unknown", "errors")
 HELLO_EVERY = 30.0
+# How often the side loop asks for the app's quick questions.
+PROBE_POLL = 2.0
 
 
 def allowed_roots(raw: str | None = None) -> list[Path]:
@@ -170,6 +173,62 @@ def friendly_error(exc: BaseException) -> str:
     return first[:600]
 
 
+class SideLoop(threading.Thread):
+    """Check-ins and the app's quick questions, on their own thread.
+
+    A sync can run for many minutes. Done between syncs, check-ins would stop
+    and the app would call the runner offline ("no runner offers …"), and
+    Test connection or Load tables would wait for the sync to end. Here they
+    go on while a sync runs. It also ends the process when the server that
+    started it is gone, even in the middle of a sync.
+    """
+
+    def __init__(self, server: str, token: str, worker_id: str, roots: list[Path], state_root: Path, *, hello_every: float = HELLO_EVERY, probe_poll: float = PROBE_POLL):
+        super().__init__(name="connector-side-loop", daemon=True)
+        self.server, self.token, self.worker_id = server, token, worker_id
+        self.roots, self.state_root = roots, state_root
+        self.hello_every, self.probe_poll = hello_every, probe_poll
+        self.stopping = threading.Event()
+        self.checked_in = threading.Event()
+
+    def stop(self) -> None:
+        self.stopping.set()
+
+    def run(self) -> None:
+        last_hello = 0.0
+        while not self.stopping.is_set():
+            if not parent_alive():
+                print("[connectors] the server stopped; exiting", flush=True)
+                os._exit(0)
+            if time.time() - last_hello > self.hello_every:
+                try:
+                    hello(self.server, self.token, self.worker_id, self.roots)
+                    last_hello = time.time()
+                    self.checked_in.set()
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    print(f"[connectors] check-in failed: {exc}", flush=True)
+            # Answer queued questions back to back, then wait a little.
+            if not self.answer_one():
+                self.stopping.wait(self.probe_poll)
+
+    def answer_one(self) -> bool:
+        """Claim and answer one probe; whether there was one."""
+        try:
+            probe = _post(self.server, self.token, "/api/v1/worker/connectors/probes/claim", {"workerId": self.worker_id}).get("probe")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"[connectors] probe claim failed: {exc}", flush=True)
+            return False
+        if not probe:
+            return False
+        answer = answer_probe(probe, self.roots, self.state_root)
+        print(f"[connectors] probe {probe['kind']}/{probe['action']}: {'ok' if answer['ok'] else answer['error']}", flush=True)
+        try:
+            _post(self.server, self.token, f"/api/v1/worker/connectors/probes/{probe['id']}/finish", answer)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"[connectors] probe reply failed: {exc}", flush=True)
+        return True
+
+
 def parent_alive() -> bool:
     """A runner the server started stops when the server does."""
     parent = os.environ.get("LLM_WIKI_PARENT_PID")
@@ -201,30 +260,11 @@ def main() -> int:
         f"{f' (plugins: {chr(44).join(plugins)})' if plugins else ''}; folders allowed under: {', '.join(map(str, roots)) or '(none)'}",
         flush=True,
     )
-    last_hello = 0.0
+    side = SideLoop(server, token, worker_id, roots, state_root, probe_poll=float(os.environ.get("LLM_WIKI_CONNECTOR_PROBE_POLL", str(PROBE_POLL))))
+    side.start()
+    # Claim connectors only once the server knows this runner and its kinds.
+    side.checked_in.wait(timeout=HELLO_EVERY)
     while True:
-        if not parent_alive():
-            print("[connectors] the server stopped; exiting", flush=True)
-            return 0
-        if time.time() - last_hello > HELLO_EVERY:
-            try:
-                hello(server, token, worker_id, roots)
-                last_hello = time.time()
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                print(f"[connectors] check-in failed: {exc}", flush=True)
-        try:
-            probe = _post(server, token, "/api/v1/worker/connectors/probes/claim", {"workerId": worker_id}).get("probe")
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            probe = None
-            print(f"[connectors] probe claim failed: {exc}", flush=True)
-        if probe:
-            answer = answer_probe(probe, roots, state_root)
-            print(f"[connectors] probe {probe['kind']}/{probe['action']}: {'ok' if answer['ok'] else answer['error']}", flush=True)
-            try:
-                _post(server, token, f"/api/v1/worker/connectors/probes/{probe['id']}/finish", answer)
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                print(f"[connectors] probe reply failed: {exc}", flush=True)
-            continue
         try:
             claimed = _post(server, token, "/api/v1/worker/connectors/claim", {"workerId": worker_id})
         except (urllib.error.URLError, OSError, ValueError) as exc:
