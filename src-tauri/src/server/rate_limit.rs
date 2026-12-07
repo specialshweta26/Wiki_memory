@@ -10,9 +10,15 @@
 //! - **Not limited:** the ingest and connector workers (they authenticate
 //!   with the worker secret and pace themselves), the health check, and the
 //!   web app's static files.
-//! - **Per instance.** Each instance counts on its own, so behind a load
-//!   balancer a caller gets up to N times the limit across N instances. A
-//!   shared counter (Redis) can replace the map when that matters.
+//! - **Shared by every instance.** The bucket lives in Postgres (unlogged
+//!   table `llmwiki_rate_buckets`, one row per caller, updated in one
+//!   statement), so behind a load balancer a caller gets the limit once, not
+//!   once per instance. Each instance also keeps its own bucket and checks it
+//!   first: a caller over the limit on this instance alone is over it
+//!   overall, and is turned away without a database round trip.
+//! - **Fails open.** If the shared check can't finish within
+//!   `SHARED_WAIT` (database down or busy), the instance's own bucket
+//!   decides.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -50,11 +56,12 @@ const SWEEP_EVERY: usize = 10_000;
 pub(crate) struct Limiter {
     limits: Limits,
     buckets: Mutex<(HashMap<u64, Bucket>, usize)>,
+    shared_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Limiter {
     pub(crate) fn new(limits: Limits) -> Self {
-        Self { limits, buckets: Mutex::new((HashMap::new(), 0)) }
+        Self { limits, buckets: Mutex::new((HashMap::new(), 0)), shared_calls: Default::default() }
     }
 
     /// `Ok` to go ahead, or `Err(seconds)` to wait before the next request.
@@ -76,6 +83,69 @@ impl Limiter {
         } else {
             Err(((1.0 - bucket.tokens) / per_second).ceil().max(1.0) as u64)
         }
+    }
+}
+
+/// How long a request waits for the shared check before its instance's own
+/// bucket decides alone.
+const SHARED_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+const SHARED_SCHEMA: &str = "CREATE UNLOGGED TABLE IF NOT EXISTS llmwiki_rate_buckets (
+    caller bigint PRIMARY KEY,
+    tokens double precision NOT NULL,
+    at timestamptz NOT NULL,
+    allowed boolean NOT NULL DEFAULT true
+)";
+
+/// Refill by the time since the last request, then take one token if there
+/// is one: one statement, so instances racing on a caller's row queue on its
+/// row lock and each sees the other's take.
+const SHARED_TAKE: &str = "INSERT INTO llmwiki_rate_buckets AS b (caller, tokens, at, allowed) VALUES ($1::bigint, $2::float8 - 1, now(), true) \
+     ON CONFLICT (caller) DO UPDATE SET \
+       allowed = LEAST($2::float8, b.tokens + GREATEST(0, EXTRACT(EPOCH FROM now() - b.at)::float8) * $3::float8) >= 1, \
+       tokens = LEAST($2::float8, b.tokens + GREATEST(0, EXTRACT(EPOCH FROM now() - b.at)::float8) * $3::float8) \
+         - CASE WHEN LEAST($2::float8, b.tokens + GREATEST(0, EXTRACT(EPOCH FROM now() - b.at)::float8) * $3::float8) >= 1 THEN 1 ELSE 0 END, \
+       at = GREATEST(b.at, now()) \
+     RETURNING allowed, tokens";
+
+/// The shared bucket's answer for `caller`: `Ok` to go ahead or `Err(seconds)`.
+pub(crate) async fn shared_check(client: &tokio_postgres::Client, caller: u64, limits: Limits) -> Result<Result<(), u64>, tokio_postgres::Error> {
+    crate::commands::source_index::ensure_once(client, "rate_limit", SHARED_SCHEMA).await?;
+    let row = client.query_one(SHARED_TAKE, &[&(caller as i64), &limits.burst, &limits.per_second]).await?;
+    let (allowed, tokens): (bool, f64) = (row.get(0), row.get(1));
+    Ok(if allowed { Ok(()) } else { Err(((1.0 - tokens) / limits.per_second).ceil().max(1.0) as u64) })
+}
+
+/// Callers idle this long are dropped from the shared table, by whichever
+/// instance happens to sweep.
+async fn sweep_shared(client: &tokio_postgres::Client) {
+    let sql = format!("DELETE FROM llmwiki_rate_buckets WHERE at < now() - interval '{} seconds'", IDLE_SECONDS as i64);
+    if let Err(err) = client.execute(sql.as_str(), &[]).await {
+        eprintln!("[rate] sweeping idle callers failed: {err}");
+    }
+}
+
+/// The check every limited request goes through: this instance's bucket,
+/// then the shared one in Postgres (when it answers in time).
+pub(crate) async fn check(limiter: &Limiter, caller: u64) -> Result<(), u64> {
+    limiter.check(caller, Instant::now())?;
+    let shared = async {
+        let client = crate::commands::source_index::side_client(SHARED_WAIT).await?;
+        let answer = shared_check(&client, caller, limiter.limits).await;
+        if limiter.shared_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SWEEP_EVERY == SWEEP_EVERY - 1 {
+            sweep_shared(&client).await;
+        }
+        match answer {
+            Ok(answer) => Some(answer),
+            Err(err) => {
+                eprintln!("[rate] shared limit unavailable, using this instance's: {err}");
+                None
+            }
+        }
+    };
+    match tokio::time::timeout(SHARED_WAIT, shared).await {
+        Ok(Some(answer)) => answer,
+        _ => Ok(()),
     }
 }
 
@@ -141,5 +211,34 @@ mod tests {
         assert!(!applies("/api/v1/agent/x", &h(&[("x-llm-wiki-worker", "t")])));
         assert!(!applies("/api/v1/health", &[]));
         assert!(!applies("/assets/app.js", &[]));
+    }
+
+    /// Two instances share one bucket per caller: what one spends, the
+    /// other can't spend again. Needs LLM_WIKI_TEST_PG_URL.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn instances_share_the_limit_through_postgres() {
+        use crate::commands::source_index::{active_client, set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let limits = Limits { per_second: 0.01, burst: 4.0 };
+        let caller: u64 = rand_caller();
+        let (a, b) = (Limiter::new(limits), Limiter::new(limits));
+        for i in 0..4 {
+            let instance = if i % 2 == 0 { &a } else { &b };
+            assert!(check(instance, caller).await.is_ok(), "request {i} is within the burst");
+        }
+        // Each instance alone has spent only 2 of 4; together they've spent all.
+        let wait = check(&a, caller).await.expect_err("the shared bucket is empty");
+        assert!(wait >= 1);
+        assert!(check(&b, caller).await.is_err(), "the other instance agrees");
+        assert!(check(&b, caller ^ 1).await.is_ok(), "another caller has its own bucket");
+        let client = active_client().await.unwrap();
+        client.execute("DELETE FROM llmwiki_rate_buckets WHERE caller = ANY($1)", &[&vec![caller as i64, (caller ^ 1) as i64]]).await.unwrap();
+    }
+
+    fn rand_caller() -> u64 {
+        let id = uuid::Uuid::new_v4();
+        u64::from_le_bytes(id.as_bytes()[..8].try_into().unwrap())
     }
 }

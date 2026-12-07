@@ -158,7 +158,7 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
 
     // Per-caller limit, before sign-in and before taking a handler.
     if let Some(limiter) = super::rate_limit::global().filter(|_| super::rate_limit::applies(&parts.path, &parts.headers)) {
-        if let Err(wait) = limiter.check(super::rate_limit::caller(&parts.headers), std::time::Instant::now()) {
+        if let Err(wait) = super::rate_limit::check(limiter, super::rate_limit::caller(&parts.headers)).await {
             let mut response = convert(error(429, "Too many requests; slow down")).await;
             if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
                 response.headers_mut().insert("retry-after", value);

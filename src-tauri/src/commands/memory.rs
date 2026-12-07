@@ -1434,7 +1434,10 @@ async fn search_filtered(
         }
     }
     if opts.keyword || vector.is_none() {
-        if let Some(tsquery) = crate::commands::source_index::build_tsquery(query) {
+        let tsquery = crate::commands::source_index::selective_tsquery(client, "llmwiki_memories", &base, &key, &params, query, vector.is_none())
+            .await
+            .map_err(|err| db("memory keyword terms", err))?;
+        if let Some(tsquery) = tsquery {
             let n = params.len();
             let sql = format!(
                 "SELECT id FROM llmwiki_memories, to_tsquery('simple', ${}) q WHERE {base} AND tsv @@ q \
@@ -1520,10 +1523,16 @@ async fn search_filtered(
     out.extend(hopped.into_iter().take(extra));
     if opts.touch && !out.is_empty() {
         let used: Vec<i64> = out.iter().map(|m| m.id).collect();
-        // Recency only; a failed stamp must not fail the search.
+        // Recency only; a failed stamp must not fail the search. Rows another
+        // search is stamping right now are skipped, not waited for: under load
+        // the same popular memories come back from many searches at once, and
+        // queueing on their row locks capped reads at the speed of one row.
+        // (Their stamp is a moment old, so recency barely changes; the count
+        // can run a little low.)
         if let Err(err) = client
             .execute(
-                "UPDATE llmwiki_memories SET last_accessed_at = now(), access_count = access_count + 1 WHERE id = ANY($1)",
+                "UPDATE llmwiki_memories m SET last_accessed_at = now(), access_count = m.access_count + 1 \
+                 FROM (SELECT id FROM llmwiki_memories WHERE id = ANY($1) FOR UPDATE SKIP LOCKED) s WHERE m.id = s.id",
                 &[&used],
             )
             .await

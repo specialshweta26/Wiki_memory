@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 
 use crate::commands::memory::{scope_filter, ChatMessage, MemoryScope};
 use crate::commands::search::SearchEmbeddingConfig;
-use crate::commands::source_index::{active_client, build_tsquery, embed_texts, embedding_usable, md5_hex, project_key, vector_literal};
+use crate::commands::source_index::{active_client, embed_texts, embedding_usable, md5_hex, project_key, vector_literal};
 
 const SCHEMA_SQL: &str = r#"
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -187,6 +187,7 @@ pub async fn search(
     }
     let base = format!("project_key = $1{filter}");
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut vector_ran = false;
     if let Some(cfg) = embedding.filter(|cfg| embedding_usable(cfg)) {
         if let Ok(Some(vector)) = crate::commands::search::resolve_query_embedding(query, None, Some(cfg.clone())).await {
             let model = cfg.model.trim().to_string();
@@ -204,12 +205,16 @@ pub async fn search(
             refs.push(&model);
             refs.push(&literal);
             let rows = client.query(sql.as_str(), &refs).await.map_err(|err| format!("conversation vector search failed: {err}"))?;
+            vector_ran = true;
             for (rank, row) in rows.iter().enumerate() {
                 *fused.entry(row.get(0)).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
             }
         }
     }
-    if let Some(tsquery) = build_tsquery(query) {
+    let tsquery = crate::commands::source_index::selective_tsquery(&client, "llmwiki_conversation_messages", &base, &key, &params, query, !vector_ran)
+        .await
+        .map_err(|err| format!("conversation keyword terms failed: {err}"))?;
+    if let Some(tsquery) = tsquery {
         let n = params.len();
         let sql = format!(
             "SELECT id FROM llmwiki_conversation_messages, to_tsquery('simple', ${}) q WHERE {base} AND tsv @@ q \

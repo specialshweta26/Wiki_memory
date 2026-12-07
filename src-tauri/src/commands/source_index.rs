@@ -422,15 +422,32 @@ fn lock_pool_size() -> usize {
 
 fn lock_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
     static POOL: OnceLock<std::sync::Mutex<Option<PoolEntry>>> = OnceLock::new();
-    let mut cell = POOL.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    named_pool(&POOL, url, lock_pool_size())
+}
+
+/// One pool per URL in `cell`, made on first use and remade if the URL changes.
+fn named_pool(cell: &'static OnceLock<std::sync::Mutex<Option<PoolEntry>>>, url: &str, size: usize) -> Result<deadpool_postgres::Pool, String> {
+    let mut cell = cell.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
     match cell.as_ref() {
         Some(entry) if entry.url == url => Ok(entry.pool.clone()),
         _ => {
-            let pool = make_pool(url, lock_pool_size())?;
+            let pool = make_pool(url, size)?;
             *cell = Some(PoolEntry { url: url.to_string(), pool: pool.clone() });
             Ok(pool)
         }
     }
+}
+
+/// A connection from a small pool of its own (`LLM_WIKI_DB_SIDE_POOL`,
+/// default 4) for quick bookkeeping done on every request, such as the
+/// shared request limit: it never waits behind requests holding the main
+/// pool. `None` without Postgres or when no connection comes within `wait`.
+pub(crate) async fn side_client(wait: Duration) -> Option<deadpool_postgres::Object> {
+    static POOL: OnceLock<std::sync::Mutex<Option<PoolEntry>>> = OnceLock::new();
+    let url = active_config()?.url()?.to_string();
+    let size = std::env::var("LLM_WIKI_DB_SIDE_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 100);
+    let pool = named_pool(&POOL, &url, size).ok()?;
+    pool.timeout_get(&deadpool_postgres::Timeouts { wait: Some(wait), create: Some(wait.max(CONNECT_TIMEOUT)), recycle: Some(wait) }).await.ok()
 }
 
 /// Take `key`'s write lock (see `ProjectWriteLock`). Without Postgres, or if
@@ -2128,6 +2145,12 @@ struct Span {
 /// words of four or more characters use prefix matching on their stem, so
 /// "edicts" also matches "edict" and "ownership" matches "owner…".
 pub(crate) fn build_tsquery(query: &str) -> Option<String> {
+    let parts = tsquery_terms(query);
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+/// The OR-ed parts of [`build_tsquery`], each a valid tsquery on its own.
+pub(crate) fn tsquery_terms(query: &str) -> Vec<String> {
     let mut parts = BTreeSet::new();
     for term in source_query_term_list(&query.to_lowercase()) {
         let clean: String = term.literal.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -2148,7 +2171,98 @@ pub(crate) fn build_tsquery(query: &str) -> Option<String> {
             parts.insert(clean);
         }
     }
-    (!parts.is_empty()).then(|| parts.into_iter().collect::<Vec<_>>().join(" | "))
+    parts.into_iter().collect()
+}
+
+/// A word matching more rows than this, in the rows being searched, is left
+/// out of a keyword search: it says little about which rows fit (in memory,
+/// "user" is in most of them), and an OR with it makes Postgres read and rank
+/// most of the table on every search.
+pub(crate) const KEYWORD_COMMON_ROWS: i64 = 2000;
+
+/// How long a word's row count is reused: how common a word is changes slowly.
+const KEYWORD_COUNT_TTL: Duration = Duration::from_secs(300);
+
+/// Word row counts per (table, filter, parameters, word), kept by this
+/// process. Counting a common word up to the cap reads that many rows, which
+/// on every search cost more than the search itself.
+fn keyword_counts() -> &'static std::sync::Mutex<HashMap<[u8; 32], (std::time::Instant, i64)>> {
+    static COUNTS: OnceLock<std::sync::Mutex<HashMap<[u8; 32], (std::time::Instant, i64)>>> = OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+
+/// [`build_tsquery`] without the words that match more than
+/// [`KEYWORD_COMMON_ROWS`] rows of `table` under `filter` (counted with a
+/// stop at the cap, through the full-text index, and remembered for a few
+/// minutes). The filter's parameters are `key` ($1) then `params` ($2..).
+/// When every word is that common, `None`, unless `keep_all` (there is no
+/// other signal, as without embeddings): then the whole query, slow or not.
+pub(crate) async fn selective_tsquery(
+    client: &tokio_postgres::Client,
+    table: &str,
+    filter: &str,
+    key: &str,
+    params: &[String],
+    query: &str,
+    keep_all: bool,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let terms = tsquery_terms(query);
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let slot = |term: &str| -> [u8; 32] {
+        let mut h = Sha256::new();
+        for part in [table, filter, key].into_iter().chain(params.iter().map(String::as_str)).chain([term]) {
+            h.update(part.as_bytes());
+            h.update([0x1f]);
+        }
+        h.finalize().into()
+    };
+    let now = std::time::Instant::now();
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    {
+        let cache = keyword_counts().lock().unwrap_or_else(|e| e.into_inner());
+        for term in &terms {
+            if let Some((at, n)) = cache.get(&slot(term)) {
+                if now.duration_since(*at) < KEYWORD_COUNT_TTL {
+                    counts.insert(term.clone(), *n);
+                }
+            }
+        }
+    }
+    let missing: Vec<String> = terms.iter().filter(|t| !counts.contains_key(*t)).cloned().collect();
+    if !missing.is_empty() {
+        let sql = format!(
+            "SELECT t, (SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {filter} AND tsv @@ to_tsquery('simple', t) LIMIT {}) x) \
+             FROM unnest(${}::text[]) t",
+            KEYWORD_COMMON_ROWS + 1,
+            params.len() + 2
+        );
+        let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+        for p in params {
+            refs.push(p);
+        }
+        refs.push(&missing);
+        let rows = client.query(sql.as_str(), &refs).await?;
+        let mut cache = keyword_counts().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 200_000 {
+            cache.retain(|_, (at, _)| now.duration_since(*at) < KEYWORD_COUNT_TTL);
+            if cache.len() > 200_000 {
+                cache.clear();
+            }
+        }
+        for row in &rows {
+            let (term, n): (String, i64) = (row.get(0), row.get(1));
+            cache.insert(slot(&term), (now, n));
+            counts.insert(term, n);
+        }
+    }
+    let kept: Vec<&String> = terms.iter().filter(|t| counts.get(*t).is_some_and(|n| *n <= KEYWORD_COMMON_ROWS)).collect();
+    Ok(match (kept.is_empty(), keep_all) {
+        (false, _) => Some(kept.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" | ")),
+        (true, true) => Some(terms.join(" | ")),
+        (true, false) => None,
+    })
 }
 
 /// Prefix length for full-text prefix matching: short words match exactly,

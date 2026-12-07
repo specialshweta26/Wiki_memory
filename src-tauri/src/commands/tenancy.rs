@@ -393,10 +393,13 @@ pub async fn authenticate(key: &str) -> Result<Option<Identity>, String> {
     ensure_schema(&client).await?;
     let Some(row) = client
         .query_opt(
-            "UPDATE llmwiki_api_keys k SET last_used_at = now() FROM llmwiki_users u, llmwiki_orgs o \
-             WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.id = k.user_id AND o.id = u.org_id \
-             AND u.disabled_at IS NULL \
-             RETURNING u.id, u.org_id, u.email, u.name, u.role, o.name",
+            // `last_used_at` is refreshed at most once a minute: stamping it
+            // on every request made all of a key's requests queue on its row.
+            "WITH touch AS (UPDATE llmwiki_api_keys SET last_used_at = now() WHERE key_hash = $1 AND revoked_at IS NULL \
+               AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')) \
+             SELECT u.id, u.org_id, u.email, u.name, u.role, o.name FROM llmwiki_api_keys k \
+             JOIN llmwiki_users u ON u.id = k.user_id JOIN llmwiki_orgs o ON o.id = u.org_id \
+             WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.disabled_at IS NULL",
             &[&hash_key(key)],
         )
         .await

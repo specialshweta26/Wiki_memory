@@ -591,6 +591,83 @@ Extraction no longer appends ", mentioned on <date>". When a date isn't certain,
 
 Raw results: `memory-benchmarks/results/eq_wiki_short`, `memory-benchmarks/results/lme8/on`; logs `mem_wiki/eq_wiki_short.log`, `mem_wiki/lme8-on.log`.
 
+## 8. Serving many users at once (2026-12-07)
+
+All numbers are from this laptop: 10 cores, with Postgres 16 and pgvector 0.8.7
+in Docker. The project is the LoCoMo bench, with 88,000 memories and 137,000
+conversation messages. Search is called through the HTTP API with a tenant key.
+
+### 8.1 What was built
+
+| Commit | Change |
+|---|---|
+| 87986be | Memory and conversation vector search use partial HNSW indexes (one per embedding size). Added a per-caller request limit (token bucket, 429 with Retry-After). |
+| ae42424 | Question embeddings are shared through Postgres (`llmwiki_query_embeddings`). Per-project write locks are Postgres advisory locks (`project_write_lock`). Graph build progress is kept in Postgres. Nothing needs Redis. |
+| this step | Keyword search leaves out words that match more than 2,000 of the rows searched, with row counts cached for 5 minutes. Memory access stamps skip rows locked by another search. An API key's `last_used_at` is written at most once a minute. The request limit is shared by all instances through Postgres (unlogged `llmwiki_rate_buckets`, one statement per request, falling back to the instance's own bucket after 250 ms). |
+
+### 8.2 Two servers on one Postgres
+
+Two extra servers ran beside the live one on :8080, each with 24 handlers and
+a pool of 24 connections. The test searched memories for 15 s at each level of
+concurrent users, with no request limit.
+
+| Build | Users | Requests/s | p50 | p95 |
+|---|---:|---:|---:|---:|
+| ae42424, 1 server | 8 | 4.3 | 1,550 ms | 3,167 ms |
+| ae42424, 1 server | 48 | 4.2 | 9,853 ms | 13,302 ms |
+| ae42424, 2 servers | 48 | 4.3 | 9,346 ms | 15,143 ms |
+| this step, 1 server | 8 | 163 | 47 ms | 70 ms |
+| this step, 1 server | 48 | 156 | 300 ms | 391 ms |
+| this step, 2 servers | 48 | 142 | 338 ms | 569 ms |
+
+There were no errors at any level.
+
+- **What capped ae42424.** The keyword half of search ORs every word, and
+  "user" is in 65,000 of the 88,000 memories. Each search therefore ranked
+  about 74% of the table, which kept Postgres at 970% CPU.
+- **What caps it now.** Postgres still saturates the laptop's CPU, so a second
+  application server adds nothing here. The app servers use about 35% of a
+  core each. Beyond about 150 searches a second, the next step is Postgres
+  capacity, such as a larger instance or read replicas for search, rather
+  than more app servers.
+- **Shared question embeddings.** A question first asked on one server took a
+  median of 422 ms there. The same question on the other server took 22 ms,
+  read from Postgres. A new question on that server took 424 ms.
+- **Writes.** 40 writers added 200 memories into one project through both
+  servers in 2.9 s (68 per second, p95 727 ms). There were no errors, and no
+  advisory locks were left afterwards.
+- **Shared request limit.** 160 requests were sent at once across both
+  servers, at the default 20/s with a burst of 60. 65 succeeded in total
+  (37 + 28), compared with up to 60 on each server before this change.
+
+### 8.3 Did dropping common words change results?
+
+150 sampled LoCoMo questions were sent to the old build and the new build, and
+the test checked whether the answer's words appear in the top 20 results.
+
+| Search | Answer in top 20, old → new | Top-20 overlap | p50, old → new |
+|---|---|---:|---|
+| Scoped to the conversation (as the benchmark) | 84 → 86 | 88% | 416 → 51 ms |
+| Whole project | 99 → 98 | 91% | 198 → 89 ms |
+
+Some of the remaining difference is expected even without a code change:
+every search updates the recency stamp, and recency feeds into ranking.
+
+### 8.4 Open
+
+- **Near-duplicate rule.** A statement written at 0.92 cosine similarity or
+  more to an existing memory is treated as a repeat of it. The new text is
+  dropped, and the API reports UPDATE. Template sentences that differ only in
+  a name or number cross this line: in the load test, 189 of 200 distinct
+  facts were folded together. The rule should also compare names and
+  numbers, not only the vector.
+- **Connections.** Each instance can open its main, lock and side pools
+  (32 + 16 + 4 by default). With Postgres `max_connections` at 100, more than
+  one full-size instance needs smaller pools or PgBouncer in transaction mode.
+- **Other keyword searches.** Source-chunk and graph keyword search still OR
+  every word. They should get the same common-word rule if they show up
+  under load.
+
 ## Sources
 
 - Mem0 paper, arXiv 2504.19413; Mem0 OSS v2→v3 migration (graph memory removed from OSS): docs.mem0.ai/migration/oss-v2-to-v3
