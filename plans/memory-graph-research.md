@@ -495,6 +495,42 @@ This is a fresh ingest on `bin/llm-wiki-server-dates` with the same settings as 
 
 Raw results: `memory-benchmarks/results/eq_wiki_dates`; log `mem_wiki/eq_wiki_dates.log`.
 
+### 7.5 Shorter memory text, without the "mentioned on" suffix (2026-12-07)
+
+Extraction no longer appends ", mentioned on <date>". When a date isn't certain, the text now says nothing about it, because the day it was said is already stored as `observedAt`. Both benchmarks were rerun on `bin/llm-wiki-server-short`, with fresh ingests and the same settings as before.
+
+**LoCoMo** (gpt-4o-mini, top 100, 8k-character budget, chunk size 2):
+
+| Category | Before (eq_wiki_2) | Date fix (eq_wiki_dates) | Shorter text (eq_wiki_short) |
+|---|---|---|---|
+| single-hop (841) | 94.3% | 92.7% | 93.7% |
+| multi-hop (282) | 91.5% | 91.5% | 91.1% |
+| temporal (321) | 87.9% | 88.2% | 87.2% |
+| open-domain (96) | 76.0% | 80.2% | 77.1% |
+| **Overall (1540)** | **91.3%** | **90.8%** | **90.8%** |
+
+- **The suffix is gone.** 0% of retrieved memories carry it, down from 51%. The mean retrieved item is 180 characters, against 184 before the date fix and 192 with the suffix.
+- **Single-hop recovered 8 of the 13 lost questions.** Overall is 7 questions (−0.5 pt) under the 91.3% baseline. At n=1540 that is within run-to-run churn: one standard error is about 0.7 pt, and §7.4 saw 58 losses and 50 wins between two ingests.
+- **Temporal is 2 questions lower than the date-fix run** and 2 under the baseline. That is churn, not a pattern.
+
+**LongMemEval** (8 per type, gpt-5 answerer and judge, `assistant: true`):
+
+| Type | Date fix (lme7 on) | Shorter text (lme8 on) |
+|---|---|---|
+| knowledge-update | 7/8 | 8/8 |
+| multi-session | 7/8 | 7/8 |
+| single-session-assistant | 8/8 | 8/8 |
+| single-session-preference | 8/8 | 7/8 |
+| single-session-user | 8/8 | 8/8 |
+| temporal-reasoning | 7/8 | 7/8 |
+| **Overall** | **45/48** | **45/48** |
+
+- **The date fix's gain holds** without the suffix: still 45/48, and temporal reasoning is unchanged.
+- **Decision:** keep the shorter text. It costs nothing on LongMemEval, and on LoCoMo it is no worse than the suffix while keeping memories short.
+- **Caveat:** the server's OpenAI embedding calls failed 14 times during these runs ("error sending request"). Most were search-query embeddings. Two stored memories were left without a vector. Commit `1d9d6a0` adds retries, a shared HTTP client, and a re-embed step in consolidation. The runs used the build from before that fix.
+
+Raw results: `memory-benchmarks/results/eq_wiki_short`, `memory-benchmarks/results/lme8/on`; logs `mem_wiki/eq_wiki_short.log`, `mem_wiki/lme8-on.log`.
+
 ## Sources
 
 - Mem0 paper, arXiv 2504.19413; Mem0 OSS v2→v3 migration (graph memory removed from OSS): docs.mem0.ai/migration/oss-v2-to-v3
