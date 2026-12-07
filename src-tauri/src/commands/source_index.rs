@@ -1198,34 +1198,42 @@ pub(crate) fn change_summary<'a>(
 }
 
 pub async fn remove_source(project_path: &str, source_path: &str) -> Result<(), String> {
-    let rel = source_rel_for(project_path, source_path)?;
+    remove_sources(project_path, &[source_path.to_string()]).await
+}
+
+/// `remove_source` for many sources in four statements.
+pub async fn remove_sources(project_path: &str, source_paths: &[String]) -> Result<(), String> {
+    if source_paths.is_empty() {
+        return Ok(());
+    }
+    let rel = source_paths.iter().map(|p| source_rel_for(project_path, p)).collect::<Result<Vec<_>, _>>()?;
     let key = project_key(project_path);
     let client = active_client().await?;
     let _guard = write_lock_for(&key).lock_owned().await;
     client
         .execute(
-            "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = $2",
+            "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = ANY($2)",
             &[&key, &rel],
         )
         .await
         .map_err(|err| format!("remove chunks failed: {err}"))?;
     client
         .execute(
-            "DELETE FROM llmwiki_source_chunks_history WHERE project_key = $1 AND source_path = $2",
+            "DELETE FROM llmwiki_source_chunks_history WHERE project_key = $1 AND source_path = ANY($2)",
             &[&key, &rel],
         )
         .await
         .map_err(|err| format!("remove history failed: {err}"))?;
     client
         .execute(
-            "DELETE FROM llmwiki_source_revisions WHERE project_key = $1 AND source_path = $2",
+            "DELETE FROM llmwiki_source_revisions WHERE project_key = $1 AND source_path = ANY($2)",
             &[&key, &rel],
         )
         .await
         .map_err(|err| format!("remove revisions failed: {err}"))?;
     client
         .execute(
-            "DELETE FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = $2",
+            "DELETE FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = ANY($2)",
             &[&key, &rel],
         )
         .await

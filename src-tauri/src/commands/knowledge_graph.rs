@@ -829,16 +829,24 @@ pub async fn build_source_graph(
 /// Remove a source's evidence, extraction markers, and facts/entities that
 /// nothing else supports (forced rebuilds and source deletion).
 async fn clear_source_graph(client: &Client, key: &str, rel: &str) -> Result<(), String> {
+    clear_sources_graph(client, key, &[rel.to_string()]).await
+}
+
+async fn clear_sources_graph(client: &Client, key: &str, rels: &[String]) -> Result<(), String> {
     let db = |err: tokio_postgres::Error| db_error("graph clear failed", err);
     let _guard = write_lock_for(&key).lock_owned().await;
-    client
-        .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+    let removed = client
+        .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = ANY($2)", &[&key, &rels])
         .await
         .map_err(db)?;
     client
-        .execute("DELETE FROM llmwiki_kg_chunks_done WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .execute("DELETE FROM llmwiki_kg_chunks_done WHERE project_key = $1 AND source_path = ANY($2)", &[&key, &rels])
         .await
         .map_err(db)?;
+    // The orphan sweeps scan the project's graph; nothing removed, nothing orphaned.
+    if removed == 0 {
+        return Ok(());
+    }
     client
         .execute(
             "DELETE FROM llmwiki_kg_facts f WHERE f.project_key = $1 AND NOT EXISTS (SELECT 1 FROM llmwiki_kg_evidence e WHERE e.fact_id = f.id)",
@@ -1557,13 +1565,23 @@ pub async fn store_record_graph(project_path: &str, source_path: &str, record: &
 /// Remove a deleted source's evidence, and any facts and entities it alone
 /// supported.
 pub async fn remove_source_graph(project_path: &str, source_path: &str) -> Result<(), String> {
-    let rel = source_rel_for(project_path, source_path)?;
+    remove_sources_graph(project_path, &[source_path.to_string()]).await
+}
+
+/// `remove_source_graph` for many sources at once: one sweep for orphaned
+/// facts and entities instead of one per source (each sweep scans the
+/// project's graph, so removing thousands of rows one by one took hours).
+pub async fn remove_sources_graph(project_path: &str, source_paths: &[String]) -> Result<(), String> {
+    if source_paths.is_empty() {
+        return Ok(());
+    }
+    let rels = source_paths.iter().map(|p| source_rel_for(project_path, p)).collect::<Result<Vec<_>, _>>()?;
     let key = project_key(project_path);
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    clear_source_graph(&client, &key, &rel).await?;
+    clear_sources_graph(&client, &key, &rels).await?;
     client
-        .execute("DELETE FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = $2", &[&key, &rel])
+        .execute("DELETE FROM llmwiki_kg_sources WHERE project_key = $1 AND source_path = ANY($2)", &[&key, &rels])
         .await
         .map_err(|err| format!("graph source delete failed: {err}"))?;
     Ok(())

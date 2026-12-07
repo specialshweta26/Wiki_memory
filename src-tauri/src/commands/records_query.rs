@@ -55,12 +55,19 @@ pub async fn store_rows(project_path: &str, connector: &str, table: &str, rows: 
 
 /// A row deleted upstream.
 pub async fn forget_row(project_path: &str, connector: &str, table: &str, id: &str) -> Result<(), String> {
+    forget_rows(project_path, connector, table, &[id.to_string()]).await
+}
+
+pub async fn forget_rows(project_path: &str, connector: &str, table: &str, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let client = active_client().await?;
     ensure_once(&client, "records_query", SCHEMA_SQL).await.map_err(|e| format!("records schema: {e}"))?;
     client
         .execute(
-            "DELETE FROM llmwiki_record_rows WHERE project_key = $1 AND connector = $2 AND table_name = $3 AND external_id = $4",
-            &[&project_key(project_path), &connector, &table, &id],
+            "DELETE FROM llmwiki_record_rows WHERE project_key = $1 AND connector = $2 AND table_name = $3 AND external_id = ANY($4)",
+            &[&project_key(project_path), &connector, &table, &ids],
         )
         .await
         .map_err(|e| format!("records forget: {e}"))?;

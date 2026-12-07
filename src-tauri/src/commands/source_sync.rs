@@ -328,35 +328,43 @@ pub async fn sync_documents(project_path: &str, connector: &str, req: &SyncReque
         outcome.results.push(SyncItemResult { id: doc.id.clone(), status: status.into(), path: Some(path), error: None });
     }
 
-    for id in &req.deletes {
-        let row = client
-            .query_opt(
+    if !req.deletes.is_empty() {
+        // One statement marks them all deleted; the cleanup below then runs
+        // once for the batch, not once per record.
+        let rows = client
+            .query(
                 "UPDATE llmwiki_source_sync SET deleted_at = now(), synced_at = now() \
-                 WHERE project_key = $1 AND connector = $2 AND table_name = $3 AND external_id = $4 AND deleted_at IS NULL RETURNING path",
-                &[&key, &connector, &table, id],
+                 WHERE project_key = $1 AND connector = $2 AND table_name = $3 AND external_id = ANY($4) AND deleted_at IS NULL \
+                 RETURNING external_id, path",
+                &[&key, &connector, &table, &req.deletes],
             )
             .await
             .map_err(|err| format!("source sync delete: {err}"))?;
-        match row {
-            Some(row) => {
-                let path: String = row.get(0);
-                // Gone from disk at once, and from search and the graph at once
-                // (records have no other trace; the queued cascade then removes
-                // wiki pages and repeats this harmlessly).
-                let _ = std::fs::remove_file(root.join(&path));
-                if let Err(err) = crate::commands::records_query::forget_row(project_path, connector, table, id).await {
-                    eprintln!("[source-sync] row cleanup failed for {path}: {err}");
+        let found: std::collections::HashMap<String, String> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let (ids, paths): (Vec<String>, Vec<String>) = found.iter().map(|(id, path)| (id.clone(), path.clone())).unzip();
+        // Gone from disk at once, and from search and the graph at once
+        // (records have no other trace; the queued cascade then removes
+        // wiki pages and repeats this harmlessly).
+        for path in &paths {
+            let _ = std::fs::remove_file(root.join(path));
+        }
+        if let Err(err) = crate::commands::records_query::forget_rows(project_path, connector, table, &ids).await {
+            eprintln!("[source-sync] row cleanup failed for {} rows: {err}", ids.len());
+        }
+        if let Err(err) = crate::commands::knowledge_graph::remove_sources_graph(project_path, &paths).await {
+            eprintln!("[source-sync] graph cleanup failed for {} rows: {err}", paths.len());
+        }
+        if let Err(err) = crate::commands::source_index::remove_sources(project_path, &paths).await {
+            eprintln!("[source-sync] passage cleanup failed for {} rows: {err}", paths.len());
+        }
+        for id in &req.deletes {
+            match found.get(id) {
+                Some(path) => {
+                    outcome.delete.push(QueuedSource { path: path.clone(), folder_context: String::new() });
+                    outcome.results.push(SyncItemResult { id: id.clone(), status: "deleted".into(), path: Some(path.clone()), error: None });
                 }
-                if let Err(err) = crate::commands::knowledge_graph::remove_source_graph(project_path, &path).await {
-                    eprintln!("[source-sync] graph cleanup failed for {path}: {err}");
-                }
-                if let Err(err) = crate::commands::source_index::remove_source(project_path, &path).await {
-                    eprintln!("[source-sync] passage cleanup failed for {path}: {err}");
-                }
-                outcome.delete.push(QueuedSource { path: path.clone(), folder_context: String::new() });
-                outcome.results.push(SyncItemResult { id: id.clone(), status: "deleted".into(), path: Some(path), error: None });
+                None => outcome.results.push(SyncItemResult { id: id.clone(), status: "unknown".into(), path: None, error: None }),
             }
-            None => outcome.results.push(SyncItemResult { id: id.clone(), status: "unknown".into(), path: None, error: None }),
         }
     }
     Ok(outcome)
