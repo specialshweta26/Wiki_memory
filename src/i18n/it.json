@@ -1421,6 +1421,7 @@
     "interpret": "Interpreta con l'IA",
     "interpretHint": "Il modello legge nomi di tabelle e colonne, tipi, chiavi e alcuni valori di esempio (mai da colonne che sembrano personali) e ne propone il significato di business. Ciò che una persona ha verificato o modificato non viene mai sovrascritto.",
     "interpreted": "Interpretate {{tables}} tabelle, {{columns}} colonne e {{kpis}} KPI.",
+    "interpretFailed": "Non interpretate ({{count}}): {{tables}}. Riprova per queste.",
     "notInterpreted": "Non ancora interpretata",
     "pickTable": "Scegli una tabella per vederne colonne e significato.",
     "kpis": "KPI candidati",

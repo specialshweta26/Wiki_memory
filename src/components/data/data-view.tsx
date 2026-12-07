@@ -241,8 +241,10 @@ function CatalogTab({ overview, busy, run, projectPath, openConnectors }: { over
                 disabled={busy !== null}
                 onClick={() =>
                   void run("interpret", async () => {
-                    const r = await invoke<{ tables: number; columns: number; kpis: number }>("data_interpret", { projectPath, tables: [] })
-                    return t("data.interpreted", r)
+                    const r = await invoke<{ tables: number; columns: number; kpis: number; failed?: string[] }>("data_interpret", { projectPath, tables: [] })
+                    const failed = r.failed ?? []
+                    const done = t("data.interpreted", r)
+                    return failed.length > 0 ? `${done} ${t("data.interpretFailed", { count: failed.length, tables: failed.join(", ") })}` : done
                   })
                 }
               >

@@ -353,21 +353,73 @@ pub async fn interpret(project_path: &str, llm: &crate::agent::provider::LlmConf
         return Err("Scan a connector's schema first".into());
     }
     let key = project_key(project_path);
-    let llm_client = crate::agent::provider::LlmClient::new(llm.clone())?.structured_task_config(4_000);
+    let llm_client = crate::agent::provider::LlmClient::new(llm.clone())?.structured_task_config(INTERPRET_MAX_TOKENS);
     let (mut described, mut columns, mut kpis) = (0usize, 0usize, 0usize);
-    for batch in tables.chunks(6) {
+    let mut failed: Vec<String> = Vec::new();
+    // Batches sized by columns: the answer describes every column, and a
+    // reply cut off at the token limit is not JSON. A batch whose answer
+    // still isn't JSON is split in half and asked again, down to one table.
+    let mut queue: std::collections::VecDeque<Vec<CatalogTable>> = interpret_batches(&tables).into_iter().map(|b| b.into_iter().cloned().collect()).collect();
+    while let Some(batch) = queue.pop_front() {
         let prompt = json!({ "tables": batch.iter().map(table_brief).collect::<Vec<_>>() }).to_string();
-        let raw = llm_client.generate_text(INTERPRET_SYSTEM, &prompt, &[]).await?;
+        let raw = match llm_client.generate_text(INTERPRET_SYSTEM, &prompt, &[]).await {
+            Ok(raw) => raw,
+            Err(err) if batch.len() > 1 => {
+                eprintln!("[data] interpretation of {} tables failed ({err}); splitting", batch.len());
+                let (a, b) = batch.split_at(batch.len() / 2);
+                queue.push_front(b.to_vec());
+                queue.push_front(a.to_vec());
+                continue;
+            }
+            Err(err) => {
+                eprintln!("[data] interpretation of {} failed: {err}", batch[0].table);
+                failed.push(format!("{}/{}", batch[0].connector, batch[0].table));
+                continue;
+            }
+        };
         let Some(answer) = json_object(&raw) else {
-            eprintln!("[data] no JSON in interpretation: {}", raw.chars().take(200).collect::<String>());
+            if batch.len() > 1 {
+                eprintln!("[data] interpretation of {} tables was not JSON (cut off?); splitting", batch.len());
+                let (a, b) = batch.split_at(batch.len() / 2);
+                queue.push_front(b.to_vec());
+                queue.push_front(a.to_vec());
+            } else {
+                eprintln!("[data] no JSON in interpretation of {}: {}", batch[0].table, raw.chars().take(200).collect::<String>());
+                failed.push(format!("{}/{}", batch[0].connector, batch[0].table));
+            }
             continue;
         };
-        let (d, c, k) = store_interpretation(&key, batch, &answer).await?;
+        let (d, c, k) = store_interpretation(&key, &batch, &answer).await?;
         described += d;
         columns += c;
         kpis += k;
     }
-    Ok(json!({ "tables": described, "columns": columns, "kpis": kpis }))
+    Ok(json!({ "tables": described, "columns": columns, "kpis": kpis, "failed": failed }))
+}
+
+/// Room for the model's answer; a table's description is about 60 tokens a column.
+const INTERPRET_MAX_TOKENS: u32 = 16_000;
+/// Columns per model call, and tables per call at most.
+const INTERPRET_COLUMNS_PER_CALL: usize = 60;
+const INTERPRET_TABLES_PER_CALL: usize = 6;
+
+/// Tables in order, grouped so each call describes at most
+/// `INTERPRET_COLUMNS_PER_CALL` columns (a wider table goes alone).
+fn interpret_batches(tables: &[CatalogTable]) -> Vec<Vec<&CatalogTable>> {
+    let width = |t: &CatalogTable| t.info.get("columns").and_then(Value::as_array).map_or(1, |c| c.len().max(1));
+    let mut out: Vec<Vec<&CatalogTable>> = Vec::new();
+    let mut used = 0;
+    for t in tables {
+        let w = width(t);
+        let full = out.last().is_none_or(|b| b.len() >= INTERPRET_TABLES_PER_CALL || used + w > INTERPRET_COLUMNS_PER_CALL);
+        if full {
+            out.push(Vec::new());
+            used = 0;
+        }
+        out.last_mut().expect("a batch").push(t);
+        used += w;
+    }
+    out
 }
 
 /// Keep a model interpretation for these tables (grounded: unknown names dropped).
@@ -1180,6 +1232,21 @@ pub async fn overview(project_path: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpretation_batches_follow_column_counts() {
+        let table = |name: &str, cols: usize| CatalogTable {
+            table: name.into(),
+            info: json!({ "columns": (0..cols).map(|i| json!({ "name": format!("c{i}") })).collect::<Vec<_>>() }),
+            ..Default::default()
+        };
+        let tables = vec![table("a", 30), table("b", 25), table("c", 10), table("wide", 90), table("d", 5), table("e", 5)];
+        let names = |b: &Vec<&CatalogTable>| b.iter().map(|t| t.table.clone()).collect::<Vec<_>>();
+        let batches: Vec<Vec<String>> = interpret_batches(&tables).iter().map(names).collect();
+        assert_eq!(batches, vec![vec!["a", "b"], vec!["c"], vec!["wide"], vec!["d", "e"]]);
+        let many: Vec<CatalogTable> = (0..8).map(|i| table(&format!("t{i}"), 1)).collect();
+        assert_eq!(interpret_batches(&many).iter().map(Vec::len).collect::<Vec<_>>(), vec![6, 2]);
+    }
 
     fn table(connector: &str, name: &str, columns: &[(&str, &str)], fks: Value) -> CatalogTable {
         CatalogTable {

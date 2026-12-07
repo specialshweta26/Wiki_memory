@@ -1421,6 +1421,7 @@
     "interpret": "Interpret with AI",
     "interpretHint": "The model reads table and column names, types, keys and a few example values (never from columns that look personal) and proposes their business meaning. What a person verified or edited is never overwritten.",
     "interpreted": "Interpreted {{tables}} tables, {{columns}} columns and {{kpis}} KPIs.",
+    "interpretFailed": "Not interpreted ({{count}}): {{tables}}. Try again for those.",
     "notInterpreted": "Not interpreted yet",
     "pickTable": "Pick a table to see its columns and meaning.",
     "kpis": "Candidate KPIs",

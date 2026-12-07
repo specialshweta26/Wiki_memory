@@ -1421,6 +1421,7 @@
     "interpret": "用 AI 解释",
     "interpretHint": "模型读取表名和列名、类型、键以及少量示例值（绝不读取看似个人信息的列），并提出其业务含义。人工核对或编辑过的内容不会被覆盖。",
     "interpreted": "已解释 {{tables}} 个表、{{columns}} 个列和 {{kpis}} 个 KPI。",
+    "interpretFailed": "未能解释（{{count}}）：{{tables}}。请重试。",
     "notInterpreted": "尚未解释",
     "pickTable": "选择一个表以查看其列和含义。",
     "kpis": "候选 KPI",
