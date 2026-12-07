@@ -358,6 +358,36 @@ class ClientTests(unittest.TestCase):
         server = memory_mcp_server(client)
         self.assertEqual((server["type"], server["env"]["LLM_WIKI_API_TOKEN"]), ("stdio", "tok"))
 
+    def test_org_and_team_memory(self):
+        memory = {"id": 4, "content": "Deploys are on Tuesdays", "visibility": "team", "team": "platform", "status": "active"}
+        script = Script(
+            [
+                (200, {"ok": True, "projectId": "p", "memory": memory}),
+                (200, {"ok": True, "orgId": "local", "results": [{"id": 5, "memory": "Office closes at 7", "event": "PROPOSE"}]}),
+                (200, {"ok": True, "orgId": "local", "memories": [memory]}),
+                (200, {"ok": True, "orgId": "local", "member": {"userId": "ravi", "role": "lead"}}),
+                (200, {"ok": True, "orgId": "local", "teams": [{"team": "platform", "role": "lead", "members": 2}]}),
+                (200, {"ok": True, "projectId": "p", "memories": [memory], "messages": []}),
+                (200, {"ok": True, "orgId": "local", "deleted": 3}),
+            ]
+        )
+        client = MemoryClient(api_key="tok", project_id="p", transport=script)
+        promoted = client.promote(7, visibility="team", team="platform", user_id="asha")
+        self.assertTrue(script.calls[0].url.endswith("/projects/p/memories/7/promote"))
+        self.assertEqual(json.loads(script.calls[0].body), {"visibility": "team", "team": "platform", "userId": "asha"})
+        self.assertEqual((promoted.visibility, promoted.team), ("team", "platform"))
+        self.assertEqual(client.org_add("Office closes at 7", user_id="mia").event, "PROPOSE")
+        self.assertTrue(script.calls[1].url.endswith("/org/memories"))
+        self.assertEqual(client.org_memories(status="proposed", user_id="boss")[0].id, 4)
+        self.assertIn("/org/memories?status=proposed&userId=boss", script.calls[2].url)
+        self.assertEqual(client.add_team_member("platform", "ravi", role="lead")["role"], "lead")
+        self.assertEqual(json.loads(script.calls[3].body), {"memberId": "ravi", "role": "lead"})
+        self.assertEqual(client.teams(user_id="ravi")[0]["members"], 2)
+        client.search("deploy day", user_id="asha", scopes=["user", "team"])
+        self.assertEqual(json.loads(script.calls[5].body)["scopes"], ["user", "team"])
+        self.assertEqual(client.org_forget_user("ravi"), 3)
+        self.assertEqual(script.calls[6].method, "DELETE")
+
     def test_context_one_call(self):
         script = Script(
             [

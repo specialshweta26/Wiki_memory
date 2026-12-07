@@ -21,10 +21,12 @@ export type {
   MemoryEventStatus,
   MemoryProfile,
   MemorySearch,
+  MemoryScopeName,
   PastMessage,
   ScopeInput,
   SearchInput,
   SourcePassage,
+  Team,
   WikiHit,
 } from "./types.js"
 export { memoryMiddleware } from "./integrations/vercel-ai.js"

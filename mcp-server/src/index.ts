@@ -158,12 +158,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "llm_wiki_memory",
-      description: "Long-term memory for agents and users, kept per project and scoped by user_id / agent_id / run_id. Memories are fallible context (preferences, corrections, facts users told you), never document evidence: cite documents with llm_wiki_search_sources. action 'add' stores content as given, or extracts memories from messages with the LLM (infer, default true), replacing older ones that changed (kept in history). 'search' finds relevant active memories and past messages; 'context' returns one ready-to-use block for query (the person's profile, knowledge-graph facts with sources, memories reached through graph links, earlier messages) without any model call, best at the start of a turn; 'answer' answers query from memories and past messages (splitting it into several searches, and inferring what the evidence implies); 'list' shows them newest first; 'history' shows a memory's changes; 'update' edits one; 'delete' erases one for good.",
+      description: "Long-term memory for agents and users, kept per project and scoped by user_id / agent_id / run_id. Memories are fallible context (preferences, corrections, facts users told you), never document evidence: cite documents with llm_wiki_search_sources. action 'add' stores content as given, or extracts memories from messages with the LLM (infer, default true), replacing older ones that changed (kept in history). 'search' finds relevant active memories and past messages; 'context' returns one ready-to-use block for query (the person's profile, knowledge-graph facts with sources, memories reached through graph links, earlier messages) without any model call, best at the start of a turn; 'answer' answers query from memories and past messages (splitting it into several searches, and inferring what the evidence implies); 'list' shows them newest first; 'history' shows a memory's changes; 'update' edits one; 'delete' erases one for good; 'promote' makes one the team's or organisation's. Reads cover the person's own memories, the project's shared ones, and their organisation's and teams' (narrow with scopes).",
       inputSchema: {
         type: "object",
         properties: {
           project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
-          action: { type: "string", enum: ["add", "search", "context", "answer", "list", "history", "update", "delete"], description: "Defaults to search." },
+          action: { type: "string", enum: ["add", "search", "context", "answer", "list", "history", "update", "delete", "promote"], description: "Defaults to search." },
           content: { type: "string", description: "add: one statement to remember. update: the new text." },
           messages: {
             type: "array",
@@ -185,6 +185,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           run_id: { type: "string", description: "Which run or session's memory." },
           expires_at: { type: "string", description: "add: YYYY-MM-DD after which the memory is ignored." },
           limit: { type: "number", description: "search and list: maximum results." },
+          visibility: {
+            type: "string",
+            enum: ["private", "shared", "team", "org"],
+            description: "add and promote: who may read it. private (default): the user; shared: everyone in the project; team (with team) or org: the organisation's memory. Org writes by non-admins wait for approval; team and org adds take content, not extraction.",
+          },
+          team: { type: "string", description: "add and promote with visibility team: the team's name." },
+          scopes: {
+            type: "array",
+            items: { type: "string", enum: ["user", "project", "team", "org"] },
+            description: "search, context, answer: which memories to read (default all).",
+          },
         },
         additionalProperties: false,
       },
@@ -385,8 +396,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "llm_wiki_memory": {
         await assertMcpEnabled()
         const scope = await resolveProjectScope(args)
-        const action = enumArg(args.action, ["add", "search", "context", "answer", "list", "history", "update", "delete"] as const, "search")
+        const action = enumArg(args.action, ["add", "search", "context", "answer", "list", "history", "update", "delete", "promote"] as const, "search")
         const who = { userId: optionalStringArg(args.user_id), agentId: optionalStringArg(args.agent_id), runId: optionalStringArg(args.run_id) }
+        const scopes = Array.isArray(args.scopes) ? (args.scopes as unknown[]).filter((s): s is string => typeof s === "string") : undefined
+        const visibility = optionalStringArg(args.visibility)
+        const team = optionalStringArg(args.team)
         let result: Record<string, unknown>
         if (action === "add") {
           const messages = Array.isArray(args.messages)
@@ -403,16 +417,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             assistant: typeof args.assistant === "boolean" ? args.assistant : undefined,
             kind: optionalStringArg(args.kind),
             expiresAt: optionalStringArg(args.expires_at),
+            visibility,
+            team,
             ...who,
           })
+        } else if (action === "promote") {
+          const id = numberArg(args.memory_id)
+          if (id === undefined) throw new Error("promote needs memory_id")
+          if (visibility !== "team" && visibility !== "org") throw new Error("promote needs visibility team or org")
+          result = await client.promoteMemory(scope.id, id, { visibility, team, userId: who.userId })
         } else if (action === "search") {
-          result = await client.searchMemories(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit) })
+          result = await client.searchMemories(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit), scopes })
         } else if (action === "context") {
-          const found = await client.memoryContext(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit), maxTokens: numberArg(args.max_tokens) })
+          const found = await client.memoryContext(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit), maxTokens: numberArg(args.max_tokens), scopes })
           const block = typeof (found.result as { context?: unknown } | undefined)?.context === "string" ? String((found.result as { context: string }).context) : ""
           return textResult(withActiveProject(block || "Nothing known about this yet.", scope.project, scope.id))
         } else if (action === "answer") {
-          result = await client.answerFromMemory(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit) })
+          result = await client.answerFromMemory(scope.id, stringArg(args.query, "query"), { ...who, limit: numberArg(args.limit), scopes })
         } else if (action === "list") {
           result = await client.listMemories(scope.id, { ...who, limit: numberArg(args.limit) })
         } else {

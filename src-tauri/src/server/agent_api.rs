@@ -133,6 +133,11 @@ impl ApiHost for ServerHost<'_> {
     fn viewer(&self) -> String {
         self.identity.user.id.clone()
     }
+
+    /// The signed-in person in their organisation; its admins manage org memory and teams.
+    fn org_caller(&self, _user_id: &str) -> crate::commands::memory_org::OrgCaller {
+        crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, &self.identity.user.id, self.identity.user.role == "admin")
+    }
 }
 
 /// Route `/api/v1/agent/<rest>`; `None` when nothing matches.

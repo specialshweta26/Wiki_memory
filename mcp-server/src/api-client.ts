@@ -291,20 +291,25 @@ export class LlmWikiApiClient {
 
   async addMemory(
     projectId = "current",
-    input: { content?: string; messages?: Array<{ role: string; content: string }>; infer?: boolean; assistant?: boolean; kind?: string; userId?: string; agentId?: string; runId?: string; expiresAt?: string },
+    input: { content?: string; messages?: Array<{ role: string; content: string }>; infer?: boolean; assistant?: boolean; kind?: string; userId?: string; agentId?: string; runId?: string; expiresAt?: string; visibility?: string; team?: string },
   ): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories`, { method: "POST", body: input })
   }
 
-  async searchMemories(projectId = "current", query: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
+  /** Make a project memory the team's or the organisation's. */
+  async promoteMemory(projectId = "current", memoryId: number, input: { visibility: string; team?: string; userId?: string }): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}/promote`, { method: "POST", body: input })
+  }
+
+  async searchMemories(projectId = "current", query: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number; scopes?: string[] } = {}): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories/search`, { method: "POST", body: { query, ...scope } })
   }
 
-  async memoryContext(projectId = "current", query: string, options: { userId?: string; agentId?: string; runId?: string; limit?: number; maxTokens?: number } = {}): Promise<Record<string, unknown>> {
+  async memoryContext(projectId = "current", query: string, options: { userId?: string; agentId?: string; runId?: string; limit?: number; maxTokens?: number; scopes?: string[] } = {}): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/context`, { method: "POST", body: { query, ...options } })
   }
 
-  async answerFromMemory(projectId = "current", question: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
+  async answerFromMemory(projectId = "current", question: string, scope: { userId?: string; agentId?: string; runId?: string; limit?: number; scopes?: string[] } = {}): Promise<Record<string, unknown>> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories/answer`, { method: "POST", body: { question, ...scope } })
   }
 

@@ -125,6 +125,10 @@ CREATE INDEX IF NOT EXISTS llmwiki_memories_shared ON llmwiki_memories (project_
 -- (delete_all); it goes only when nobody else supports it.
 ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS supporters text[] NOT NULL DEFAULT '{}';
 UPDATE llmwiki_memories SET supporters = ARRAY[user_id] WHERE visibility = 'shared' AND user_id <> '' AND cardinality(supporters) = 0;
+-- Organisation memory (memory_org): rows under the key `org:<org id>` are
+-- `org` (everyone in the organisation) or `team` (that team's members).
+ALTER TABLE llmwiki_memories ADD COLUMN IF NOT EXISTS team text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS llmwiki_memories_org ON llmwiki_memories (project_key, visibility, team) WHERE valid_to IS NULL;
 "#;
 
 pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -141,7 +145,7 @@ pub(crate) async fn ensure_schema(client: &Client) -> Result<(), String> {
     Ok(())
 }
 
-fn db(context: &str, err: tokio_postgres::Error) -> String {
+pub(crate) fn db(context: &str, err: tokio_postgres::Error) -> String {
     let detail = err.as_db_error().map(|e| e.message().to_string()).unwrap_or_else(|| err.to_string());
     format!("{context} failed: {detail}")
 }
@@ -200,9 +204,13 @@ pub struct Memory {
     /// `active`, or `proposed` while waiting for approval.
     #[serde(default = "active_status")]
     pub status: String,
-    /// `private` (only its user) or `shared` (everyone in the project).
+    /// `private` (only its user), `shared` (everyone in the project), or in
+    /// the organisation's store `team` (its members) and `org` (everyone).
     #[serde(default = "private_visibility")]
     pub visibility: String,
+    /// The team a `team` memory belongs to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
 }
@@ -211,9 +219,15 @@ fn private_visibility() -> String {
     "private".to_string()
 }
 
-/// `shared` or `private` (anything else).
+/// `shared` (also `project`), `team`, `org` (also `organisation`), or
+/// `private` (anything else).
 pub fn normalize_visibility(value: Option<&str>) -> &'static str {
-    if value.map(str::trim) == Some("shared") { "shared" } else { "private" }
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("shared") | Some("project") => "shared",
+        Some("team") => "team",
+        Some("org") | Some("organisation") | Some("organization") => "org",
+        _ => "private",
+    }
 }
 
 fn active_status() -> String {
@@ -303,9 +317,13 @@ pub struct NewMemory {
     /// Upstream ids of the messages it was extracted from.
     #[serde(default)]
     pub source_ids: Vec<String>,
-    /// `shared` for the team's or organisation's memory; default private.
+    /// `shared` for the project's memory, `team` or `org` for the
+    /// organisation's (memory_org); default private.
     #[serde(default)]
     pub visibility: Option<String>,
+    /// With `visibility: team`, which team.
+    #[serde(default)]
+    pub team: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -341,7 +359,7 @@ pub struct ChatMessage {
     pub id: Option<String>,
 }
 
-const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_id, quote, session_id, confidence, metadata::text, \
+pub(crate) const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_id, quote, session_id, confidence, metadata::text, \
      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
@@ -349,12 +367,12 @@ const SELECT_COLUMNS: &str = "id, content, kind, origin, user_id, agent_id, run_
      to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(COALESCE(valid_from, observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
      to_char(last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), access_count, \
-     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities, status, visibility";
+     (EXTRACT(EPOCH FROM now() - COALESCE(last_accessed_at, updated_at)) / 86400.0)::float8, entities, status, visibility, team";
 
 /// Column of SELECT_COLUMNS holding days since the memory was last used.
 const IDLE_DAYS_COLUMN: usize = 20;
 
-fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
+pub(crate) fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
     Memory {
         id: row.get(0),
         content: row.get(1),
@@ -379,6 +397,7 @@ fn row_to_memory(row: &tokio_postgres::Row) -> Memory {
         entities: row.get(21),
         status: row.get(22),
         visibility: row.get(23),
+        team: row.get(24),
         score: None,
     }
 }
@@ -545,7 +564,7 @@ fn normalize_kind(kind: Option<&str>) -> String {
     if KINDS.contains(&kind.as_str()) { kind } else { "fact".to_string() }
 }
 
-fn clean_content(text: &str) -> String {
+pub(crate) fn clean_content(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.chars().take(MAX_MEMORY_CHARS).collect()
 }
@@ -734,12 +753,13 @@ pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory
     let expires_at = expires_at.or_else(|| default_expiry(&kind));
     let vector = embed_one(&content, embedding).await;
 
-    if let Some(existing) = find_duplicate(client, key, &input.scope, visibility, &content, vector.as_ref()).await? {
+    let team = if visibility == "team" { input.team.trim().to_string() } else { String::new() };
+    if let Some(existing) = find_duplicate(client, key, &input.scope, visibility, &team, &content, vector.as_ref()).await? {
         client
             .execute(
                 "UPDATE llmwiki_memories SET updated_at = now(), \
                  entities = ARRAY(SELECT DISTINCT e FROM unnest(entities || $2::text[]) AS e), \
-                 supporters = CASE WHEN visibility = 'shared' AND $3 <> '' AND NOT $3 = ANY(supporters) \
+                 supporters = CASE WHEN visibility <> 'private' AND $3 <> '' AND NOT $3 = ANY(supporters) \
                  THEN supporters || $3::text ELSE supporters END WHERE id = $1",
                 &[&existing.0, &entities, &input.scope.user_id.trim()],
             )
@@ -771,10 +791,10 @@ pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory
     let row = client
         .query_one(
             "INSERT INTO llmwiki_memories (project_key, user_id, agent_id, run_id, kind, origin, content, quote, session_id, confidence, metadata, \
-             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids, visibility, supporters) \
+             embedding_model, dims, embedding, expires_at, observed_at, valid_from, entities, status, source_ids, visibility, supporters, team) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::jsonb,$12,$13,$14::text::vector,$15::text::timestamptz, \
              COALESCE($16::text::timestamptz, now()), COALESCE($17::text::timestamptz, $16::text::timestamptz, now()), $18, $19, $20, $21, \
-             CASE WHEN $21 = 'shared' AND $2 <> '' THEN ARRAY[$2::text] ELSE '{}'::text[] END) RETURNING id",
+             CASE WHEN $21 <> 'private' AND $2 <> '' THEN ARRAY[$2::text] ELSE '{}'::text[] END, $22) RETURNING id",
             &[
                 &key,
                 &input.scope.user_id.trim(),
@@ -797,6 +817,7 @@ pub(crate) async fn add_with_client(client: &Client, key: &str, input: NewMemory
                 &status,
                 &input.source_ids,
                 &visibility,
+                &team,
             ],
         )
         .await
@@ -824,20 +845,31 @@ async fn find_duplicate(
     key: &str,
     scope: &MemoryScope,
     visibility: &str,
+    team: &str,
     content: &str,
     vector: Option<&(String, i32, String)>,
 ) -> Result<Option<(i64, String)>, String> {
     let mut params: Vec<String> = Vec::new();
-    let user = if visibility == "shared" {
-        "visibility = 'shared'".to_string()
+    // Team and organisation memories are one per fact whoever said it, and
+    // whichever agent or run it came from.
+    let user = match visibility {
+        "shared" => "visibility = 'shared'".to_string(),
+        "team" => format!("visibility = 'team' AND team = {}", exact_or_empty(team, &mut params, 2)),
+        "org" => "visibility = 'org'".to_string(),
+        _ => format!("visibility = 'private' AND user_id = {}", exact_or_empty(scope.user_id.trim(), &mut params, 2)),
+    };
+    let agent_run = if matches!(visibility, "team" | "org") {
+        String::new()
     } else {
-        format!("visibility = 'private' AND user_id = {}", exact_or_empty(scope.user_id.trim(), &mut params, 2))
+        format!(
+            " AND agent_id = {} AND run_id = {}",
+            exact_or_empty(scope.agent_id.trim(), &mut params, 2),
+            exact_or_empty(scope.run_id.trim(), &mut params, 2)
+        )
     };
     let sql = format!(
         "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status IN ('active', 'proposed') \
-         AND {user} AND agent_id = {a} AND run_id = {r}",
-        a = exact_or_empty(scope.agent_id.trim(), &mut params, 2),
-        r = exact_or_empty(scope.run_id.trim(), &mut params, 2),
+         AND {user}{agent_run}"
     );
     let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
     for p in &params {
@@ -1308,6 +1340,64 @@ async fn search_with_client(
     embedding: Option<&SearchEmbeddingConfig>,
     opts: SearchOpts,
 ) -> Result<Vec<Memory>, String> {
+    search_filtered(client, key, query, scope, limit, embedding, opts, None).await
+}
+
+/// Which memories of the organisation's store (`memory_org`) a reader sees.
+pub(crate) struct StoreReader<'a> {
+    /// `org` memories (everyone in the organisation).
+    pub org: bool,
+    /// `team` memories of these teams.
+    pub teams: &'a [String],
+}
+
+/// The read filter for the organisation's store: active team and org
+/// memories the reader may see, whoever wrote them, for any agent or run.
+fn store_filter(store: &StoreReader, first: usize, params: &mut Vec<String>) -> String {
+    let teams = if store.teams.is_empty() {
+        None
+    } else {
+        // Team names are joined with the unit separator, which names can't hold.
+        params.push(store.teams.join("\u{1f}"));
+        Some(format!("(visibility = 'team' AND team = ANY(string_to_array(${}, chr(31))))", first + params.len() - 1))
+    };
+    match (store.org, teams) {
+        (true, Some(t)) => format!(" AND (visibility = 'org' OR {t})"),
+        (true, None) => " AND visibility = 'org'".to_string(),
+        (false, Some(t)) => format!(" AND {t}"),
+        (false, None) => " AND false".to_string(),
+    }
+}
+
+/// Search the organisation's store (`key` is `org:<id>`) as `store` allows.
+pub(crate) async fn search_store(
+    client: &Client,
+    key: &str,
+    query: &str,
+    store: &StoreReader<'_>,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    history: History,
+) -> Result<Vec<Memory>, String> {
+    if !store.org && store.teams.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure_schema(client).await?;
+    let opts = SearchOpts { keyword: true, history, touch: true, rerank: false, graph: false, shared: false };
+    search_filtered(client, key, query, &MemoryScope::default(), limit, embedding, opts, Some(store)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_filtered(
+    client: &Client,
+    key: &str,
+    query: &str,
+    scope: &MemoryScope,
+    limit: i64,
+    embedding: Option<&SearchEmbeddingConfig>,
+    opts: SearchOpts,
+    org_teams: Option<&StoreReader<'_>>,
+) -> Result<Vec<Memory>, String> {
     let limit = limit.clamp(1, 100);
     let past = asks_about_past(query);
     let about_assistant = asks_about_assistant(query);
@@ -1317,7 +1407,10 @@ async fn search_with_client(
         History::All => true,
     };
     let mut params: Vec<String> = Vec::new();
-    let filter = read_filter(scope, 2, &mut params, opts.shared);
+    let filter = match org_teams {
+        Some(store) => store_filter(store, 2, &mut params),
+        None => read_filter(scope, 2, &mut params, opts.shared),
+    };
     let current = if with_replaced { "" } else { " AND valid_to IS NULL" };
     let base = format!("project_key = $1 AND status = 'active'{current} AND (expires_at IS NULL OR expires_at > now()){filter}");
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
@@ -1785,7 +1878,7 @@ async fn release_shared(client: &Client, key: &str, user: &str) -> Result<u64, S
         .execute(
             "UPDATE llmwiki_memories SET supporters = array_remove(supporters, $2), \
              user_id = CASE WHEN user_id = $2 THEN (array_remove(supporters, $2))[1] ELSE user_id END, updated_at = now() \
-             WHERE project_key = $1 AND visibility = 'shared' AND $2 = ANY(supporters) AND cardinality(array_remove(supporters, $2)) > 0",
+             WHERE project_key = $1 AND visibility <> 'private' AND $2 = ANY(supporters) AND cardinality(array_remove(supporters, $2)) > 0",
             &[&key, &user],
         )
         .await
@@ -2288,7 +2381,7 @@ mod tests {
             user_id: String::new(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
             session_id: String::new(), confidence: 0.9, metadata: Value::Null, created_at: String::new(),
             updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
-            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), score: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), team: String::new(), score: None,
         };
         assert_eq!(replaced_note(&m), "");
         m.valid_to = Some("2024-03-01T00:00:00Z".into());

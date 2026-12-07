@@ -15,10 +15,12 @@ import type {
   MemoryEventStatus,
   MemoryProfile,
   MemorySearch,
+  MemoryScopeName,
   PastMessage,
   ScopeInput,
   SearchInput,
   SourcePassage,
+  Team,
   WikiHit,
 } from "./types.js"
 
@@ -82,6 +84,7 @@ export class MemoryClient {
     const expiresAt = options.expiresAt ?? options.expires_at
     if (expiresAt) body.expiresAt = expiresAt
     if (options.visibility) body.visibility = options.visibility
+    if (options.team) body.team = options.team
     if (options.metadata) body.metadata = options.metadata
     const sessionId = options.sessionId ?? options.session_id
     if (sessionId) body.sessionId = sessionId
@@ -157,6 +160,7 @@ export class MemoryClient {
     const maxTokens = options.maxTokens ?? options.max_tokens
     if (maxTokens !== undefined) body.maxTokens = maxTokens
     if (options.rerank !== undefined) body.rerank = options.rerank
+    if (options.scopes !== undefined) body.scopes = options.scopes
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories/search"), { body })
     return {
       projectId: text(payload, "projectId"),
@@ -172,6 +176,7 @@ export class MemoryClient {
     const body: Record<string, unknown> = { question: trimmed, ...scopeBody(scope) }
     if (options.limit !== undefined) body.limit = options.limit
     if (options.plan !== undefined) body.plan = options.plan
+    if (options.scopes !== undefined) body.scopes = options.scopes
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories/answer"), { body })
     const result = record(payload.result, "memory answer result")
     const queries = Array.isArray(result.queries) ? result.queries.filter((item): item is string => typeof item === "string") : []
@@ -199,6 +204,7 @@ export class MemoryClient {
     if (options.include !== undefined) body.include = options.include
     if (options.limit !== undefined) body.limit = options.limit
     if (options.graph !== undefined) body.graph = options.graph
+    if (options.scopes !== undefined) body.scopes = options.scopes
     const payload = await this.request("POST", projectPath(scope.projectId, "/context"), { body })
     const result = record(payload.result, "context result")
     const list = (value: unknown) => (Array.isArray(value) ? value.filter(isRecord) : [])
@@ -222,6 +228,82 @@ export class MemoryClient {
   }
 
   /** Link memories written before graph links existed to their graph entities. */
+  // ── Organisation and team memory ────────────────────────────────────
+
+  /** Make a project memory the team's (`visibility: "team"`, `team`) or the
+   * organisation's (`"org"`). Active at once for team members and org admins
+   * (the original then closes); otherwise it waits for an admin. */
+  async promote(memoryId: number, options: ScopeInput & { visibility: "team" | "org"; team?: string }): Promise<Memory> {
+    const scope = resolveScope(options, this.projectId)
+    const body: Record<string, unknown> = { visibility: options.visibility, ...scopeBody(scope) }
+    if (options.team) body.team = options.team
+    const payload = await this.request("POST", projectPath(scope.projectId, `/memories/${memoryId}/promote`), { body })
+    return parseMemory(record(payload.memory, "promoted memory"))
+  }
+
+  /** Write one team or organisation memory; event `PROPOSE` means it waits for an admin. */
+  async orgAdd(content: string, options: { visibility?: "team" | "org"; team?: string; userId?: string; kind?: string } = {}): Promise<MemoryEvent> {
+    const trimmed = content.trim()
+    if (!trimmed) throw new Error("content is required")
+    const body: Record<string, unknown> = { content: trimmed, visibility: options.visibility ?? "org" }
+    for (const key of ["team", "userId", "kind"] as const) if (options[key]) body[key] = options[key]
+    const results = events((await this.request("POST", "/org/memories", { body })).results)
+    if (results.length === 0) throw new LlmWikiError("org memory add response is missing results")
+    return results[0]
+  }
+
+  /** Search only the organisation's and the caller's teams' memories. */
+  async orgSearch(query: string, options: { userId?: string; limit?: number; scopes?: MemoryScopeName[] } = {}): Promise<Memory[]> {
+    const body: Record<string, unknown> = { query: query.trim(), ...options }
+    return memories((await this.request("POST", "/org/memories/search", { body })).memories)
+  }
+
+  /** Organisation memories; `status: "proposed"` lists what waits for an admin. */
+  async orgMemories(options: { status?: string; visibility?: "team" | "org"; team?: string; userId?: string; limit?: number } = {}): Promise<Memory[]> {
+    return memories((await this.request("GET", `/org/memories${orgQuery(options)}`)).memories)
+  }
+
+  async orgApprove(memoryId: number, options: { content?: string; userId?: string } = {}): Promise<Memory> {
+    return parseMemory(record((await this.request("POST", `/org/memories/${memoryId}/approve`, { body: { ...options } })).memory, "approved memory"))
+  }
+
+  async orgReject(memoryId: number, options: { userId?: string } = {}): Promise<boolean> {
+    return Boolean((await this.request("POST", `/org/memories/${memoryId}/reject`, { body: { ...options } })).removed)
+  }
+
+  async orgDelete(memoryId: number, options: { userId?: string } = {}): Promise<boolean> {
+    return Boolean((await this.request("DELETE", `/org/memories/${memoryId}${orgQuery(options)}`)).removed)
+  }
+
+  /** Erase a person from the organisation's memory and its teams. */
+  async orgForgetUser(userId: string): Promise<number> {
+    const payload = await this.request("DELETE", `/org/memories${orgQuery({ userId })}`)
+    return typeof payload.deleted === "number" ? payload.deleted : 0
+  }
+
+  async teams(options: { userId?: string } = {}): Promise<Team[]> {
+    const raw = (await this.request("GET", `/org/teams${orgQuery(options)}`)).teams
+    return Array.isArray(raw) ? raw.filter(isRecord).map((t) => ({ team: text(t, "team"), role: text(t, "role"), members: number(t, "members") })) : []
+  }
+
+  async teamMembers(team: string, options: { userId?: string } = {}): Promise<{ userId: string; role: string }[]> {
+    const raw = (await this.request("GET", `/org/teams/${encodeURIComponent(team)}/members${orgQuery(options)}`)).members
+    return Array.isArray(raw) ? raw.filter(isRecord).map((m) => ({ userId: text(m, "userId"), role: text(m, "role") })) : []
+  }
+
+  /** Add `memberId` to `team` (org admins, or the team's lead). */
+  async addTeamMember(team: string, memberId: string, options: { role?: "member" | "lead"; userId?: string } = {}): Promise<{ userId: string; role: string }> {
+    const body: Record<string, unknown> = { memberId, role: options.role ?? "member" }
+    if (options.userId) body.userId = options.userId
+    const member = record((await this.request("POST", `/org/teams/${encodeURIComponent(team)}/members`, { body })).member, "team member")
+    return { userId: text(member, "userId"), role: text(member, "role") }
+  }
+
+  async removeTeamMember(team: string, memberId: string, options: { userId?: string } = {}): Promise<boolean> {
+    const path = `/org/teams/${encodeURIComponent(team)}/members/${encodeURIComponent(memberId)}${orgQuery(options)}`
+    return Boolean((await this.request("DELETE", path)).removed)
+  }
+
   async linkMemories(options: ScopeInput = {}): Promise<number> {
     const scope = resolveScope(options, this.projectId)
     const payload = await this.request("POST", projectPath(scope.projectId, "/memories/link"), { body: {} })
@@ -385,6 +467,14 @@ function normalizeMessages(messages: ChatMessage[] | undefined): ChatMessage[] {
   })
 }
 
+/** `?key=value&…` from the set options, or "". */
+function orgQuery(options: Record<string, string | number | undefined>): string {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(options)) if (value !== undefined && String(value) !== "") query.set(key, String(value))
+  const encoded = query.toString()
+  return encoded ? `?${encoded}` : ""
+}
+
 function parseMemory(data: Record<string, unknown>): Memory {
   const metadata = isRecord(data.metadata) ? data.metadata : {}
   return {
@@ -409,6 +499,9 @@ function parseMemory(data: Record<string, unknown>): Memory {
     lastAccessedAt: optionalText(data, "lastAccessedAt"),
     accessCount: typeof data.accessCount === "number" ? data.accessCount : undefined,
     entities: Array.isArray(data.entities) ? data.entities.filter((e): e is string => typeof e === "string") : undefined,
+    status: optionalText(data, "status"),
+    visibility: optionalText(data, "visibility"),
+    team: optionalText(data, "team"),
     score: typeof data.score === "number" ? data.score : undefined,
   }
 }

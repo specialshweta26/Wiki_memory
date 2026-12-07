@@ -24,7 +24,23 @@ export interface Memory {
   accessCount?: number
   /** Who and what it is about (lowercased names). */
   entities?: string[]
+  /** `active`, or `proposed` while waiting for approval. */
+  status?: string
+  /** `private` (its user), `shared` (the project), `team` or `org`. */
+  visibility?: string
+  /** The team a `team` memory belongs to. */
+  team?: string
   score?: number
+}
+
+/** Memory scopes a read takes from; default all. */
+export type MemoryScopeName = "user" | "project" | "team" | "org"
+
+export interface Team {
+  team: string
+  /** The caller's role: `lead`, `member`, or empty when seen as an admin. */
+  role: string
+  members: number
 }
 
 export interface MemoryEvent {
@@ -116,7 +132,9 @@ export interface EpisodeInput extends ScopeInput {
   infer?: boolean
   sessionId?: string
   timestamp?: number | string
-  visibility?: "private" | "shared"
+  visibility?: "private" | "shared" | "team" | "org"
+  /** With visibility `team`: which team. */
+  team?: string
 }
 
 export interface ContextInput extends ScopeInput {
@@ -127,6 +145,8 @@ export interface ContextInput extends ScopeInput {
   limit?: number
   /** Follow knowledge-graph links in memory search (default: the server's). */
   graph?: boolean
+  /** Scopes to read: user, project, team, org (default all). */
+  scopes?: MemoryScopeName[]
 }
 
 export interface SourcePassage {
@@ -209,7 +229,9 @@ export interface AddInput extends ScopeInput {
   assistant?: boolean
   kind?: string
   /** "shared": the team's or organisation's memory (an editor approves others' writes). */
-  visibility?: "private" | "shared"
+  visibility?: "private" | "shared" | "team" | "org"
+  /** With visibility `team`: which team. */
+  team?: string
   expiresAt?: string
   expires_at?: string
   metadata?: Record<string, unknown>
@@ -234,4 +256,7 @@ export interface SearchInput extends ScopeInput {
   max_tokens?: number
   /** Reorder memories with the server's reranker, if configured. */
   rerank?: boolean
+  /** Scopes to read: user, project, team, org (default all). Team and org
+   * memories are the organisation's, merged into the ranking. */
+  scopes?: MemoryScopeName[]
 }

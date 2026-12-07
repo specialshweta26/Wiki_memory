@@ -132,6 +132,7 @@ pub async fn answer(
     plan: bool,
     llm: &LlmConfig,
     embedding: Option<&SearchEmbeddingConfig>,
+    org: Option<&crate::commands::memory_org::OrgRead>,
 ) -> Result<MemoryAnswer, String> {
     let question = question.trim();
     if question.is_empty() {
@@ -143,7 +144,7 @@ pub async fn answer(
         tokio::join!(
             // Replaced memories too: the prompt marks them, and questions
             // about the past need them.
-            memory::search_memories_with(project_path, &q, scope, limit, embedding, memory::History::All),
+            crate::commands::memory_org::search_with_org(project_path, &q, scope, limit, embedding, memory::History::All, false, None, org),
             conversation::search(project_path, &q, scope, limit, embedding, None)
         )
     };
@@ -224,7 +225,7 @@ mod tests {
             confidence: 0.6, metadata: serde_json::Value::Null, created_at: "2026-12-03T00:00:00Z".into(),
             updated_at: "2026-12-03T00:00:00Z".into(), observed_at: Some(from.into()), valid_from: Some(from.into()),
             valid_to: to.map(str::to_string), expires_at: None, replaced_by: None, last_accessed_at: None,
-            access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), score: None,
+            access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), team: String::new(), score: None,
         };
         let prompt = evidence_prompt(
             "Where did she work before Globex?",

@@ -314,8 +314,37 @@ Runs per scope on the worker queue, cheap jobs first:
   - The model call itself is not yet exercised against Postgres; only the reply parser has a test.
 - **Episodes (§4.5):** `POST …/episodes` takes `type` `text` (`content`), `json` (`data`, flattened to "field: value" lines) or `message`, plus `source`. The episode goes through the same path as `POST …/memories`: the conversation store, then extraction. Python `add_episode` and `conflicts`, JS `addEpisode`.
 - **Adapters:** `llmwiki.integrations.claude_agent` for the Claude Agent SDK. It builds the memory system prompt, an MCP server entry and a turn save, without importing the SDK. The CrewAI adapter already existed.
+- **Org and team scopes (§4.2, 2026-12-07 evening):** `commands/memory_org.rs`.
+  - **Storage.** Each organisation has one memory store, every project of the organisation reads it. Its rows sit in `llmwiki_memories` under the key `org:<org id>`, with `visibility` `org` or `team` and a `team` column. The desktop, and the server's admin token, use the organisation `local`; tenant API keys use the caller's organisation.
+  - **Teams.** A team is a named group in `llmwiki_memory_teams` (org, team, user, role `member` or `lead`). Org admins manage every team; a team's lead manages its members.
+  - **Writes.**
+    - An org admin's `org` memory is active at once; anyone else's is a proposal for an admin.
+    - Team members and admins write their team's memory directly; people outside the team can't.
+    - Team and org memories are written statements; extraction from messages stays personal, and what it finds is promoted with `POST …/memories/{id}/promote {visibility, team}`.
+    - Once the copy is active, the private original closes, replaced by it. A pending promotion closes the original when it is approved.
+  - **One memory per fact.** The same team or org fact from two people, or from two agents, is one memory with both as supporters.
+  - **Reads take the union.** `…/memories/search`, `/context` and `/memories/answer` merge, by score, the project results with the organisation's memories and those of the caller's teams.
+    - `scopes` (`user`, `project`, `team`, `org`) narrows a read; it defaults to all.
+    - Agent and run don't narrow organisation knowledge.
+    - In `/context`, items are marked "project memory", "team X memory" or "organisation memory".
+    - A failed organisation search never fails the project's.
+  - **Routes** under `/org/`:
+    - `teams` and `teams/{team}/members`, to list, add and remove;
+    - `memories`, to list (`status=proposed` for admins), add and search;
+    - `memories/{id}/approve|reject`, and `DELETE` a single memory;
+    - `DELETE memories?userId=`, which erases a person from the organisation's memory and its teams, keeping facts others also support.
+  - **SDKs and MCP.** Python `promote`, `org_add`, `org_search`, `org_memories`, `org_approve`, `org_reject`, `org_delete`, `org_forget_user`, `teams`, `team_members`, `add_team_member` and `remove_team_member`; the JS equivalents; and `scopes` on search, context and answer. The MCP memory tool takes `visibility`, `team`, `scopes` and the action `promote`.
+  - **Leak test.** `org_and_team_memory_against_postgres` checks that:
+    - team memory is invisible outside the team and outside the organisation, and is not returned when teams are off;
+    - org proposals are invisible until approved;
+    - only admins list or approve proposals;
+    - promotion and approval close originals;
+    - erasing one supporter keeps the shared fact;
+    - only leads, admins and authors who can see a memory may delete it.
 - **Still open:**
-  - separate `org` and `team` scopes (today a project is the team or organisation boundary);
+  - conflicts across scopes (a personal memory against an org one); consolidation compares memories within one project or store;
+  - extraction straight into team or org memory (today: extract privately, then promote);
+  - extending `scripts/memory-benchmark/org_memory.py` to teams and org scope;
   - automatic promotion when N users agree is still opt-in;
   - community summaries;
   - `/context` p95 under 300 ms for first-time questions (the embedding call dominates);

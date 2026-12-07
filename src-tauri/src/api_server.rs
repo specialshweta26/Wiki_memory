@@ -494,6 +494,8 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         (&Method::Post, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidate(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidation(host, project_id),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "share"]) => handle_memory_share(host, project_id, memory_id),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "promote"]) => handle_memory_promote(host, project_id, memory_id, body),
+        (_, ["org", ..]) => handle_org(host, method, &parts[1..], query, body),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "approve"]) => handle_memory_review(host, project_id, memory_id, true, body),
         (&Method::Post, ["projects", project_id, "memories", memory_id, "reject"]) => handle_memory_review(host, project_id, memory_id, false, body),
         (&Method::Post, ["projects", project_id, "context"]) => handle_context(host, project_id, body),
@@ -930,6 +932,12 @@ pub(crate) trait ApiHost {
     /// them. The desktop is one local person.
     fn viewer(&self) -> String {
         String::new()
+    }
+    /// The caller in the organisation's memory (memory_org). The desktop,
+    /// and whoever holds the server's admin token, is the admin of the
+    /// one local organisation; `user_id` is who they act for.
+    fn org_caller(&self, user_id: &str) -> commands::memory_org::OrgCaller {
+        commands::memory_org::OrgCaller::new("local", user_id, true)
     }
 }
 
@@ -3627,11 +3635,15 @@ struct MemoryAddRequest {
     /// (`GET …/memories/events/{id}` reports the outcome).
     #[serde(default, rename = "async")]
     run_async: bool,
-    /// `shared`: the team's or organisation's memory (everyone in the
-    /// project reads it). Waits for an editor's approval unless an editor
-    /// writes it. Default private.
+    /// `shared`: the project's memory (everyone in the project reads it).
+    /// Waits for an editor's approval unless an editor writes it. `team`
+    /// (with `team`) or `org`: the organisation's memory (memory_org), as
+    /// written statements (`content`, or messages with `infer: false`).
+    /// Default private.
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
+    team: String,
 }
 
 impl MemoryAddRequest {
@@ -3732,7 +3744,11 @@ fn handle_memory_add(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRes
     };
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
     let embedding = host.embedding();
-    let shared = commands::memory::normalize_visibility(req.visibility.as_deref()) == "shared";
+    let visibility = commands::memory::normalize_visibility(req.visibility.as_deref());
+    if matches!(visibility, "team" | "org") {
+        return add_org_memories(host, &project, req, visibility, embedding.as_ref());
+    }
+    let shared = visibility == "shared";
     // Editors write shared memory directly; anyone else proposes it.
     let editor = host.check_write(&project).is_ok();
     let result = if !req.messages.is_empty() && req.infer.unwrap_or(true) {
@@ -3844,6 +3860,9 @@ struct MemorySearchRequest {
     /// Follow knowledge-graph links (memory_graph); absent = the server default.
     #[serde(default)]
     graph: Option<bool>,
+    /// Memory scopes to read: `user`, `project`, `team`, `org`; default all.
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
 }
 
 /// Keep items, best first, while their text fits `max_tokens` (≈4 chars per
@@ -3905,10 +3924,11 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
     let embedding = host.embedding();
     let limit = req.limit.unwrap_or(10);
+    let org = org_read(host, &req.scope, req.scopes.as_deref());
     // Memories (the gist) and the messages as written (the details).
     let (memories, messages) = tauri::async_runtime::block_on(async {
         tokio::join!(
-            commands::memory::search_memories_graph(
+            commands::memory_org::search_with_org(
                 &project.path,
                 &req.query,
                 &req.scope,
@@ -3917,6 +3937,7 @@ fn handle_memory_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
                 commands::memory::History::from_flag(req.include_replaced),
                 req.rerank.unwrap_or(false),
                 req.graph,
+                org.as_ref(),
             ),
             commands::conversation::search(&project.path, &req.query, &req.scope, limit, embedding.as_ref(), None)
         )
@@ -3966,6 +3987,7 @@ fn handle_context(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRespon
         return err(400, "query is required");
     }
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
+    req.org = org_read(host, &req.scope, req.scopes.as_deref());
     let embedding = host.embedding();
     match tauri::async_runtime::block_on(commands::memory_context::build(&project.path, &req, embedding.as_ref(), &host.viewer())) {
         Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
@@ -4023,6 +4045,238 @@ fn handle_memory_conflict_dismiss(host: &dyn ApiHost, project_id: &str, raw_id: 
 
 /// `POST …/memories/{id}/share`: share one of your memories with everyone in
 /// the project. Active at once when you can edit the project, else proposed.
+// ── Organisation and team memory (commands/memory_org.rs) ───────────────
+
+/// The organisation memory a project read takes for this caller: their org
+/// and teams, narrowed by the request's `scopes`.
+fn org_read(host: &dyn ApiHost, scope: &commands::memory::MemoryScope, scopes: Option<&[String]>) -> Option<commands::memory_org::OrgRead> {
+    commands::memory_org::OrgRead::from_scopes(host.org_caller(&scope.user_id), scopes)
+}
+
+/// A memory_org error as a response: unknown → 404, not allowed → 403,
+/// storage → 500, anything else → 400.
+fn org_err(e: String) -> ApiResponse {
+    if e.starts_with("Unknown") || e.starts_with("No proposal") {
+        err(404, e)
+    } else if e.starts_with("Only") || e.starts_with("Not a member") {
+        err(403, e)
+    } else if e.contains(" failed") {
+        err(500, e)
+    } else {
+        err(400, e)
+    }
+}
+
+/// `POST …/memories` with `visibility: team | org`: written statements go to
+/// the organisation's store. Extraction stays personal: to share what was
+/// learned from a conversation, promote the memories it produced.
+fn add_org_memories(
+    host: &dyn ApiHost,
+    project: &ProjectEntry,
+    req: MemoryAddRequest,
+    visibility: &str,
+    embedding: Option<&commands::search::SearchEmbeddingConfig>,
+) -> ApiResponse {
+    if !req.messages.is_empty() && req.infer.unwrap_or(true) {
+        return err(400, "team and org memories are written as statements: send content, or messages with infer: false; or promote extracted memories");
+    }
+    let contents: Vec<String> = match req.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(content) => vec![content.to_string()],
+        None => req.messages.iter().filter(|m| m.role == "user").map(|m| m.content.clone()).collect(),
+    };
+    if contents.is_empty() {
+        return err(400, "content or messages is required");
+    }
+    let caller = host.org_caller(&req.scope.user_id);
+    let result = tauri::async_runtime::block_on(async {
+        let mut events = Vec::new();
+        for content in contents {
+            let input = commands::memory::NewMemory {
+                content,
+                kind: req.kind.clone(),
+                origin: Some("user_stated".to_string()),
+                scope: req.scope.clone(),
+                session_id: req.session_id.clone(),
+                metadata: req.metadata.clone(),
+                expires_at: req.expires_at.clone(),
+                observed_at: req.observed(),
+                visibility: Some(visibility.to_string()),
+                team: req.team.clone(),
+                ..Default::default()
+            };
+            let event = commands::memory_org::add(&caller, input, embedding).await?;
+            // A proposal answers as PROPOSE whether new or a repeat of one waiting.
+            events.push(event);
+        }
+        Ok::<_, String>(events)
+    });
+    match result {
+        Ok(results) => ok(json!({ "ok": true, "projectId": project.id, "results": results })),
+        Err(e) => org_err(e),
+    }
+}
+
+/// `POST …/memories/{id}/promote {visibility: team|org, team?}`: make one of
+/// the project's memories the team's or organisation's (memory_org::promote).
+fn handle_memory_promote(host: &dyn ApiHost, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
+    let project = match host.resolve_project(project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    let id = match memory_id(raw_id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id) {
+        return response;
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct Promote {
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        team: String,
+        #[serde(default)]
+        user_id: String,
+    }
+    let req: Promote = if body.trim().is_empty() {
+        Promote::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(req) => req,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let visibility = commands::memory::normalize_visibility(req.visibility.as_deref());
+    if !matches!(visibility, "team" | "org") {
+        return err(400, "visibility must be team or org");
+    }
+    let scope = host.memory_scope(commands::memory::MemoryScope { user_id: req.user_id, ..Default::default() });
+    let caller = host.org_caller(&scope.user_id);
+    let embedding = host.embedding();
+    match tauri::async_runtime::block_on(commands::memory_org::promote(&caller, &project.path, id, visibility, &req.team, embedding.as_ref())) {
+        Ok(memory) => ok(json!({ "ok": true, "projectId": project.id, "memory": memory })),
+        Err(e) => org_err(e),
+    }
+}
+
+/// `/org/…`: the organisation's memory and its teams. `userId` (query or
+/// body) is who the request acts for; the hosted server pins it to the caller.
+///
+/// - `GET  org/teams`, `GET org/teams/{team}/members`
+/// - `POST org/teams/{team}/members {userId, role: member|lead}`, `DELETE org/teams/{team}/members/{userId}`
+/// - `GET  org/memories?status=active|proposed&visibility=team|org&team=&limit=`
+/// - `POST org/memories {content, visibility: team|org, team?}`
+/// - `POST org/memories/search {query, limit?, scopes?}`
+/// - `POST org/memories/{id}/approve {content?}`, `POST org/memories/{id}/reject`, `DELETE org/memories/{id}`
+/// - `DELETE org/memories?userId=`: erase a person from the organisation's memory (admins, or themself)
+fn handle_org(host: &dyn ApiHost, method: &Method, parts: &[&str], query: &str, body: &str) -> ApiResponse {
+    let params = parse_query(query);
+    let json: Value = if body.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => return err(400, format!("Invalid JSON: {e}")),
+        }
+    };
+    let field = |name: &str| json.get(name).and_then(Value::as_str).map(str::to_string);
+    let asked = field("userId").or_else(|| params.get("userId").cloned()).unwrap_or_default();
+    let user = host.memory_scope(commands::memory::MemoryScope { user_id: asked, ..Default::default() }).user_id;
+    let caller = host.org_caller(&user);
+    let embedding = host.embedding();
+    let limit = |default: i64| params.get("limit").and_then(|l| l.parse().ok()).or_else(|| json.get("limit").and_then(Value::as_i64)).unwrap_or(default);
+    let result: Result<Value, String> = match (method, parts) {
+        (&Method::Get, ["teams"]) => tauri::async_runtime::block_on(commands::memory_org::teams(&caller)).map(|t| json!({ "teams": t })),
+        (&Method::Get, ["teams", team, "members"]) => tauri::async_runtime::block_on(commands::memory_org::members(&caller, team)).map(|m| json!({ "members": m })),
+        (&Method::Post, ["teams", team, "members"]) => {
+            let member = field("memberId").or_else(|| field("member")).unwrap_or_default();
+            tauri::async_runtime::block_on(commands::memory_org::set_member(&caller, team, &member, field("role").as_deref())).map(|m| json!({ "member": m }))
+        }
+        (&Method::Delete, ["teams", team, "members", member]) => {
+            tauri::async_runtime::block_on(commands::memory_org::remove_member(&caller, team, member)).map(|removed| json!({ "removed": removed }))
+        }
+        (&Method::Get, ["memories"]) => tauri::async_runtime::block_on(commands::memory_org::list(
+            &caller,
+            params.get("status").map(String::as_str).unwrap_or("active"),
+            params.get("visibility").map(String::as_str),
+            params.get("team").map(String::as_str),
+            limit(100),
+        ))
+        .map(|m| json!({ "memories": m })),
+        (&Method::Post, ["memories"]) => {
+            let Some(content) = field("content").filter(|c| !c.trim().is_empty()) else {
+                return err(400, "content is required");
+            };
+            let input = commands::memory::NewMemory {
+                content,
+                kind: field("kind"),
+                origin: Some("user_stated".to_string()),
+                metadata: json.get("metadata").cloned(),
+                expires_at: field("expiresAt"),
+                observed_at: field("observedAt"),
+                visibility: field("visibility"),
+                team: field("team").unwrap_or_default(),
+                ..Default::default()
+            };
+            tauri::async_runtime::block_on(commands::memory_org::add(&caller, input, embedding.as_ref())).map(|e| json!({ "results": [e] }))
+        }
+        (&Method::Post, ["memories", "search"]) => {
+            let Some(q) = field("query").filter(|q| !q.trim().is_empty()) else {
+                return err(400, "query is required");
+            };
+            let scopes: Option<Vec<String>> = json.get("scopes").and_then(|s| serde_json::from_value(s.clone()).ok());
+            match commands::memory_org::OrgRead::from_scopes(caller.clone(), scopes.as_deref()) {
+                None => Ok(json!({ "memories": [] })),
+                Some(read) => tauri::async_runtime::block_on(commands::memory_org::search(
+                    &read.caller,
+                    &q,
+                    limit(10),
+                    embedding.as_ref(),
+                    commands::memory::History::from_flag(json.get("includeReplaced").and_then(Value::as_bool)),
+                    read.org,
+                    read.team,
+                ))
+                .map(|m| json!({ "memories": m })),
+            }
+        }
+        (&Method::Delete, ["memories"]) => {
+            if user.is_empty() {
+                return err(400, "userId is required");
+            }
+            tauri::async_runtime::block_on(commands::memory_org::forget_user(&caller.org_id, &user)).map(|n| json!({ "deleted": n }))
+        }
+        (&Method::Post, ["memories", raw, action @ ("approve" | "reject")]) => {
+            let id = match memory_id(raw) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            if *action == "approve" {
+                tauri::async_runtime::block_on(commands::memory_org::approve(&caller, id, field("content").as_deref(), embedding.as_ref())).map(|m| json!({ "memory": m }))
+            } else {
+                tauri::async_runtime::block_on(commands::memory_org::reject(&caller, id)).map(|removed| json!({ "removed": removed }))
+            }
+        }
+        (&Method::Delete, ["memories", raw]) => {
+            let id = match memory_id(raw) {
+                Ok(id) => id,
+                Err(response) => return response,
+            };
+            tauri::async_runtime::block_on(commands::memory_org::delete(&caller, id)).map(|removed| json!({ "removed": removed }))
+        }
+        _ => return err(404, "Not found"),
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            value["orgId"] = json!(caller.org_id);
+            ok(value)
+        }
+        Err(e) => org_err(e),
+    }
+}
+
 fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
@@ -4201,6 +4455,9 @@ struct MemoryAnswerRequest {
     /// Split the question into several searches (default true).
     #[serde(default)]
     plan: Option<bool>,
+    /// Memory scopes to read: `user`, `project`, `team`, `org`; default all.
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
 }
 
 /// Answer a question from memories and past messages (see
@@ -4230,6 +4487,7 @@ fn handle_memory_answer(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
         req.plan.unwrap_or(true),
         &llm,
         embedding.as_ref(),
+        org_read(host, &req.scope, req.scopes.as_deref()).as_ref(),
     )) {
         Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
         Err(e) => err(502, e),

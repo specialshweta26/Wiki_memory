@@ -51,6 +51,12 @@ pub struct ContextRequest {
     /// Follow graph links in memory search (default true).
     #[serde(default)]
     pub graph: Option<bool>,
+    /// Memory scopes to read (`user`, `project`, `team`, `org`); default all.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    /// Set by the API from the caller: the organisation memory they may read.
+    #[serde(skip)]
+    pub org: Option<crate::commands::memory_org::OrgRead>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,7 +169,18 @@ pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&
         }
         // Hops on unless asked otherwise: the block is packed to a token
         // budget, and bringing in linked knowledge is what it is for.
-        memory::search_memories_graph(project_path, query, &req.scope, limit, embedding, History::Auto, false, Some(req.graph.unwrap_or(true))).await
+        crate::commands::memory_org::search_with_org(
+            project_path,
+            query,
+            &req.scope,
+            limit,
+            embedding,
+            History::Auto,
+            false,
+            Some(req.graph.unwrap_or(true)),
+            req.org.as_ref(),
+        )
+        .await
     };
     let messages_task = async {
         if !on("messages") {
@@ -265,7 +282,12 @@ fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &
         .iter()
         .map(|m| {
             let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
-            let shared = if m.visibility == "shared" { " (team memory)" } else { "" };
+            let shared = match m.visibility.as_str() {
+                "shared" => " (project memory)".to_string(),
+                "team" => format!(" (team {} memory)", m.team),
+                "org" => " (organisation memory)".to_string(),
+                _ => String::new(),
+            };
             format!("- {date}{}{shared}{}", m.content, memory::replaced_note(m))
         })
         .collect();

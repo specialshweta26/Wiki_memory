@@ -71,6 +71,12 @@ class Memory:
     access_count: int = 0
     entities: list[str] = field(default_factory=list)
     """Who and what it is about (lowercased names)."""
+    status: str = "active"
+    """``active``, or ``proposed`` while waiting for approval."""
+    visibility: str = "private"
+    """``private`` (its user), ``shared`` (the project), ``team`` or ``org``."""
+    team: str = ""
+    """The team a ``team`` memory belongs to."""
 
     @property
     def replaced(self) -> bool:
@@ -103,6 +109,9 @@ class Memory:
             last_accessed_at=_optional_text(data, "lastAccessedAt"),
             access_count=_optional_int(data, "accessCount") or 0,
             entities=[str(e) for e in data.get("entities") or [] if isinstance(e, str)],
+            status=_text(data, "status", "active") or "active",
+            visibility=_text(data, "visibility", "private") or "private",
+            team=_text(data, "team"),
         )
 
 

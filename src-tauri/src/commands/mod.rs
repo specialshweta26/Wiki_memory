@@ -19,6 +19,7 @@ pub mod memory_consolidate;
 pub mod memory_context;
 pub mod memory_events;
 pub mod memory_graph;
+pub mod memory_org;
 pub mod memory_profile;
 pub mod source_sync;
 pub mod csv_records;

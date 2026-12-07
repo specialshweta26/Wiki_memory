@@ -111,6 +111,7 @@ class MemoryClient:
         kind: str | None = None,
         expires_at: str | None = None,
         visibility: str | None = None,
+        team: str | None = None,
         metadata: dict[str, Any] | None = None,
         session_id: str | None = None,
         timestamp: int | str | None = None,
@@ -146,8 +147,12 @@ class MemoryClient:
         if expires_at:
             body["expiresAt"] = expires_at
         if visibility:
-            # "shared": the team's or organisation's memory (approved by an editor).
+            # "shared": the project's memory (approved by an editor). "team"
+            # (with ``team``) or "org": the organisation's memory, written as
+            # statements; org writes by non-admins wait for an admin.
             body["visibility"] = visibility
+        if team:
+            body["team"] = team
         if metadata:
             body["metadata"] = metadata
         if session_id:
@@ -387,6 +392,7 @@ class MemoryClient:
         include_replaced: bool | None = None,
         max_tokens: int | None = None,
         rerank: bool | None = None,
+        scopes: list[str] | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> MemorySearch:
@@ -397,6 +403,9 @@ class MemoryClient:
         they join only for questions about the past ("before", "used to", a year).
         ``max_tokens`` caps the text returned (memories first, then messages);
         ``rerank`` reorders memories with the server's reranker, if configured.
+        ``scopes`` picks what to read from ``user``, ``project``, ``team`` and
+        ``org`` (default all): team and org memories are the organisation's,
+        merged into the ranking.
         """
         text = query.strip()
         if not text:
@@ -412,6 +421,8 @@ class MemoryClient:
             body["maxTokens"] = max_tokens
         if rerank is not None:
             body["rerank"] = rerank
+        if scopes is not None:
+            body["scopes"] = scopes
         payload = self._request("POST", self._project_path(project_id, "/memories/search"), body=body)
         return MemorySearch(
             project_id=_text(payload, "projectId"),
@@ -428,6 +439,7 @@ class MemoryClient:
         run_id: str = "",
         limit: int | None = None,
         plan: bool | None = None,
+        scopes: list[str] | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> MemoryAnswer:
@@ -440,6 +452,8 @@ class MemoryClient:
             body["limit"] = limit
         if plan is not None:
             body["plan"] = plan
+        if scopes is not None:
+            body["scopes"] = scopes
         payload = self._request("POST", self._project_path(project_id, "/memories/answer"), body=body)
         result = payload.get("result")
         if not isinstance(result, dict):
@@ -464,6 +478,7 @@ class MemoryClient:
         include: list[str] | None = None,
         limit: int | None = None,
         graph: bool | None = None,
+        scopes: list[str] | None = None,
         project_id: str | None = None,
         filters: Mapping[str, str] | None = None,
     ) -> MemoryContext:
@@ -480,7 +495,7 @@ class MemoryClient:
             raise ValueError("query is required")
         scope = _scope(user_id=user_id, agent_id=agent_id, run_id=run_id, filters=filters)
         body: dict[str, Any] = {"query": text, **_scope_body(scope)}
-        for key, value in (("maxTokens", max_tokens), ("include", include), ("limit", limit), ("graph", graph)):
+        for key, value in (("maxTokens", max_tokens), ("include", include), ("limit", limit), ("graph", graph), ("scopes", scopes)):
             if value is not None:
                 body[key] = value
         payload = self._request("POST", self._project_path(project_id, "/context"), body=body)
@@ -500,6 +515,89 @@ class MemoryClient:
             took_ms=int(result.get("tookMs") or 0),
             skipped=[x for x in result.get("skipped") or [] if isinstance(x, str)],
         )
+
+    # ── Organisation and team memory ─────────────────────────────────────
+
+    def promote(
+        self, memory_id: int, *, visibility: str, team: str | None = None, user_id: str = "", project_id: str | None = None
+    ) -> Memory:
+        """Make a project memory the team's (``visibility="team"``, ``team``) or the
+        organisation's (``"org"``). Active at once for team members and org
+        admins (the original then closes); otherwise waits for an admin."""
+        body: dict[str, Any] = {"visibility": visibility}
+        if team:
+            body["team"] = team
+        if user_id:
+            body["userId"] = user_id
+        payload = self._request("POST", self._project_path(project_id, f"/memories/{memory_id}/promote"), body=body)
+        return Memory.from_json(payload.get("memory") or {})
+
+    def org_add(self, content: str, *, visibility: str = "org", team: str | None = None, user_id: str = "", kind: str | None = None) -> MemoryEvent:
+        """Write one team or organisation memory. Event ``PROPOSE`` means it waits for an admin."""
+        text = content.strip()
+        if not text:
+            raise ValueError("content is required")
+        body: dict[str, Any] = {"content": text, "visibility": visibility}
+        for key, value in (("team", team), ("userId", user_id), ("kind", kind)):
+            if value:
+                body[key] = value
+        payload = self._request("POST", "/org/memories", body=body)
+        raw = payload.get("results") or []
+        if not raw or not isinstance(raw[0], dict):
+            raise LlmWikiError("org memory add response is missing results")
+        return MemoryEvent.from_json(raw[0])
+
+    def org_search(self, query: str, *, user_id: str = "", limit: int | None = None, scopes: list[str] | None = None) -> list[Memory]:
+        """Search only the organisation's and the caller's teams' memories."""
+        body: dict[str, Any] = {"query": query.strip()}
+        for key, value in (("userId", user_id), ("limit", limit), ("scopes", scopes)):
+            if value:
+                body[key] = value
+        return _memories(self._request("POST", "/org/memories/search", body=body).get("memories"))
+
+    def org_memories(
+        self, *, status: str = "active", visibility: str | None = None, team: str | None = None, user_id: str = "", limit: int | None = None
+    ) -> list[Memory]:
+        """List organisation memories; ``status="proposed"`` lists what waits for an admin."""
+        query = {"status": status, "visibility": visibility, "team": team, "userId": user_id, "limit": limit}
+        return _memories(self._request("GET", "/org/memories", query=query).get("memories"))
+
+    def org_approve(self, memory_id: int, *, content: str | None = None, user_id: str = "") -> Memory:
+        body: dict[str, Any] = {}
+        if content:
+            body["content"] = content
+        if user_id:
+            body["userId"] = user_id
+        return Memory.from_json(self._request("POST", f"/org/memories/{memory_id}/approve", body=body).get("memory") or {})
+
+    def org_reject(self, memory_id: int, *, user_id: str = "") -> bool:
+        body = {"userId": user_id} if user_id else {}
+        return bool(self._request("POST", f"/org/memories/{memory_id}/reject", body=body).get("removed"))
+
+    def org_delete(self, memory_id: int, *, user_id: str = "") -> bool:
+        return bool(self._request("DELETE", f"/org/memories/{memory_id}", query={"userId": user_id}).get("removed"))
+
+    def org_forget_user(self, user_id: str) -> int:
+        """Erase a person from the organisation's memory and its teams."""
+        return int(self._request("DELETE", "/org/memories", query={"userId": user_id}).get("deleted") or 0)
+
+    def teams(self, *, user_id: str = "") -> list[dict[str, Any]]:
+        return [t for t in self._request("GET", "/org/teams", query={"userId": user_id}).get("teams") or [] if isinstance(t, dict)]
+
+    def team_members(self, team: str, *, user_id: str = "") -> list[dict[str, Any]]:
+        path = f"/org/teams/{urllib.parse.quote(team, safe='')}/members"
+        return [m for m in self._request("GET", path, query={"userId": user_id}).get("members") or [] if isinstance(m, dict)]
+
+    def add_team_member(self, team: str, member_id: str, *, role: str = "member", user_id: str = "") -> dict[str, Any]:
+        """Add ``member_id`` to ``team`` (org admins, or the team's lead). ``role``: member or lead."""
+        body: dict[str, Any] = {"memberId": member_id, "role": role}
+        if user_id:
+            body["userId"] = user_id
+        return self._request("POST", f"/org/teams/{urllib.parse.quote(team, safe='')}/members", body=body).get("member") or {}
+
+    def remove_team_member(self, team: str, member_id: str, *, user_id: str = "") -> bool:
+        path = f"/org/teams/{urllib.parse.quote(team, safe='')}/members/{urllib.parse.quote(member_id, safe='')}"
+        return bool(self._request("DELETE", path, query={"userId": user_id}).get("removed"))
 
     def link_memories(self, *, project_id: str | None = None) -> int:
         """Link memories written before graph links existed to their graph entities."""
