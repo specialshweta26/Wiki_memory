@@ -3,6 +3,8 @@
 //! between conversations, never while someone waits for an answer.
 //!
 //! One run over a project:
+//! 0. **Embeddings:** memories stored without one (the embedding call failed
+//!    when they were written) are embedded now, at most 500 a run.
 //! 1. **Links:** memories without graph links get them (`memory_graph::link_existing`).
 //! 2. **Duplicates:** a current memory that says what a newer one in the same
 //!    scope says (cosine ≥ `MERGE_SIMILARITY`, or the same words) is closed,
@@ -97,6 +99,7 @@ fn auto_share_from_env() -> Option<usize> {
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsolidateReport {
+    pub reembedded: usize,
     pub linked: usize,
     pub merged: usize,
     pub profiles_rebuilt: usize,
@@ -127,6 +130,10 @@ pub async fn consolidate(
     ensure_schema(&client).await?;
     let key = project_key(project_path);
     let mut report = ConsolidateReport::default();
+    match memory::reembed_missing(&client, &key, embedding, 500).await {
+        Ok(n) => report.reembedded = n,
+        Err(err) => report.errors.push(format!("embeddings: {err}")),
+    }
     match crate::commands::memory_graph::link_existing(project_path, 100_000).await {
         Ok(n) => report.linked = n,
         Err(err) => report.errors.push(format!("links: {err}")),
@@ -512,9 +519,18 @@ mod tests {
         for user in ["asha", "ravi", "meera"] {
             add_memory(&project, add("The office wifi password rotates every Monday", user), Some(&embedding)).await.unwrap();
         }
+        // Written while the embedding call failed: stored without a vector.
+        let bare = add_memory(&project, add("Ravi drives a blue car", "ravi"), None).await.unwrap();
         let opts = ConsolidateOptions { max_profiles: 0, auto_share_users: Some(4), max_conflict_checks: 0 };
         let report = consolidate(&project, None, Some(&embedding), &opts).await.unwrap();
         assert_eq!(report.merged, 1, "{report:?}");
+        assert_eq!(report.reembedded, 1, "{report:?}");
+        let has_vector: bool = client
+            .query_one("SELECT embedding IS NOT NULL FROM llmwiki_memories WHERE id = $1", &[&bare.id])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(has_vector);
         assert_eq!(report.share_proposals, 0, "three people is fewer than four");
         assert!(report.linked >= 1, "the inserted copy had no links: {report:?}");
         let current = list_memories(&project, &scope("asha"), 50, false).await.unwrap();

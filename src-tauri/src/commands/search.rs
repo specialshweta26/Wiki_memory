@@ -1244,6 +1244,9 @@ pub(crate) async fn fetch_embedding_with_retry(
 ) -> Result<Vec<f32>, String> {
     let mut current = text.to_string();
     let mut attempts = 0usize;
+    // Separate from `max_retries`, which bounds halving an oversize input:
+    // every caller, search included, gets the transient retries.
+    let mut transient_tries = 0usize;
     loop {
         attempts += 1;
         match fetch_embedding_once(&current, cfg).await {
@@ -1266,6 +1269,17 @@ pub(crate) async fn fetch_embedding_with_retry(
                     current.len()
                 ));
             }
+            Err(EmbeddingFetchError::Transient(message)) => {
+                let tried = transient_tries;
+                transient_tries += 1;
+                match EMBEDDING_RETRY_DELAYS_MS.get(tried) {
+                    Some(delay) => {
+                        eprintln!("[Embedding] {message}; retrying in {delay} ms ({}/{})", tried + 1, EMBEDDING_RETRY_DELAYS_MS.len());
+                        tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+                    }
+                    None => return Err(message),
+                }
+            }
             Err(EmbeddingFetchError::Other(message)) => return Err(message),
         }
     }
@@ -1285,13 +1299,9 @@ pub(crate) async fn fetch_embedding_batch(
     }
 
     let endpoint = volcengine_embedding_endpoint(cfg);
-    let mut req = crate::proxy::configure_http_client(reqwest::Client::builder())
-        .timeout(std::time::Duration::from_secs(
-            SEARCH_EMBEDDING_TIMEOUT_SECS,
-        ))
-        .build()
-        .map_err(|e| format!("Embedding HTTP client error: {e}"))?
+    let mut req = embedding_http_client()?
         .post(&endpoint)
+        .timeout(std::time::Duration::from_secs(SEARCH_EMBEDDING_TIMEOUT_SECS))
         .header("Content-Type", "application/json");
     if is_local_or_private_http_endpoint(&endpoint) {
         req = req.header("Origin", "http://localhost");
@@ -1316,7 +1326,7 @@ pub(crate) async fn fetch_embedding_batch(
         .json(&openai_embedding_body(cfg, json!(texts)))
         .send()
         .await
-        .map_err(|e| format!("Embedding batch request failed: {e}"))?;
+        .map_err(|e| format!("Embedding batch request failed: {}", error_chain(&e)))?;
     let status = response.status();
     let response_text = response
         .text()
@@ -1404,8 +1414,50 @@ fn halve_text_on_char_boundary(text: &mut String) -> bool {
 
 enum EmbeddingFetchError {
     Oversize(String),
+    /// A network failure, a timeout, HTTP 429 or a 5xx: worth trying again.
+    Transient(String),
     Other(String),
 }
+
+/// One HTTP client for every embedding call, so connections (and their TLS
+/// sessions) are reused. A client per call did a fresh DNS + TCP + TLS
+/// handshake each time; under load those ran past the timeout and the
+/// embedding was lost. Rebuilt only when the certificate setting changes.
+fn embedding_http_client() -> Result<reqwest::Client, String> {
+    use std::sync::{Mutex, OnceLock};
+    static CLIENTS: OnceLock<Mutex<[Option<reqwest::Client>; 2]>> = OnceLock::new();
+    let slot = usize::from(crate::proxy::accepts_invalid_certs());
+    let mut clients = CLIENTS.get_or_init(|| Mutex::new([None, None])).lock().map_err(|_| "Embedding HTTP client lock poisoned".to_string())?;
+    if let Some(client) = clients[slot].clone() {
+        return Ok(client);
+    }
+    let client = crate::proxy::configure_http_client(reqwest::Client::builder())
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("Embedding HTTP client error: {e}"))?;
+    clients[slot] = Some(client.clone());
+    Ok(client)
+}
+
+/// A reqwest error with its causes ("error sending request: … : operation timed out").
+fn error_chain(err: &reqwest::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+fn transient_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error()
+}
+
+/// Tries after a transient failure, and the wait before each.
+const EMBEDDING_RETRY_DELAYS_MS: [u64; 2] = [300, 1_200];
 
 async fn fetch_embedding_once(
     text: &str,
@@ -1418,13 +1470,10 @@ async fn fetch_embedding_once(
     } else {
         volcengine_embedding_endpoint(cfg)
     };
-    let mut req = crate::proxy::configure_http_client(reqwest::Client::builder())
-        .timeout(std::time::Duration::from_secs(
-            SEARCH_EMBEDDING_TIMEOUT_SECS,
-        ))
-        .build()
-        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding HTTP client error: {e}")))?
+    let mut req = embedding_http_client()
+        .map_err(EmbeddingFetchError::Other)?
         .post(&endpoint)
+        .timeout(std::time::Duration::from_secs(SEARCH_EMBEDDING_TIMEOUT_SECS))
         .header("Content-Type", "application/json");
     // Browser-based local model servers often require a browser-like
     // Origin even when the request is routed through Rust. Keep this
@@ -1463,12 +1512,12 @@ async fn fetch_embedding_once(
         .json(&body)
         .send()
         .await
-        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding request failed: {e}")))?;
+        .map_err(|e| EmbeddingFetchError::Transient(format!("Embedding request failed: {}", error_chain(&e))))?;
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| EmbeddingFetchError::Other(format!("Embedding response read failed: {e}")))?;
+        .map_err(|e| EmbeddingFetchError::Transient(format!("Embedding response read failed: {}", error_chain(&e))))?;
     if !status.is_success() {
         let preview = text.chars().take(200).collect::<String>();
         if looks_like_oversize_error(status.as_u16(), &text) {
@@ -1476,9 +1525,8 @@ async fn fetch_embedding_once(
                 "Embedding API HTTP {status}: {preview}"
             )));
         }
-        return Err(EmbeddingFetchError::Other(format!(
-            "Embedding API HTTP {status}: {preview}"
-        )));
+        let message = format!("Embedding API HTTP {status}: {preview}");
+        return Err(if transient_status(status) { EmbeddingFetchError::Transient(message) } else { EmbeddingFetchError::Other(message) });
     }
     let data: Value = serde_json::from_str(&text).map_err(|e| {
         EmbeddingFetchError::Other(format!(
@@ -1858,6 +1906,14 @@ fn vector_page_id(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limits_and_server_errors_are_retried() {
+        assert!(transient_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(transient_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(!transient_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!transient_status(reqwest::StatusCode::BAD_REQUEST));
+    }
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

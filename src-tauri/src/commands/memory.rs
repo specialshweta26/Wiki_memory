@@ -675,6 +675,33 @@ async fn embed_one(text: &str, embedding: Option<&SearchEmbeddingConfig>) -> Opt
     }
 }
 
+/// Embed current memories stored without an embedding (the embedding call
+/// failed when they were written), at most `limit`. Returns how many were filled.
+pub(crate) async fn reembed_missing(client: &Client, key: &str, embedding: Option<&SearchEmbeddingConfig>, limit: i64) -> Result<usize, String> {
+    let Some(cfg) = embedding.filter(|cfg| embedding_usable(cfg)) else { return Ok(0) };
+    let rows = client
+        .query(
+            "SELECT id, content FROM llmwiki_memories WHERE project_key = $1 AND embedding IS NULL AND valid_to IS NULL ORDER BY id LIMIT $2",
+            &[&key, &limit],
+        )
+        .await
+        .map_err(|err| db("missing embeddings", err))?;
+    let mut filled = 0;
+    for row in &rows {
+        let (id, content): (i64, String) = (row.get(0), row.get(1));
+        let Some((model, dims, literal)) = embed_one(&content, Some(cfg)).await else { continue };
+        client
+            .execute(
+                "UPDATE llmwiki_memories SET embedding_model = $2, dims = $3, embedding = $4::text::vector WHERE id = $1 AND embedding IS NULL",
+                &[&id, &model, &dims, &literal],
+            )
+            .await
+            .map_err(|err| db("memory re-embed", err))?;
+        filled += 1;
+    }
+    Ok(filled)
+}
+
 // ── Write ───────────────────────────────────────────────────────────────
 
 /// Store one memory as given (no LLM). An existing active memory in the

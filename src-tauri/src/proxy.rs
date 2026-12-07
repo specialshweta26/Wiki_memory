@@ -142,6 +142,11 @@ pub fn apply_proxy_env(config: &ProxyConfig) -> String {
 
 /// Apply the process-wide TLS policy to native reqwest clients. This mirrors
 /// the `danger.acceptInvalidCerts` option injected into tauri-plugin-http.
+/// Whether clients skip certificate checks (the user's setting).
+pub fn accepts_invalid_certs() -> bool {
+    ACCEPT_INVALID_CERTS.load(Ordering::Relaxed)
+}
+
 pub fn configure_http_client(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     builder.danger_accept_invalid_certs(ACCEPT_INVALID_CERTS.load(Ordering::Relaxed))
 }
