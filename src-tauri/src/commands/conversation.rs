@@ -192,21 +192,16 @@ pub async fn search(
             let model = cfg.model.trim().to_string();
             let dims = vector.len() as i32;
             let literal = vector_literal(&vector);
+            if let Err(err) = crate::commands::source_index::ensure_embedding_index(&client, "llmwiki_conversation_messages", dims).await {
+                eprintln!("[conversation] {err}");
+            }
             let n = params.len();
-            let sql = format!(
-                "SELECT id FROM llmwiki_conversation_messages WHERE {base} AND embedding_model = ${} AND dims = ${} \
-                 AND 1 - (embedding <=> ${n4}::text::vector) >= {MIN_SIMILARITY} \
-                 ORDER BY embedding <=> ${n4}::text::vector LIMIT 60",
-                n + 2,
-                n + 3,
-                n4 = n + 4
-            );
+            let sql = crate::commands::source_index::nearest_sql("llmwiki_conversation_messages", &base, n + 2, n + 3, dims, MIN_SIMILARITY, 60);
             let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
             for p in &params {
                 refs.push(p);
             }
             refs.push(&model);
-            refs.push(&dims);
             refs.push(&literal);
             let rows = client.query(sql.as_str(), &refs).await.map_err(|err| format!("conversation vector search failed: {err}"))?;
             for (rank, row) in rows.iter().enumerate() {

@@ -29,6 +29,7 @@ pub(crate) mod connectors;
 pub(crate) mod data_intel;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
+pub(crate) mod rate_limit;
 pub(crate) mod storage;
 
 use std::io::Read;

@@ -156,6 +156,17 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
         return events_entry(state, parts).await;
     }
 
+    // Per-caller limit, before sign-in and before taking a handler.
+    if let Some(limiter) = super::rate_limit::global().filter(|_| super::rate_limit::applies(&parts.path, &parts.headers)) {
+        if let Err(wait) = limiter.check(super::rate_limit::caller(&parts.headers), std::time::Instant::now()) {
+            let mut response = convert(error(429, "Too many requests; slow down")).await;
+            if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
+                response.headers_mut().insert("retry-after", value);
+            }
+            return response;
+        }
+    }
+
     let limit = if parts.path == "/api/v1/upload" { MAX_UPLOAD } else { MAX_JSON_BODY };
     let declared = head.headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > limit) {

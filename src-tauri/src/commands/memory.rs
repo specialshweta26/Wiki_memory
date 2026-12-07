@@ -1416,19 +1416,17 @@ async fn search_filtered(
     let mut fused: BTreeMap<i64, f64> = BTreeMap::new();
     let vector = embed_one(query, embedding).await;
     if let Some((model, dims, literal)) = vector.as_ref() {
+        // Through the HNSW index: the nearest memories, not every one in the project.
+        if let Err(err) = crate::commands::source_index::ensure_embedding_index(client, "llmwiki_memories", *dims).await {
+            eprintln!("[Memory] {err}");
+        }
         let n = params.len();
-        let sql = format!(
-            "SELECT id FROM llmwiki_memories WHERE {base} AND embedding_model = ${} AND dims = ${} \
-             AND 1 - (embedding::text::vector <=> ${n4}::text::vector) >= {MIN_SIMILARITY} \
-             ORDER BY embedding::text::vector <=> ${n4}::text::vector LIMIT {CANDIDATES}",
-            n + 2, n + 3, n4 = n + 4
-        );
+        let sql = crate::commands::source_index::nearest_sql("llmwiki_memories", &base, n + 2, n + 3, *dims, MIN_SIMILARITY, CANDIDATES as i64);
         let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
         for p in &params {
             refs.push(p);
         }
         refs.push(model);
-        refs.push(dims);
         refs.push(literal);
         let rows = client.query(sql.as_str(), &refs).await.map_err(|err| db("memory vector search", err))?;
         for (rank, row) in rows.iter().enumerate() {

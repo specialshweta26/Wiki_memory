@@ -447,6 +447,76 @@ pub(crate) async fn ensure_vector_index(client: &Client, url: &str, dims: i32) -
     Ok(())
 }
 
+/// An HNSW index on one table's embeddings of one size (memories, kept
+/// messages), so a vector search reads the nearest rows instead of every row
+/// of the project. Partial on `dims`, like the passages' index.
+///
+/// Building it on a large table takes minutes (3 minutes for 88k memories),
+/// so the first search that needs it starts the build in the background and
+/// goes on without it; searches use it once it exists. Never fails a search.
+pub(crate) async fn ensure_embedding_index(_client: &Client, table: &str, dims: i32) -> Result<(), String> {
+    static STARTED: OnceLock<std::sync::Mutex<BTreeSet<(String, i32)>>> = OnceLock::new();
+    let started = STARTED.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()));
+    let key = (table.to_string(), dims);
+    if dims <= 0 || dims > 4_000 {
+        return Ok(());
+    }
+    match started.lock() {
+        Ok(mut set) if !set.contains(&key) => {
+            set.insert(key.clone());
+        }
+        _ => return Ok(()),
+    }
+    let (expr, _) = vector_cast(dims);
+    let ops = if dims <= 2_000 { "vector_cosine_ops" } else { "halfvec_cosine_ops" };
+    // Serial build with a modest buffer: a parallel build's shared memory can
+    // exceed a container's /dev/shm and fail.
+    let sql = format!(
+        "BEGIN; SET LOCAL maintenance_work_mem = '256MB'; SET LOCAL max_parallel_maintenance_workers = 0; \
+         CREATE INDEX IF NOT EXISTS {table}_hnsw_{dims} ON {table} USING hnsw (({expr}) {ops}) WHERE dims = {dims}; COMMIT;"
+    );
+    let table = table.to_string();
+    db_runtime().spawn(async move {
+        let started_at = std::time::Instant::now();
+        let built = match active_client().await {
+            Ok(client) => client.batch_execute(&sql).await.map_err(|err| err.to_string()),
+            Err(err) => Err(err),
+        };
+        match built {
+            Ok(()) if started_at.elapsed().as_secs() >= 5 => {
+                eprintln!("[index] vector index on {table} ({dims} dims) built in {}s", started_at.elapsed().as_secs())
+            }
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("[index] vector index on {table} ({dims} dims) failed: {err}");
+                // Let a later search try again.
+                if let Some(set) = STARTED.get() {
+                    if let Ok(mut set) = set.lock() {
+                        set.remove(&(table.clone(), dims));
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The nearest rows of `table` (ids) to the query vector `$q`, closest first,
+/// at least `min_similarity` similar. Written so the HNSW index of
+/// `ensure_embedding_index` serves it: the sort is on the indexed expression
+/// with `dims` fixed, and the similarity cut is applied after the index scan
+/// (inside the scan, a row of another size could be cast before its `dims`
+/// is checked). `base` filters the table; `model` and `q` name parameters.
+pub(crate) fn nearest_sql(table: &str, base: &str, model: usize, q: usize, dims: i32, min_similarity: f64, limit: i64) -> String {
+    let (expr, cast) = vector_cast(dims);
+    format!(
+        "SELECT id FROM (SELECT id, {expr} <=> ${q}::text::{cast} AS distance FROM {table} \
+         WHERE {base} AND embedding_model = ${model} AND dims = {dims} \
+         ORDER BY {expr} <=> ${q}::text::{cast} LIMIT {limit}) nearest \
+         WHERE 1 - distance >= {min_similarity} ORDER BY distance"
+    )
+}
+
 pub fn project_key(project_path: &str) -> String {
     project_path.replace('\\', "/").trim_end_matches('/').to_string()
 }
