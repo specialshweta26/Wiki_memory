@@ -28,7 +28,7 @@ use crate::commands::extract_images::{extract_office_images, extract_pdf_images,
 use crate::commands::search::SearchEmbeddingConfig;
 use crate::commands::source_index::{
     active_client, embed_texts, embedding_usable, ensure_vector_index, project_key, sha256_hex,
-    source_rel_for, vector_literal, write_lock_for, project_xact_lock,
+    source_rel_for, vector_literal, project_write_lock, project_xact_lock,
 };
 
 /// Image passages use chunk indexes above this base so they never collide
@@ -442,7 +442,7 @@ async fn replace_image_chunks(
     }
     let dims = vectors.first().map(|v| v.len() as i32);
     let model = embedding.model.trim().to_string();
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("figure transaction failed: {err}"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;

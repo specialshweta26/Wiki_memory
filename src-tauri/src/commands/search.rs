@@ -316,10 +316,16 @@ pub async fn resolve_query_embedding(
     if let Some(embedding) = cached_query_embedding(&cache_key) {
         return Ok(Some(embedding));
     }
+    // Then the cache every server shares (Postgres), before paying for a call.
+    if let Some(embedding) = shared_query_embedding(&cache_key).await {
+        remember_query_embedding(cache_key, embedding.clone());
+        return Ok(Some(embedding));
+    }
     match fetch_embedding_with_retry(query, &cfg, 0).await {
         Ok(embedding) => {
             let embedding = validate_query_embedding(embedding)?;
-            remember_query_embedding(cache_key, embedding.clone());
+            remember_query_embedding(cache_key.clone(), embedding.clone());
+            share_query_embedding(&cache_key, cfg.model.trim(), &embedding).await;
             Ok(Some(embedding))
         }
         Err(err) => {
@@ -327,6 +333,81 @@ pub async fn resolve_query_embedding(
             Ok(None)
         }
     }
+}
+
+// ── Shared question-embedding cache (Postgres) ─────────────────────────
+//
+// Every server reads and writes one table, so a question embedded by one
+// instance (or before a restart) costs no second call to the embedding
+// service. Keyed by a SHA-256 of endpoint, model and question: the question
+// text itself is never stored. Rows live `SHARED_EMBEDDING_DAYS` days.
+// Without Postgres (the desktop without a source index) it is skipped, and
+// a slow or failed lookup never fails or holds up a search.
+
+const SHARED_EMBEDDINGS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llmwiki_query_embeddings (
+    key_hash   bytea       PRIMARY KEY,
+    model      text        NOT NULL,
+    dims       integer     NOT NULL,
+    embedding  real[]      NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llmwiki_query_embeddings_age ON llmwiki_query_embeddings (created_at);
+"#;
+const SHARED_EMBEDDING_DAYS: i32 = 30;
+/// Longest a shared lookup or write may take before the search goes on without it.
+const SHARED_EMBEDDING_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn shared_embedding_key(cache_key: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(cache_key.as_bytes()).to_vec()
+}
+
+async fn shared_query_embedding(cache_key: &str) -> Option<Vec<f32>> {
+    crate::commands::source_index::active_config()?;
+    let key = shared_embedding_key(cache_key);
+    let lookup = async {
+        let client = crate::commands::source_index::active_client().await.ok()?;
+        crate::commands::source_index::ensure_once(&client, "query_embeddings", SHARED_EMBEDDINGS_SQL).await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT embedding FROM llmwiki_query_embeddings WHERE key_hash = $1 AND created_at > now() - make_interval(days => $2)",
+                &[&key, &SHARED_EMBEDDING_DAYS],
+            )
+            .await
+            .ok()??;
+        let embedding: Vec<f32> = row.get(0);
+        (!embedding.is_empty()).then_some(embedding)
+    };
+    tokio::time::timeout(SHARED_EMBEDDING_WAIT, lookup).await.ok().flatten()
+}
+
+async fn share_query_embedding(cache_key: &str, model: &str, embedding: &[f32]) {
+    if crate::commands::source_index::active_config().is_none() {
+        return;
+    }
+    let key = shared_embedding_key(cache_key);
+    let dims = embedding.len() as i32;
+    let write = async {
+        let client = crate::commands::source_index::active_client().await.ok()?;
+        crate::commands::source_index::ensure_once(&client, "query_embeddings", SHARED_EMBEDDINGS_SQL).await.ok()?;
+        client
+            .execute(
+                "INSERT INTO llmwiki_query_embeddings (key_hash, model, dims, embedding) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (key_hash) DO UPDATE SET embedding = EXCLUDED.embedding, created_at = now()",
+                &[&key, &model, &dims, &embedding],
+            )
+            .await
+            .ok()?;
+        // Now and then, drop expired rows (about once per 4,000 writes).
+        if key.first().is_some_and(|b| *b == 0) && key.get(1).is_some_and(|b| *b < 16) {
+            let _ = client
+                .execute("DELETE FROM llmwiki_query_embeddings WHERE created_at < now() - make_interval(days => $1)", &[&SHARED_EMBEDDING_DAYS])
+                .await;
+        }
+        Some(())
+    };
+    let _ = tokio::time::timeout(SHARED_EMBEDDING_WAIT, write).await;
 }
 
 /// Recent query embeddings. One chat turn embeds the same question for the
@@ -1906,6 +1987,40 @@ fn vector_page_id(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question embedded by another server is read from Postgres instead
+    /// of calling the embedding service, and the question text is not stored.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn question_embeddings_are_shared_through_postgres() {
+        use crate::commands::source_index::{active_client, set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        // An endpoint nothing listens on: any real call would fail.
+        let cfg: SearchEmbeddingConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "endpoint": "http://127.0.0.1:9/v1/embeddings", "apiKey": "", "model": "shared-test"
+        }))
+        .unwrap();
+        let question = format!("Which warehouse ships to Pune? {}", uuid::Uuid::new_v4());
+        let cache_key = format!("{}\u{1f}{}\u{1f}{}", cfg.endpoint.trim(), cfg.model.trim(), question);
+        share_query_embedding(&cache_key, "shared-test", &[0.25, 0.5, 0.75]).await;
+        let found = resolve_query_embedding(&question, None, Some(cfg.clone())).await.unwrap();
+        assert_eq!(found, Some(vec![0.25, 0.5, 0.75]), "read from the shared cache, not the (dead) endpoint");
+        let client = active_client().await.unwrap();
+        let stored: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_query_embeddings WHERE key_hash = $1", &[&shared_embedding_key(&cache_key)])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(stored, 1);
+        let leaked: i64 = client
+            .query_one("SELECT count(*) FROM llmwiki_query_embeddings WHERE model = $1 AND embedding::text LIKE '%Pune%'", &[&"shared-test"])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(leaked, 0);
+        client.execute("DELETE FROM llmwiki_query_embeddings WHERE model = 'shared-test'", &[]).await.unwrap();
+    }
 
     #[test]
     fn rate_limits_and_server_errors_are_retried() {

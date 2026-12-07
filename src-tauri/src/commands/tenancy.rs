@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use crate::commands::source_index::{active_client, write_lock_for, project_xact_lock};
+use crate::commands::source_index::{active_client, project_write_lock, project_xact_lock};
 
 pub const KEY_PREFIX: &str = "lwk_";
 
@@ -222,7 +222,7 @@ pub async fn create_shared_workspace(org_id: &str, name: &str, project_path: &Pa
         owner_user_id: None,
         project_path: project_path.to_string_lossy().to_string(),
     };
-    let _guard = write_lock_for("tenancy").lock_owned().await;
+    let _guard = project_write_lock("tenancy").await;
     client
         .execute(
             "INSERT INTO llmwiki_workspaces (id, org_id, name, kind, project_path) VALUES ($1,$2,$3,'shared',$4)",
@@ -263,7 +263,7 @@ pub async fn create_user(org_id: &str, email: &str, name: &str, role: &str, work
         owner_user_id: Some(user.id.clone()),
         project_path: personal_path.to_string_lossy().to_string(),
     };
-    let _guard = write_lock_for("tenancy").lock_owned().await;
+    let _guard = project_write_lock("tenancy").await;
     client.batch_execute("BEGIN").await.map_err(|err| db("create user", err))?;
     if let Err(err) = project_xact_lock(&client, "tenancy").await {
         let _ = client.batch_execute("ROLLBACK").await;

@@ -25,7 +25,7 @@ use crate::agent::provider::{LlmClient, LlmConfig};
 use crate::agent::tools::trim_text;
 use crate::agent::types::AgentReference;
 use crate::commands::source_index::{
-    active_client, build_tsquery, page_label, project_key, sha256_hex, source_rel_for, write_lock_for, project_xact_lock,
+    active_client, build_tsquery, page_label, project_key, sha256_hex, source_rel_for, project_write_lock, project_xact_lock,
 };
 
 const DEFAULT_TENANT: &str = "local";
@@ -635,7 +635,7 @@ async fn extract_batch(client: &LlmClient, title: &str, batch: &[ChunkText], ont
 
 // ── Progress ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildProgress {
     /// `idle`, `running`, `done` or `error`.
@@ -653,18 +653,103 @@ fn progress_map() -> &'static Mutex<HashMap<String, BuildProgress>> {
     MAP.get_or_init(Default::default)
 }
 
-fn update_progress(key: &str, f: impl FnOnce(&mut BuildProgress)) {
-    if let Ok(mut map) = progress_map().lock() {
-        f(map.entry(key.to_string()).or_default());
+// Progress is also written to Postgres, so a status request that reaches
+// another server (behind a load balancer) sees the build too. Writes are
+// fire-and-forget and ordered by `seq`; the in-process copy answers when the
+// database can't.
+const PROGRESS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llmwiki_kg_build_progress (
+    project_key text        PRIMARY KEY,
+    progress    jsonb       NOT NULL,
+    seq         bigint      NOT NULL,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+"#;
+/// A build that hasn't reported for this long died with its server.
+const PROGRESS_STALE_MINUTES: i32 = 15;
+
+/// Strictly increasing across restarts: microseconds since the epoch, or one
+/// more than the last value when the clock hasn't moved on.
+fn progress_seq() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
     }
 }
 
-fn progress_for(key: &str) -> BuildProgress {
+fn update_progress(key: &str, f: impl FnOnce(&mut BuildProgress)) {
+    let snapshot = match progress_map().lock() {
+        Ok(mut map) => {
+            let entry = map.entry(key.to_string()).or_default();
+            f(entry);
+            entry.clone()
+        }
+        Err(_) => return,
+    };
+    let (key, seq) = (key.to_string(), progress_seq());
+    let Ok(json) = serde_json::to_string(&snapshot) else { return };
+    if crate::commands::source_index::active_config().is_none() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let saved = async {
+            let client = active_client().await?;
+            crate::commands::source_index::ensure_once(&client, "kg_build_progress", PROGRESS_SQL).await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "INSERT INTO llmwiki_kg_build_progress (project_key, progress, seq) VALUES ($1, $2::text::jsonb, $3) \
+                     ON CONFLICT (project_key) DO UPDATE SET progress = EXCLUDED.progress, seq = EXCLUDED.seq, updated_at = now() \
+                     WHERE llmwiki_kg_build_progress.seq < EXCLUDED.seq",
+                    &[&key, &json, &seq],
+                )
+                .await
+                .map_err(|e| e.to_string())
+        };
+        if let Err(err) = saved.await {
+            eprintln!("[KnowledgeGraph] build progress not shared: {err}");
+        }
+    });
+}
+
+fn local_progress(key: &str) -> BuildProgress {
     progress_map()
         .lock()
         .ok()
         .and_then(|map| map.get(key).cloned())
         .unwrap_or_else(|| BuildProgress { state: "idle".to_string(), ..BuildProgress::default() })
+}
+
+/// A project's graph build progress, whichever server runs it. A "running"
+/// build that stopped reporting is shown as interrupted.
+async fn progress_for(key: &str) -> BuildProgress {
+    let shared = async {
+        let client = active_client().await.ok()?;
+        crate::commands::source_index::ensure_once(&client, "kg_build_progress", PROGRESS_SQL).await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT progress::text, updated_at < now() - make_interval(mins => $2) FROM llmwiki_kg_build_progress WHERE project_key = $1",
+                &[&key, &PROGRESS_STALE_MINUTES],
+            )
+            .await
+            .ok()??;
+        let mut progress: BuildProgress = serde_json::from_str(row.get::<_, &str>(0)).ok()?;
+        if progress.state == "running" && row.get::<_, bool>(1) {
+            progress.state = "error".to_string();
+            progress.errors.push("the build stopped reporting (its server stopped); start it again".to_string());
+        }
+        Some(progress)
+    };
+    match shared.await {
+        Some(progress) => progress,
+        None => local_progress(key),
+    }
 }
 
 // ── Building ────────────────────────────────────────────────────────────
@@ -834,7 +919,7 @@ async fn clear_source_graph(client: &Client, key: &str, rel: &str) -> Result<(),
 
 async fn clear_sources_graph(client: &Client, key: &str, rels: &[String]) -> Result<(), String> {
     let db = |err: tokio_postgres::Error| db_error("graph clear failed", err);
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     let removed = client
         .execute("DELETE FROM llmwiki_kg_evidence WHERE project_key = $1 AND source_path = ANY($2)", &[&key, &rels])
         .await
@@ -878,7 +963,7 @@ pub(crate) async fn store_extractions(
     current_hashes: &[String],
     model: &str,
 ) -> Result<(usize, usize), String> {
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;
@@ -1510,7 +1595,7 @@ pub async fn store_record_graph(project_path: &str, source_path: &str, record: &
     let hashes: Vec<String> = chunks.iter().map(|c| c.hash.clone()).collect();
     let client = active_client().await?;
     ensure_schema(&client).await?;
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("graph transaction failed: {err}"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;
@@ -1628,7 +1713,9 @@ pub fn start_project_build(
     force: bool,
 ) -> Result<(), String> {
     let key = project_key(&project_path);
-    if progress_for(&key).state == "running" {
+    // This server's own builds (synchronous here); writes from builds on two
+    // servers are still serialised by the project write lock.
+    if local_progress(&key).state == "running" {
         return Err("A knowledge graph build is already running for this project".to_string());
     }
     update_progress(&key, |p| {
@@ -1686,7 +1773,7 @@ pub struct GraphStatus {
 
 pub async fn graph_status(project_path: &str) -> GraphStatus {
     let key = project_key(project_path);
-    let mut status = GraphStatus { progress: progress_for(&key), ..GraphStatus::default() };
+    let mut status = GraphStatus { progress: progress_for(&key).await, ..GraphStatus::default() };
     let result: Result<(), String> = async {
         let client = active_client().await?;
         ensure_schema(&client).await?;
@@ -3464,7 +3551,7 @@ pub(crate) async fn remap_resplit_evidence(
         )
         .await
         .map_err(|err| db_error("evidence lookup failed", err))?;
-    let _guard = super::source_index::write_lock_for(&key).lock_owned().await;
+    let _guard = super::source_index::project_write_lock(&key).await;
     for row in rows {
         let fact_id: i64 = row.get(0);
         let old_hash: String = row.get(1);

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::commands::knowledge_graph::{canonical_key, ensure_schema, load_ontology, normalize_predicate, phonetic_key, types_compatible};
-use crate::commands::source_index::{active_client, project_key, project_xact_lock, sha256_hex, write_lock_for};
+use crate::commands::source_index::{active_client, project_key, project_xact_lock, sha256_hex, project_write_lock};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS llmwiki_kg_conflicts (
@@ -434,7 +434,7 @@ pub async fn merge_entities(project_path: &str, keep: i64, merge: i64, reason: &
     let key = project_key(project_path);
     let client = active_client().await?;
     schema(&client).await?;
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(db("merge transaction failed"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;
@@ -606,7 +606,7 @@ pub async fn unmerge(project_path: &str, merge_id: i64) -> Result<UnmergeOutcome
     let key = project_key(project_path);
     let client = active_client().await?;
     schema(&client).await?;
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(db("unmerge transaction failed"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;

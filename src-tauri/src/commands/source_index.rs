@@ -306,7 +306,7 @@ impl deadpool_postgres::Connect for DbRuntimeConnect {
     }
 }
 
-fn make_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
+fn make_pool(url: &str, size: usize) -> Result<deadpool_postgres::Pool, String> {
     use deadpool_postgres::{Hook, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
     let config: tokio_postgres::Config = url.parse().map_err(|err| format!("Invalid Postgres URL: {err}"))?;
     // Each checkout drops connections whose driver died (e.g. its runtime
@@ -315,7 +315,7 @@ fn make_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
     // transaction it is a no-op.
     let manager = Manager::from_connect(config, DbRuntimeConnect, ManagerConfig { recycling_method: RecyclingMethod::Custom("ROLLBACK".into()) });
     Pool::builder(manager)
-        .max_size(pool_size())
+        .max_size(size)
         .runtime(Runtime::Tokio1)
         .wait_timeout(Some(POOL_WAIT))
         .create_timeout(Some(CONNECT_TIMEOUT))
@@ -365,6 +365,106 @@ pub(crate) fn write_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
 }
 
+/// A project's write lock, held across every server that shares the
+/// database: this process's mutex (so its own writers queue without each
+/// taking a connection) and then a Postgres advisory lock, held in an open
+/// transaction on a connection from a small pool of its own. Lock holders
+/// never use up the pool their work needs, and a server that dies releases
+/// its locks with its connections. Dropping the guard ends the transaction,
+/// which releases the advisory lock.
+///
+/// The advisory key differs from `project_xact_lock`'s, which writers may
+/// take inside their own transactions while holding this one.
+pub(crate) struct ProjectWriteLock {
+    _local: tokio::sync::OwnedMutexGuard<()>,
+    held: Option<deadpool_postgres::Object>,
+}
+
+impl ProjectWriteLock {
+    /// Whether other servers are kept out too (false without Postgres).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shared(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
+impl Drop for ProjectWriteLock {
+    fn drop(&mut self) {
+        if let Some(conn) = self.held.take() {
+            db_runtime().spawn(async move {
+                if let Err(err) = conn.batch_execute("ROLLBACK").await {
+                    eprintln!("[db] releasing a project lock failed: {err}");
+                }
+            });
+        }
+    }
+}
+
+/// A lock connection while it waits for the advisory lock; see `project_write_lock`.
+struct PendingLock(Option<deadpool_postgres::Object>);
+
+impl Drop for PendingLock {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            db_runtime().spawn(async move {
+                let _ = conn.cancel_token().cancel_query(tokio_postgres::NoTls).await;
+                let _ = conn.batch_execute("ROLLBACK").await;
+            });
+        }
+    }
+}
+
+/// Connections the lock pool may hold (`LLM_WIKI_DB_LOCK_POOL`, default 16):
+/// how many projects one server can be writing to at once.
+fn lock_pool_size() -> usize {
+    std::env::var("LLM_WIKI_DB_LOCK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 500)
+}
+
+fn lock_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
+    static POOL: OnceLock<std::sync::Mutex<Option<PoolEntry>>> = OnceLock::new();
+    let mut cell = POOL.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    match cell.as_ref() {
+        Some(entry) if entry.url == url => Ok(entry.pool.clone()),
+        _ => {
+            let pool = make_pool(url, lock_pool_size())?;
+            *cell = Some(PoolEntry { url: url.to_string(), pool: pool.clone() });
+            Ok(pool)
+        }
+    }
+}
+
+/// Take `key`'s write lock (see `ProjectWriteLock`). Without Postgres, or if
+/// the database can't be reached, only this process is kept out; the write
+/// that follows needs the database anyway and reports that error itself.
+pub(crate) async fn project_write_lock(key: &str) -> ProjectWriteLock {
+    let local = write_lock_for(key).lock_owned().await;
+    let held = match active_config().and_then(|cfg| cfg.url().map(str::to_string)) {
+        None => None,
+        Some(url) => {
+            let take = async {
+                let conn = lock_pool(&url)?.get().await.map_err(|err| format!("lock connection: {err}"))?;
+                conn.batch_execute("BEGIN").await.map_err(|err| err.to_string())?;
+                // Cancel-safe: if this wait is dropped (a request timed out or
+                // its client left), the queued lock request is cancelled and
+                // the transaction rolled back, instead of the lock being taken
+                // later by a connection nobody holds.
+                let mut pending = PendingLock(Some(conn));
+                let conn = pending.0.as_ref().expect("connection");
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 11))", &[&key]).await.map_err(|err| err.to_string())?;
+                Ok::<_, String>(pending.0.take().expect("connection"))
+            };
+            match take.await {
+                Ok(conn) => Some(conn),
+                Err(err) => {
+                    eprintln!("[db] project lock for {key} is local only: {err}");
+                    None
+                }
+            }
+        }
+    };
+    ProjectWriteLock { _local: local, held }
+}
+
 /// Inside a transaction: hold the project's advisory lock until it ends.
 pub(crate) async fn project_xact_lock(client: &Client, key: &str) -> Result<(), tokio_postgres::Error> {
     client.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 7))", &[&key]).await.map(|_| ())
@@ -381,7 +481,7 @@ async fn connect(url: &str) -> Result<Db, String> {
         match cell.as_ref() {
             Some(entry) if entry.url == url => entry.pool.clone(),
             _ => {
-                let pool = make_pool(url)?;
+                let pool = make_pool(url, pool_size())?;
                 *cell = Some(PoolEntry { url: url.to_string(), pool: pool.clone() });
                 pool
             }
@@ -1101,7 +1201,7 @@ pub async fn index_source(
     );
     let effective_from = crate::commands::doc_versions::parse_header_detail(&text).1;
 
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client
         .batch_execute("BEGIN")
         .await
@@ -1279,7 +1379,7 @@ pub async fn remove_sources(project_path: &str, source_paths: &[String]) -> Resu
     let rel = source_paths.iter().map(|p| source_rel_for(project_path, p)).collect::<Result<Vec<_>, _>>()?;
     let key = project_key(project_path);
     let client = active_client().await?;
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client
         .execute(
             "DELETE FROM llmwiki_source_chunks WHERE project_key = $1 AND source_path = ANY($2)",
@@ -1479,7 +1579,7 @@ async fn index_one_wiki(
         return Err(format!("embedding returned {} vectors for {} wiki chunks", vectors.len(), chunks.len()));
     }
     let dims = vectors.first().map(|v| v.len() as i32).unwrap_or(0);
-    let _guard = write_lock_for(&key).lock_owned().await;
+    let _guard = project_write_lock(&key).await;
     client.batch_execute("BEGIN").await.map_err(|err| format!("wiki index transaction failed: {err}"))?;
     if let Err(err) = project_xact_lock(&client, &key).await {
         let _ = client.batch_execute("ROLLBACK").await;
@@ -3837,6 +3937,47 @@ mod pool_tests {
         let free: bool = two.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 7))", &[&key_a]).await.unwrap().get(0);
         assert!(free, "released at commit");
         two.execute("SELECT pg_advisory_unlock(hashtextextended($1, 7))", &[&key_a]).await.unwrap();
+    }
+
+    /// The project write lock keeps out another server: one holding the
+    /// project's lock in its own transaction makes a writer here wait; when it
+    /// ends, the writer gets in; dropping the guard frees it for the others.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn project_write_lock_spans_servers() {
+        if !configure() {
+            return;
+        }
+        let key = format!("/tmp/write-lock-{}", uuid::Uuid::new_v4());
+        // "Another server": a plain connection taking the same advisory lock.
+        let other = active_client().await.unwrap();
+        other.batch_execute("BEGIN").await.unwrap();
+        other.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 11))", &[&key]).await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(300), project_write_lock(&key)).await;
+        assert!(waiting.is_err(), "a writer here must wait for the other server");
+        other.batch_execute("COMMIT").await.unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(5), project_write_lock(&key)).await.expect("gets in once the other server is done");
+        assert!(guard.shared(), "held in Postgres, not only in this process");
+        let free: bool = other.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 11))", &[&key]).await.unwrap().get(0);
+        assert!(!free, "the other server is kept out while held");
+        drop(guard);
+        let mut freed = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            freed = other.query_one("SELECT pg_try_advisory_lock(hashtextextended($1, 11))", &[&key]).await.unwrap().get(0);
+            if freed {
+                break;
+            }
+        }
+        assert!(freed, "released after the guard is dropped");
+        other.execute("SELECT pg_advisory_unlock(hashtextextended($1, 11))", &[&key]).await.unwrap();
+        // A writer's own transaction lock (seed 7) does not collide with it.
+        let guard = project_write_lock(&key).await;
+        let client = active_client().await.unwrap();
+        client.batch_execute("BEGIN").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), project_xact_lock(&client, &key)).await.expect("no self-deadlock").unwrap();
+        client.batch_execute("COMMIT").await.unwrap();
+        drop(guard);
     }
 
     /// An operation that returns early inside a transaction must not hand the
