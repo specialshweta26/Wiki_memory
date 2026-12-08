@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@tauri-apps/api/core"
-import { CheckCircle2, Database, GitBranch, Loader2, MessageSquareText, Network, Pencil, Plus, RefreshCw, ScanSearch, Sparkles, Trash2, Undo2 } from "lucide-react"
+import { CheckCircle2, Database, GitBranch, Loader2, MessageSquareText, Network, Pencil, Workflow, Plus, RefreshCw, ScanSearch, Sparkles, Trash2, Undo2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { MermaidDiagram } from "@/components/mermaid-diagram"
+import { ModelCanvasTab } from "@/components/data/model-canvas"
 import { useWikiStore } from "@/stores/wiki-store"
 import {
   lineageDiagram,
@@ -52,7 +53,7 @@ interface Overview {
   ontology: { approved: Version | null; draft: Version | null; versions: Version[] }
 }
 
-type Tab = "catalog" | "ontology" | "ask" | "lineage"
+type Tab = "catalog" | "model" | "ontology" | "ask" | "lineage"
 
 const ROLES = ["fact", "dimension", "master", "event", "link", "reference", "log", "other"]
 const KINDS = ["identifier", "foreign_key", "dimension", "measure", "date", "attribute", "text", "pii", "other"]
@@ -110,6 +111,7 @@ export function DataView() {
 
   const tabs: { id: Tab; icon: typeof Database; label: string }[] = [
     { id: "catalog", icon: Database, label: t("data.tabs.catalog") },
+    { id: "model", icon: Workflow, label: t("data.tabs.model") },
     { id: "ontology", icon: Network, label: t("data.tabs.ontology") },
     { id: "ask", icon: MessageSquareText, label: t("data.tabs.ask") },
     { id: "lineage", icon: GitBranch, label: t("data.tabs.lineage") },
@@ -152,6 +154,16 @@ export function DataView() {
           !error && <Loader2 className="h-5 w-5 animate-spin" />
         ) : tab === "catalog" ? (
           <CatalogTab overview={overview} busy={busy} run={run} projectPath={projectPath} openConnectors={() => setActiveView("settings")} />
+        ) : tab === "model" ? (
+          <ModelCanvasTab
+            projectPath={projectPath}
+            tables={overview.tables}
+            connectors={overview.connectors}
+            draft={overview.ontology.draft}
+            approved={overview.ontology.approved}
+            busy={busy}
+            run={run}
+          />
         ) : tab === "ontology" ? (
           <OntologyTab overview={overview} busy={busy} run={run} projectPath={projectPath} />
         ) : tab === "ask" ? (
