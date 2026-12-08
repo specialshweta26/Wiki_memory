@@ -67,6 +67,26 @@ export const memoryHistory = (projectPath: string, id: number) =>
   invoke<MemoryHistoryEntry[]>("memory_history_cmd", { projectPath, id })
 
 /** Memories waiting for approval (inferred, when approval is required). */
+/** What the knowledge graph learned from the person's conversations. */
+export interface ConversationGraph {
+  nodes: Array<{ id: number; name: string; entityType: string; description: string; memories: number; facts: number }>
+  facts: Array<{
+    id: number
+    source: number
+    target?: number | null
+    value?: string | null
+    predicate: string
+    statement: string
+    date?: string | null
+    sessionIds: string[]
+    quote: string
+  }>
+  memories: Array<{ id: number; content: string; kind: string; sessionId: string; entityIds: number[] }>
+  truncated: boolean
+}
+
+export const conversationGraph = (projectPath: string) => invoke<ConversationGraph>("memory_conversation_graph", { projectPath })
+
 export const listProposals = (projectPath: string) => invoke<AgentMemory[]>("memory_proposals", { projectPath })
 
 /** Approve a proposal, optionally with edited text; it becomes active. */

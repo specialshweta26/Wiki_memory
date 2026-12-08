@@ -57,6 +57,10 @@ fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Value, String
             let args: MemoryListArgs = parse(&args)?;
             to_json(block_on(crate::commands::memory::memory_list(args.project_path, args.include_replaced))?)
         }
+        "memory_conversation_graph" => {
+            let args: PathArgs = parse(&args)?;
+            to_json(block_on(crate::commands::memory_graph::memory_conversation_graph(args.project_path))?)
+        }
         "memory_add" => {
             let args: MemoryAddArgs = parse(&args)?;
             to_json(block_on(crate::commands::memory::memory_add(args.project_path, args.content, args.kind))?)

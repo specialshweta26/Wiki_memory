@@ -1275,6 +1275,18 @@
     "daysAgo": "{{count}} g fa"
   },
   "memory": {
+    "viewList": "Elenco",
+    "viewGraph": "Grafo",
+    "graphSearch": "Trova una persona o una cosa…",
+    "graphHint": "Le persone e le cose di cui parlano i tuoi ricordi e i fatti appresi dalle tue chat. Fai clic su un punto o una linea per i dettagli. I fatti dai documenti sono in Grafo → Evidenze.",
+    "graphCounts": "{{entities}} entità · {{facts}} fatti dalle chat · {{memories}} ricordi",
+    "graphEmpty": "Ancora niente. Chatta con l'assistente o aggiungi ricordi: le persone e le cose che nomini compariranno qui.",
+    "graphTruncated": "Sono mostrate le {{count}} entità più collegate.",
+    "graphFacts": "Dalle tue chat ({{count}})",
+    "graphNoFacts": "Ancora nessun fatto dalle chat.",
+    "graphMemories": "Ricordi ({{count}})",
+    "graphNoMemories": "Ancora nessun ricordo su questo.",
+    "graphClose": "Chiudi dettagli",
     "title": "Memoria",
     "subtitle": "Ciò che l'assistente ricorda di te, dalle chat e dall'API. La memoria orienta le risposte ma non viene mai citata come prova.",
     "search": "Cerca nei ricordi…",

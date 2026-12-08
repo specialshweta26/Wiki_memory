@@ -1275,6 +1275,18 @@
     "daysAgo": "{{count}} d ago"
   },
   "memory": {
+    "viewList": "List",
+    "viewGraph": "Graph",
+    "graphSearch": "Find a person or thing…",
+    "graphHint": "People and things your memories are about, and the facts learned from your chats. Click a dot or a line for details. Facts from documents are in Graph → Evidence.",
+    "graphCounts": "{{entities}} entities · {{facts}} facts from chats · {{memories}} memories",
+    "graphEmpty": "Nothing learned yet. Chat with the assistant, or add memories, and the people and things you mention appear here.",
+    "graphTruncated": "Showing the {{count}} most connected entities.",
+    "graphFacts": "From your chats ({{count}})",
+    "graphNoFacts": "No facts from chats yet.",
+    "graphMemories": "Memories ({{count}})",
+    "graphNoMemories": "No memories about this yet.",
+    "graphClose": "Close details",
     "title": "Memory",
     "subtitle": "What the assistant remembers about you, from chats and the API. Memory shapes answers but is never cited as evidence.",
     "search": "Search memories…",

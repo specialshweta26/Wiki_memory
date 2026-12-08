@@ -708,6 +708,7 @@ pub fn run() {
             commands::source_index::source_index_remove,
             commands::source_index::source_history_cmd,
             commands::memory::memory_list,
+            commands::memory_graph::memory_conversation_graph,
             commands::feedback::submit_answer_feedback,
             commands::feedback::list_answer_feedback,
             commands::memory::memory_add,

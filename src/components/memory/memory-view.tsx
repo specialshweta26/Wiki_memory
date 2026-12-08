@@ -7,6 +7,7 @@ import { MarkdownContent } from "@/components/chat/chat-message"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useChatStore } from "@/stores/chat-store"
 import { useAppDialog } from "@/stores/app-dialog-store"
+import { MemoryGraph } from "@/components/memory/memory-graph"
 import {
   MEMORY_KINDS,
   addMemory,
@@ -56,6 +57,21 @@ export function MemoryView() {
   const [profileOpen, setProfileOpen] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [mode, setMode] = useState<"list" | "graph">(() => {
+    try {
+      return localStorage.getItem("llm-wiki:memory-mode") === "graph" ? "graph" : "list"
+    } catch {
+      return "list"
+    }
+  })
+  const chooseMode = (next: "list" | "graph") => {
+    setMode(next)
+    try {
+      localStorage.setItem("llm-wiki:memory-mode", next)
+    } catch {
+      // per-viewer convenience only
+    }
+  }
 
   const refresh = useCallback(async () => {
     if (!projectPath) return
@@ -139,6 +155,18 @@ export function MemoryView() {
             <span className="ml-2 text-xs font-normal text-muted-foreground">{t("memory.count", { count: memories.length })}</span>
           </h2>
           <div className="flex items-center gap-1">
+            <div className="mr-1 flex items-center gap-0.5 rounded-md border p-0.5 text-xs">
+              {(["list", "graph"] as const).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => chooseMode(value)}
+                  className={`rounded px-2 py-0.5 ${mode === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
+                >
+                  {value === "list" ? t("memory.viewList") : t("memory.viewGraph")}
+                </button>
+              ))}
+            </div>
             <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => void refresh()} disabled={loading}>
               <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               {t("memory.refresh")}
@@ -158,6 +186,13 @@ export function MemoryView() {
         <p className="mt-1 text-xs text-muted-foreground">{t("memory.subtitle")}</p>
       </div>
 
+      {mode === "graph" ? (
+        <MemoryGraph
+          projectPath={projectPath}
+          chatExists={(id) => conversations.some((c) => c.id === id)}
+          onOpenChat={openChat}
+        />
+      ) : (
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
         {error && <div className="rounded-md border border-destructive/40 px-3 py-2 text-xs text-destructive">{error}</div>}
 
@@ -364,6 +399,7 @@ export function MemoryView() {
           </ul>
         )}
       </div>
+      )}
     </div>
   )
 }

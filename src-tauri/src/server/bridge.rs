@@ -436,6 +436,12 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let a: A = parse(args)?;
                 to_json(block_on(memory::list_memories(&path, &ctx.memory_scope(), 500, a.include_replaced.unwrap_or(false)))?)
             }
+            // The Memory view's graph: the signed-in person's memories, the
+            // entities they're linked to, and facts learned from their chats.
+            "memory_conversation_graph" => {
+                let path = project_path(false)?;
+                to_json(block_on(crate::commands::memory_graph::conversation_graph(&path, &ctx.memory_scope(), &ctx.identity.user.id, 250))?)
+            }
             "memory_add" => {
                 #[derive(Deserialize)]
                 struct A {

@@ -270,6 +270,166 @@ pub async fn link_existing(project_path: &str, limit: i64) -> Result<usize, Stri
     Ok(done)
 }
 
+// ── Graph view of what was learned from conversations ───────────────────
+
+/// An entity in the person's conversation graph.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationGraphNode {
+    pub id: i64,
+    pub name: String,
+    pub entity_type: String,
+    pub description: String,
+    /// Their memories about it, and facts from their chats that name it.
+    pub memories: usize,
+    pub facts: usize,
+}
+
+/// A fact learned from chats: subject → object (an entity, or a value).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationGraphFact {
+    pub id: i64,
+    pub source: i64,
+    pub target: Option<i64>,
+    pub value: Option<String>,
+    pub predicate: String,
+    pub statement: String,
+    pub date: Option<String>,
+    /// The chats it was learned from (session ids).
+    pub session_ids: Vec<String>,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationGraphMemory {
+    pub id: i64,
+    pub content: String,
+    pub kind: String,
+    pub session_id: String,
+    pub entity_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationGraph {
+    pub nodes: Vec<ConversationGraphNode>,
+    pub facts: Vec<ConversationGraphFact>,
+    pub memories: Vec<ConversationGraphMemory>,
+    /// More entities than `max_nodes`: the least connected were left out.
+    pub truncated: bool,
+}
+
+/// What the graph learned from one person's conversations: their memories
+/// (as the Memory list shows them) with the entities each is linked to, and
+/// the graph facts whose evidence is a chat (`conversations/<session id>`)
+/// that `viewer` may see. Facts from documents are left out; the Graph
+/// view's Evidence mode shows those.
+pub async fn conversation_graph(
+    project_path: &str,
+    scope: &crate::commands::memory::MemoryScope,
+    viewer: &str,
+    max_nodes: usize,
+) -> Result<ConversationGraph, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let listed = crate::commands::memory::list_memories(project_path, scope, 500, false).await?;
+    let client = crate::commands::source_index::active_client().await?;
+    ensure_graph(&client).await?;
+    let key = crate::commands::source_index::project_key(project_path);
+    let ids: Vec<i64> = listed.iter().map(|m| m.id).collect();
+    let mut links: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for row in client
+        .query("SELECT memory_id, entity_id FROM llmwiki_kg_memory_links WHERE memory_id = ANY($1) ORDER BY memory_id, entity_id", &[&ids])
+        .await
+        .map_err(|err| db("memory graph links", err))?
+    {
+        links.entry(row.get(0)).or_default().push(row.get(1));
+    }
+    let rows = client
+        .query(
+            "SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate, f.statement, f.valid_from, \
+                    array_agg(DISTINCT substr(e.source_path, 15) ORDER BY substr(e.source_path, 15)), min(e.quote) \
+             FROM llmwiki_kg_facts f JOIN llmwiki_kg_evidence e ON e.fact_id = f.id AND e.project_key = $1 \
+               AND e.retired_at IS NULL AND e.source_path LIKE 'conversations/%' \
+             WHERE f.project_key = $1 AND f.invalid_at IS NULL AND (cardinality(f.acl) = 0 OR $2 = ANY(f.acl)) \
+             GROUP BY f.id ORDER BY max(f.recorded_from) DESC, f.id DESC LIMIT 400",
+            &[&key, &viewer],
+        )
+        .await
+        .map_err(|err| db("conversation facts", err))?;
+    let facts: Vec<ConversationGraphFact> = rows
+        .into_iter()
+        .map(|row| ConversationGraphFact {
+            id: row.get(0),
+            source: row.get(1),
+            target: row.get(2),
+            value: row.get(3),
+            predicate: row.get(4),
+            statement: row.get(5),
+            date: row.get(6),
+            session_ids: row.get(7),
+            quote: row.get::<_, Option<String>>(8).unwrap_or_default(),
+        })
+        .collect();
+    let mut memory_count: BTreeMap<i64, usize> = BTreeMap::new();
+    for entity in links.values().flatten() {
+        *memory_count.entry(*entity).or_default() += 1;
+    }
+    let mut fact_count: BTreeMap<i64, usize> = BTreeMap::new();
+    for fact in &facts {
+        *fact_count.entry(fact.source).or_default() += 1;
+        if let Some(target) = fact.target {
+            *fact_count.entry(target).or_default() += 1;
+        }
+    }
+    let wanted: Vec<i64> = memory_count.keys().chain(fact_count.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let mut nodes: Vec<ConversationGraphNode> = client
+        .query(
+            "SELECT id, name, entity_type, description FROM llmwiki_kg_entities \
+             WHERE id = ANY($1) AND project_key = $2 AND (cardinality(acl) = 0 OR $3 = ANY(acl))",
+            &[&wanted, &key, &viewer],
+        )
+        .await
+        .map_err(|err| db("conversation entities", err))?
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.get(0);
+            ConversationGraphNode {
+                id,
+                name: row.get(1),
+                entity_type: row.get(2),
+                description: row.get(3),
+                memories: memory_count.get(&id).copied().unwrap_or(0),
+                facts: fact_count.get(&id).copied().unwrap_or(0),
+            }
+        })
+        .collect();
+    nodes.sort_by(|a, b| (b.memories + b.facts).cmp(&(a.memories + a.facts)).then(a.id.cmp(&b.id)));
+    let truncated = nodes.len() > max_nodes;
+    nodes.truncate(max_nodes);
+    let shown: BTreeSet<i64> = nodes.iter().map(|n| n.id).collect();
+    let facts = facts
+        .into_iter()
+        .filter(|f| shown.contains(&f.source) && f.target.is_none_or(|t| shown.contains(&t)))
+        .collect();
+    let memories = listed
+        .into_iter()
+        .map(|m| {
+            let entity_ids: Vec<i64> = links.remove(&m.id).unwrap_or_default().into_iter().filter(|e| shown.contains(e)).collect();
+            ConversationGraphMemory { id: m.id, content: m.content, kind: m.kind, session_id: m.session_id, entity_ids }
+        })
+        .filter(|m| !m.entity_ids.is_empty())
+        .collect();
+    Ok(ConversationGraph { nodes, facts, memories, truncated })
+}
+
+/// Desktop: the project's conversation graph (no per-person scope).
+#[tauri::command]
+pub async fn memory_conversation_graph(project_path: String) -> Result<ConversationGraph, String> {
+    conversation_graph(&project_path, &crate::commands::memory::MemoryScope::default(), "", 250).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +537,72 @@ mod tests {
     fn owner_acl_is_private_only_with_an_owner() {
         assert_eq!(owner_acl("  "), Vec::<String>::new());
         assert_eq!(owner_acl("usr_1"), vec!["usr_1".to_string()]);
+    }
+
+    /// The Memory view's graph: one person's memories and the facts learned
+    /// from their chats; not facts from documents, not another person's.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn conversation_graph_shows_only_the_persons_chats_against_postgres() {
+        use crate::commands::memory::{add_memory, MemoryScope, NewMemory};
+        use crate::commands::source_index::{set_active_config, tests::fake_embedding_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else {
+            return;
+        };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let embedding = fake_embedding_config();
+        let project = std::env::temp_dir().join(format!("llm-wiki-conv-graph-{}", uuid::Uuid::new_v4())).to_string_lossy().to_string();
+        let asha = MemoryScope { user_id: "asha".into(), ..Default::default() };
+        let ravi = MemoryScope { user_id: "ravi".into(), ..Default::default() };
+        let add = |content: &str, scope: &MemoryScope| NewMemory { content: content.into(), scope: scope.clone(), ..Default::default() };
+        let job = add_memory(&project, add("Jordan is a nurse at City Hospital", &asha), Some(&embedding)).await.unwrap();
+        let other = add_memory(&project, add("Jordan owes Ravi money", &ravi), Some(&embedding)).await.unwrap();
+
+        let client = crate::commands::source_index::active_client().await.unwrap();
+        let key = crate::commands::source_index::project_key(&project);
+        let jordan: i64 = client
+            .query_one("SELECT id FROM llmwiki_kg_entities WHERE project_key = $1 AND canonical_key = 'jordan'", &[&key])
+            .await
+            .unwrap()
+            .get(0);
+        let fact = |fact_key: &str, statement: &str, acl: Vec<String>, source: &str| {
+            let (client, key, statement, fact_key, source) = (&client, key.clone(), statement.to_string(), fact_key.to_string(), source.to_string());
+            async move {
+                let id: i64 = client
+                    .query_one(
+                        "INSERT INTO llmwiki_kg_facts (project_key, fact_key, subject_id, predicate, object_value, statement, acl) \
+                         VALUES ($1, $2, $3, 'works_at', 'City Hospital', $4, $5) RETURNING id",
+                        &[&key, &fact_key, &jordan, &statement, &acl],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                client
+                    .execute(
+                        "INSERT INTO llmwiki_kg_evidence (fact_id, project_key, source_path, chunk_index, quote) VALUES ($1, $2, $3, 0, 'quote')",
+                        &[&id, &key, &source],
+                    )
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        let mine = fact("a", "Jordan works at City Hospital", vec!["asha".into()], "conversations/chat-1").await;
+        let theirs = fact("b", "Jordan works nights", vec!["ravi".into()], "conversations/chat-2").await;
+        let document = fact("c", "Jordan is listed in the staff handbook", vec![], "raw/handbook.md").await;
+
+        let graph = conversation_graph(&project, &asha, "asha", 250).await.unwrap();
+        let memory_ids: Vec<i64> = graph.memories.iter().map(|m| m.id).collect();
+        assert_eq!(memory_ids, vec![job.id], "only Asha's memories");
+        assert!(!memory_ids.contains(&other.id));
+        let fact_ids: Vec<i64> = graph.facts.iter().map(|f| f.id).collect();
+        assert_eq!(fact_ids, vec![mine], "her chat's fact; not Ravi's ({theirs}), not the document's ({document})");
+        assert_eq!(graph.facts[0].session_ids, vec!["chat-1".to_string()]);
+        let node = graph.nodes.iter().find(|n| n.id == jordan).expect("Jordan is in the graph");
+        assert_eq!((node.memories, node.facts), (1, 1));
+        assert!(graph.memories[0].entity_ids.contains(&jordan));
+
+        crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+        client.execute("DELETE FROM llmwiki_kg_entities WHERE project_key = $1", &[&key]).await.unwrap();
     }
 }

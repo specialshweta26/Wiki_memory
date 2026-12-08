@@ -1275,6 +1275,18 @@
     "daysAgo": "{{count}} 天前"
   },
   "memory": {
+    "viewList": "列表",
+    "viewGraph": "图谱",
+    "graphSearch": "查找人或事物…",
+    "graphHint": "你的记忆涉及的人和事物，以及从你的聊天中学到的事实。点击圆点或连线查看详情。来自文档的事实在“图谱 → 证据”中。",
+    "graphCounts": "{{entities}} 个实体 · {{facts}} 条来自聊天的事实 · {{memories}} 条记忆",
+    "graphEmpty": "还没有内容。与助手聊天或添加记忆后，你提到的人和事物会显示在这里。",
+    "graphTruncated": "仅显示关联最多的 {{count}} 个实体。",
+    "graphFacts": "来自你的聊天（{{count}}）",
+    "graphNoFacts": "还没有来自聊天的事实。",
+    "graphMemories": "记忆（{{count}}）",
+    "graphNoMemories": "还没有关于它的记忆。",
+    "graphClose": "关闭详情",
     "title": "记忆",
     "subtitle": "助手从聊天和 API 中记住的关于你的信息。记忆会影响回答，但从不作为证据引用。",
     "search": "搜索记忆…",
