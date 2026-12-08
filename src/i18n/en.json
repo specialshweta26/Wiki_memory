@@ -1489,6 +1489,16 @@
       "other": "other"
     },
     "model": {
+      "guessed": "guessed",
+      "suggestedKeys": "Suggested keys ({{count}})",
+      "acceptedKeys": "{{count}} accepted",
+      "keysHint": "Foreign keys the database doesn't declare, guessed from column names and types, or by AI. Accept one and the canvas and sync use it.",
+      "guessByNames": "Guess from names",
+      "guessWithAi": "Guess with AI",
+      "accept": "Accept this key",
+      "reject": "Reject this key",
+      "keysFound": "{{count}} keys suggested ({{names}} from names, {{ai}} from AI).",
+      "keySource": {"names": "names", "ai": "AI", "names_ai": "names and AI"},
       "start": "Choose where your graph model starts",
       "manual": "Define manually",
       "manualHint": "Start with an empty canvas: add nodes, draw relationships and map each one to tables and keys.",

@@ -282,6 +282,8 @@ pub async fn catalog(project_path: &str) -> Result<Vec<CatalogTable>, String> {
             }
         }
     }
+    // Keys a person accepted from the guesses count as foreign keys.
+    super::data_keys::merge_accepted(&key, &mut tables).await?;
     Ok(tables)
 }
 
@@ -886,7 +888,58 @@ async fn map_tables_to_connectors(project_path: &str, model: &BusinessOntology) 
             }
         }
     }
+    // A relation backed by a key: rows of the key's table link to the
+    // other end's rows (named as the relation when it runs from them), so
+    // sync draws it even when the database never declared the key.
+    let mut links: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    for r in &model.relations {
+        let Some((table_ref, column)) = r.via.rsplit_once('.') else { continue };
+        let Some((connector, table)) = table_ref.split_once('/') else { continue };
+        let owner = |name: &str| model.entities.iter().find(|e| e.name == name);
+        let (Some(from), Some(to)) = (owner(&r.from), owner(&r.to)) else { continue };
+        let (other, forward) = if from.tables.iter().any(|t| t == table_ref) {
+            (to, true)
+        } else if to.tables.iter().any(|t| t == table_ref) {
+            (from, false)
+        } else {
+            continue;
+        };
+        let Some(target) = other.tables.iter().find_map(|t| t.split_once('/').filter(|(c, _)| *c == connector).map(|(_, t)| t.to_string())) else { continue };
+        let mut link = json!({ "column": column, "table": target });
+        if forward && !r.name.trim().is_empty() {
+            link["predicate"] = json!(crate::commands::knowledge_graph::type_token(&r.name));
+        }
+        links.entry(connector.to_string()).or_default().push((table.to_string(), link));
+    }
     let mut mapped = 0;
+    for c in connectors::list(project_path).await? {
+        if let Some(extra) = links.get(&c.connector) {
+            let mut config = c.config.clone();
+            let mut changed = false;
+            if let Some(records) = config.as_object_mut().map(|o| o.entry("records").or_insert_with(|| json!({}))).and_then(Value::as_object_mut) {
+                for (table, link) in extra {
+                    let spec = records.entry(table.clone()).or_insert_with(|| json!({}));
+                    let Some(spec) = spec.as_object_mut() else { continue };
+                    let list = spec.entry("relations").or_insert_with(|| json!([]));
+                    let Some(list) = list.as_array_mut() else { continue };
+                    match list.iter_mut().find(|x| x.get("column") == link.get("column")) {
+                        Some(existing) if existing == link => {}
+                        Some(existing) => {
+                            *existing = link.clone();
+                            changed = true;
+                        }
+                        None => {
+                            list.push(link.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                connectors::set_config(&c.id, project_path, &config).await?;
+            }
+        }
+    }
     for c in connectors::list(project_path).await? {
         let Some(tables) = by_connector.get(&c.connector) else { continue };
         let mut config = c.config.clone();
@@ -1226,6 +1279,7 @@ pub async fn overview(project_path: &str) -> Result<Value, String> {
         "changes": changes(project_path, 50).await?,
         "kpis": kpis(project_path).await?,
         "ontology": ontology(project_path).await?,
+        "keys": super::data_keys::list(project_path).await?,
     }))
 }
 

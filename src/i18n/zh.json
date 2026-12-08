@@ -1489,6 +1489,16 @@
       "other": "其他"
     },
     "model": {
+      "guessed": "推测",
+      "suggestedKeys": "建议的键（{{count}}）",
+      "acceptedKeys": "已接受 {{count}} 个",
+      "keysHint": "数据库未声明的外键，根据列名和类型推测，或由 AI 推测。接受后，画布和同步都会使用它。",
+      "guessByNames": "按名称推测",
+      "guessWithAi": "用 AI 推测",
+      "accept": "接受此键",
+      "reject": "拒绝此键",
+      "keysFound": "建议了 {{count}} 个键（按名称 {{names}} 个，来自 AI {{ai}} 个）。",
+      "keySource": {"names": "名称", "ai": "AI", "names_ai": "名称和 AI"},
       "start": "选择图模型的起点",
       "manual": "手动定义",
       "manualHint": "从空白画布开始：添加节点、绘制关系，并把每个元素映射到表和键。",

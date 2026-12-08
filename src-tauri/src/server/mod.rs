@@ -27,6 +27,7 @@ pub(crate) mod connector_runner;
 mod http;
 pub(crate) mod connectors;
 pub(crate) mod data_intel;
+pub(crate) mod data_keys;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
 pub(crate) mod rate_limit;

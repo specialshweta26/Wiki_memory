@@ -5,7 +5,7 @@ import { CheckCircle2, Database, GitBranch, Loader2, MessageSquareText, Network,
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { MermaidDiagram } from "@/components/mermaid-diagram"
-import { ModelCanvasTab } from "@/components/data/model-canvas"
+import { ModelCanvasTab, type KeyGuess } from "@/components/data/model-canvas"
 import { useWikiStore } from "@/stores/wiki-store"
 import {
   lineageDiagram,
@@ -51,6 +51,7 @@ interface Overview {
   changes: { connector: string; table: string; change: string; detail: string; at: string }[]
   kpis: { name: string; description?: string; formula?: string; tables?: string[]; status?: string }[]
   ontology: { approved: Version | null; draft: Version | null; versions: Version[] }
+  keys?: KeyGuess[]
 }
 
 type Tab = "catalog" | "model" | "ontology" | "ask" | "lineage"
@@ -161,6 +162,7 @@ export function DataView() {
             connectors={overview.connectors}
             draft={overview.ontology.draft}
             approved={overview.ontology.approved}
+            keys={overview.keys}
             busy={busy}
             run={run}
           />

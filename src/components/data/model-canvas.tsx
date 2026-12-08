@@ -14,6 +14,8 @@ import {
   Sparkles,
   Table2,
   Trash2,
+  Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react"
@@ -36,6 +38,18 @@ type Run = (key: string, action: () => Promise<string | void>) => Promise<void>
 type Version = { version: number; createdAt: string; model?: OntologyModel }
 type Selection = { kind: "node"; name: string } | { kind: "rel"; index: number } | null
 type Tool = "select" | "connect"
+/** A guessed foreign key (server/data_keys.rs). */
+export interface KeyGuess {
+  connector: string
+  table: string
+  column: string
+  refTable: string
+  refColumn: string
+  source: string
+  confidence: number
+  reason: string
+  status: "suggested" | "accepted" | "rejected"
+}
 
 const CARDINALITIES = ["one-to-one", "one-to-many", "many-to-one", "many-to-many"]
 const RADIUS = 34
@@ -81,12 +95,14 @@ export function ModelCanvasTab({
   connectors,
   draft,
   approved,
+  keys = [],
   busy,
   run,
 }: {
   projectPath: string
   tables: SchemaTable[]
   connectors: { id: string; connector: string; name: string }[]
+  keys?: KeyGuess[]
   draft: Version | null
   approved: Version | null
   busy: string | null
@@ -377,7 +393,8 @@ export function ModelCanvasTab({
       <div className="flex min-h-0 flex-1 overflow-hidden rounded-md border">
         {/* Data source: scanned tables and their columns. */}
         <aside className="w-60 shrink-0 overflow-y-auto border-r p-2 text-xs">
-          <div className="mb-1 font-medium">{t("data.model.dataSource")}</div>
+          <KeySuggestions keys={keys} busy={busy} run={run} projectPath={projectPath} />
+          <div className="mb-1 mt-3 font-medium">{t("data.model.dataSource")}</div>
           {tables.map((tb) => {
             const key = tableKey(tb)
             const owner = tableOwner.get(key)
@@ -411,7 +428,11 @@ export function ModelCanvasTab({
                       <li key={c.name} className="truncate font-mono">
                         {c.name}
                         {(tb.info.primaryKey ?? []).includes(c.name) && <span className="ml-1 text-[9px] text-amber-600">PK</span>}
-                        {(tb.info.foreignKeys ?? []).some((f) => f.columns.includes(c.name)) && <span className="ml-1 text-[9px] text-sky-600">FK</span>}
+                        {(tb.info.foreignKeys ?? []).some((f) => f.columns.includes(c.name)) && (
+                          <span className="ml-1 text-[9px] text-sky-600">
+                            FK{(tb.info.foreignKeys ?? []).some((f) => f.inferred && f.columns.includes(c.name)) ? ` (${t("data.model.guessed")})` : ""}
+                          </span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -830,6 +851,68 @@ function RelationPanel({
         <span className="text-muted-foreground">{t("data.description")}</span>
         <Input className="h-8 text-xs" value={relation.description ?? ""} onChange={(e) => onChange({ description: e.target.value })} />
       </label>
+    </div>
+  )
+}
+
+function KeySuggestions({ keys, busy, run, projectPath }: { keys: KeyGuess[]; busy: string | null; run: Run; projectPath: string }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(true)
+  const suggested = keys.filter((k) => k.status === "suggested")
+  const accepted = keys.filter((k) => k.status === "accepted").length
+  const review = (k: KeyGuess, status: KeyGuess["status"]) =>
+    run(`key-${k.table}.${k.column}`, () =>
+      invoke("data_keys_review", { projectPath, connector: k.connector, table: k.table, column: k.column, refTable: k.refTable, status }).then(() => undefined),
+    )
+  const infer = (ai: boolean) =>
+    run(ai ? "keys-ai" : "keys", async () => {
+      const r = await invoke<{ suggested: number; fromNames: number; fromAi: number }>("data_keys_infer", { projectPath, ai })
+      return t("data.model.keysFound", { count: r.suggested, names: r.fromNames, ai: r.fromAi })
+    })
+  return (
+    <div className="space-y-1.5 rounded-md border p-2">
+      <div className="flex items-center justify-between">
+        <button type="button" className="flex items-center gap-1 font-medium" onClick={() => setOpen((v) => !v)}>
+          {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          {t("data.model.suggestedKeys", { count: suggested.length })}
+        </button>
+        {accepted > 0 && <span className="text-[10px] text-muted-foreground">{t("data.model.acceptedKeys", { count: accepted })}</span>}
+      </div>
+      {open && (
+        <>
+          <p className="text-[10px] text-muted-foreground">{t("data.model.keysHint")}</p>
+          <div className="flex gap-1">
+            <Button size="sm" variant="outline" className="h-6 flex-1 px-1 text-[10px]" disabled={busy !== null} onClick={() => void infer(false)}>
+              {busy === "keys" ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Wand2 className="mr-1 h-3 w-3" />}
+              {t("data.model.guessByNames")}
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 flex-1 px-1 text-[10px]" disabled={busy !== null} onClick={() => void infer(true)}>
+              {busy === "keys-ai" ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
+              {t("data.model.guessWithAi")}
+            </Button>
+          </div>
+          <ul className="max-h-56 space-y-1 overflow-y-auto">
+            {suggested.map((k) => (
+              <li key={`${k.connector}/${k.table}.${k.column}>${k.refTable}`} className="rounded border px-1.5 py-1" title={k.reason}>
+                <div className="flex items-start gap-1">
+                  <span className="min-w-0 flex-1 break-all font-mono text-[10px]">
+                    {k.table}.{k.column} → {k.refTable}.{k.refColumn}
+                  </span>
+                  <button type="button" aria-label={t("data.model.accept")} title={t("data.model.accept")} disabled={busy !== null} onClick={() => void review(k, "accepted")}>
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  </button>
+                  <button type="button" aria-label={t("data.model.reject")} title={t("data.model.reject")} disabled={busy !== null} onClick={() => void review(k, "rejected")}>
+                    <X className="h-3.5 w-3.5 text-muted-foreground" />
+                  </button>
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  {Math.round(k.confidence * 100)}% · {t(`data.model.keySource.${k.source.replace("+", "_")}`, { defaultValue: k.source })} · {k.reason}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </div>
   )
 }

@@ -1489,6 +1489,16 @@
       "other": "altro"
     },
     "model": {
+      "guessed": "stimata",
+      "suggestedKeys": "Chiavi suggerite ({{count}})",
+      "acceptedKeys": "{{count}} accettate",
+      "keysHint": "Chiavi esterne che il database non dichiara, stimate da nomi e tipi delle colonne o con l'IA. Accettane una e la tela e la sincronizzazione la useranno.",
+      "guessByNames": "Stima dai nomi",
+      "guessWithAi": "Stima con l'IA",
+      "accept": "Accetta questa chiave",
+      "reject": "Rifiuta questa chiave",
+      "keysFound": "{{count}} chiavi suggerite ({{names}} dai nomi, {{ai}} dall'IA).",
+      "keySource": {"names": "nomi", "ai": "IA", "names_ai": "nomi e IA"},
       "start": "Scegli da dove parte il modello a grafo",
       "manual": "Definisci a mano",
       "manualHint": "Parti da una tela vuota: aggiungi nodi, disegna relazioni e collega ciascuno a tabelle e chiavi.",

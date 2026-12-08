@@ -618,6 +618,32 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let a: A = parse(args)?;
                 block_on(super::data_intel::save_draft(&path, &ctx.identity.user.id, &a.model, &a.note))
             }
+            // Guessed foreign keys (server/data_keys.rs).
+            "data_keys_infer" => {
+                #[derive(Deserialize, Default)]
+                struct A {
+                    #[serde(default)]
+                    ai: bool,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                let llm = if a.ai { Some(ctx.llm()?) } else { None };
+                block_on(super::data_keys::infer(&path, llm.as_ref()))
+            }
+            "data_keys_review" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct A {
+                    connector: String,
+                    table: String,
+                    column: String,
+                    ref_table: String,
+                    status: String,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                to_json(block_on(super::data_keys::review(&path, &ctx.identity.user.id, &a.connector, &a.table, &a.column, &a.ref_table, &a.status))?)
+            }
             "data_ontology_propose" => {
                 let path = project_path(true)?;
                 block_on(super::data_intel::propose(&path, &ctx.identity.user.id, &ctx.llm()?))
