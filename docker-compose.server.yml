@@ -25,6 +25,8 @@ services:
     environment:
       LLM_WIKI_DATABASE_URL: postgres://llmwiki:${POSTGRES_PASSWORD:-change-me}@db/llmwiki
       LLM_WIKI_INTERNAL_URL: http://server:8080
+      LLM_WIKI_NEO4J: http://neo4j:7474
+      LLM_WIKI_NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-me-neo4j}
     ports:
       - "8080:8080"
     volumes:
@@ -32,6 +34,21 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      neo4j:
+        condition: service_started
+    restart: unless-stopped
+
+  # Neo4j Community (GPLv3): the knowledge graph for Cypher (Graph → Cypher).
+  # Its browser is not published; reach it with an SSH tunnel to port 7474.
+  neo4j:
+    image: neo4j:5
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-change-me-neo4j}
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 512M
+      NEO4J_dbms_usage__report_enabled: "false"
+    volumes:
+      - neo4j:/data
     restart: unless-stopped
 
   # Builds wikis on the server, so imports continue after the browser closes.
@@ -49,3 +66,4 @@ services:
 volumes:
   db:
   data:
+  neo4j:

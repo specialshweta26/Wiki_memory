@@ -1181,6 +1181,36 @@
     "evidenceRetired": "Earlier revision",
     "modeWiki": "Wiki pages",
     "modeEvidence": "Evidence graph",
+    "modeCypher": "Cypher (Neo4j)",
+    "neo4j": {
+      "title": "Neo4j",
+      "refresh": "Обновить",
+      "openBrowser": "Открыть Neo4j Browser",
+      "state": {
+        "off": "Выключен",
+        "starting": "Запускается",
+        "ready": "Работает",
+        "unavailable": "Недоступен"
+      },
+      "intro": "Neo4j Community работает рядом с этим сервером. Общий граф знаний проекта копируется в него (сущности как :Entity плюс их тип, факты как связи), чтобы его можно было запрашивать на Cypher. Источником истины остаётся Postgres; факты из чатов одного человека не копируются.",
+      "syncProject": "Копировать граф этого проекта в Neo4j",
+      "synced": "Узлов: {{nodes}}, связей: {{relationships}}, синхронизировано {{when}}",
+      "notSynced": "Ещё не синхронизировано",
+      "syncNow": "Синхронизировать",
+      "syncHint": "Копия обновляется каждые несколько минут, если граф изменился. При отключении копия удаляется.",
+      "adminsOnly": "Консоль Cypher доступна администраторам организации в установке с одной организацией: Neo4j Community не может ограничить, что читает запрос.",
+      "run": "Выполнить (⌘/Ctrl+Enter)",
+      "readOnly": "Только чтение; $project — этот проект.",
+      "rows": "Строк: {{count}} за {{ms}} мс",
+      "truncated": "показаны первые 500",
+      "examples": {
+        "overview": "Обзор",
+        "types": "Типы узлов",
+        "relationships": "Типы связей",
+        "connected": "Самые связанные",
+        "path": "Путь между двумя"
+      }
+    },
     "evidenceSearchPlaceholder": "Search a person, place, organisation or question…",
     "evidenceSearch": "Search",
     "evidenceOverview": "Overview",

@@ -28,6 +28,7 @@ mod http;
 pub(crate) mod connectors;
 pub(crate) mod data_intel;
 pub(crate) mod data_keys;
+pub(crate) mod neo4j;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
 pub(crate) mod rate_limit;
@@ -240,6 +241,7 @@ pub fn run() -> Result<(), String> {
     }
     secrets::init(&config.data_dir);
     connector_runner::start(&config);
+    neo4j::start(&config);
     start_memory_consolidation(&config);
     block_on(http::serve(config))
 }

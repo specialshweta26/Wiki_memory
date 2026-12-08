@@ -1181,6 +1181,36 @@
     "evidenceRetired": "早期版本",
     "modeWiki": "Wiki 页面",
     "modeEvidence": "证据图谱",
+    "modeCypher": "Cypher（Neo4j）",
+    "neo4j": {
+      "title": "Neo4j",
+      "refresh": "刷新",
+      "openBrowser": "打开 Neo4j Browser",
+      "state": {
+        "off": "已关闭",
+        "starting": "启动中",
+        "ready": "运行中",
+        "unavailable": "不可用"
+      },
+      "intro": "Neo4j Community 与本服务器一起运行。项目的共享知识图谱会复制到其中（实体为 :Entity 加上其类型，事实为关系），以便用 Cypher 查询。Postgres 仍是唯一可信来源；从某个人聊天中学到的事实不会被复制。",
+      "syncProject": "把此项目的图谱复制到 Neo4j",
+      "synced": "{{nodes}} 个节点、{{relationships}} 条关系，同步于 {{when}}",
+      "notSynced": "尚未同步",
+      "syncNow": "立即同步",
+      "syncHint": "图谱变化时每隔几分钟刷新一次。关闭后会删除副本。",
+      "adminsOnly": "Cypher 控制台仅供单组织安装中的组织管理员使用：Neo4j Community 无法限制查询读取的内容。",
+      "run": "运行（⌘/Ctrl+Enter）",
+      "readOnly": "只读；$project 表示此项目。",
+      "rows": "{{count}} 行，用时 {{ms}} 毫秒",
+      "truncated": "仅显示前 500 行",
+      "examples": {
+        "overview": "概览",
+        "types": "节点类型",
+        "relationships": "关系类型",
+        "connected": "连接最多",
+        "path": "两者之间的路径"
+      }
+    },
     "evidenceSearchPlaceholder": "搜索人物、地点、组织或问题…",
     "evidenceSearch": "搜索",
     "evidenceOverview": "总览",

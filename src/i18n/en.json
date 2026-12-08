@@ -1181,6 +1181,36 @@
     "evidenceRetired": "Earlier revision",
     "modeWiki": "Wiki pages",
     "modeEvidence": "Evidence graph",
+    "modeCypher": "Cypher (Neo4j)",
+    "neo4j": {
+      "title": "Neo4j",
+      "refresh": "Refresh",
+      "openBrowser": "Open Neo4j Browser",
+      "state": {
+        "off": "Off",
+        "starting": "Starting",
+        "ready": "Running",
+        "unavailable": "Unavailable"
+      },
+      "intro": "Neo4j Community runs beside this server. A project's shared knowledge graph is copied into it (entities as :Entity plus their type, facts as relationships) so you can query it with Cypher. Postgres stays the source of truth; facts learned from one person's chats are never copied.",
+      "syncProject": "Copy this project's graph to Neo4j",
+      "synced": "{{nodes}} nodes and {{relationships}} relationships, synced {{when}}",
+      "notSynced": "Not synced yet",
+      "syncNow": "Sync now",
+      "syncHint": "It is refreshed every few minutes when the graph changes. Turning it off removes the copy.",
+      "adminsOnly": "The Cypher console is for organization admins on a single-organization installation: Neo4j Community cannot limit what a query reads.",
+      "run": "Run (⌘/Ctrl+Enter)",
+      "readOnly": "Read-only; $project is this project.",
+      "rows": "{{count}} rows in {{ms}} ms",
+      "truncated": "first 500 shown",
+      "examples": {
+        "overview": "Overview",
+        "types": "Node types",
+        "relationships": "Relationship types",
+        "connected": "Most connected",
+        "path": "Path between two"
+      }
+    },
     "evidenceSearchPlaceholder": "Search a person, place, organisation or question…",
     "evidenceSearch": "Search",
     "evidenceOverview": "Overview",

@@ -618,6 +618,40 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let a: A = parse(args)?;
                 block_on(super::data_intel::save_draft(&path, &ctx.identity.user.id, &a.model, &a.note))
             }
+            // Neo4j copy of the graph (server/neo4j.rs). Cypher reads every
+            // synced project, so only org admins of a one-organization install.
+            "neo4j_status" => {
+                let path = project_path(false)?;
+                let can = ctx.identity.user.role == "admin" && block_on(super::neo4j::single_org())?;
+                block_on(super::neo4j::status(&path, can))
+            }
+            "neo4j_set" => {
+                #[derive(Deserialize)]
+                struct A {
+                    enabled: bool,
+                }
+                let path = project_path(true)?;
+                let a: A = parse(args)?;
+                block_on(super::neo4j::set_enabled(&path, &ctx.identity.user.org_id, &ctx.identity.user.id, a.enabled))
+            }
+            "neo4j_sync" => {
+                let path = project_path(true)?;
+                block_on(super::neo4j::sync_now(&path))
+            }
+            "neo4j_query" => {
+                #[derive(Deserialize)]
+                struct A {
+                    cypher: String,
+                    #[serde(default)]
+                    params: Option<serde_json::Map<String, serde_json::Value>>,
+                }
+                let path = project_path(false)?;
+                if ctx.identity.user.role != "admin" || !block_on(super::neo4j::single_org())? {
+                    return Err("Cypher queries are for organization admins on a single-organization installation: Neo4j Community cannot limit what a query reads".into());
+                }
+                let a: A = parse(args)?;
+                block_on(super::neo4j::query(&path, &a.cypher, a.params.as_ref()))
+            }
             // Guessed foreign keys (server/data_keys.rs).
             "data_keys_infer" => {
                 #[derive(Deserialize, Default)]

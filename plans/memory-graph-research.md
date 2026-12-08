@@ -668,6 +668,46 @@ every search updates the recency stamp, and recency feeds into ranking.
   every word. They should get the same common-word rule if they show up
   under load.
 
+## 9. Neo4j Community beside the server (2026-12-08)
+
+Neo4j Community 5.26 (GPLv3) runs next to the server, so the knowledge
+graph can be queried with Cypher without depending on an Aura plan.
+Postgres stays the source of truth. The code is in `server/neo4j.rs`.
+
+- **Starts with the server.** When `LLM_WIKI_NEO4J` is unset or set to
+  `managed`, the server ensures a Docker container named `llmwiki-neo4j`
+  (from `neo4j:5`) is running.
+  - Its ports are bound to 127.0.0.1, and its data lives under the data
+    folder.
+  - The password is generated once and stored in a file only the owner
+    can read; it is never passed on the command line.
+  - The container keeps running when the server stops, like Postgres.
+  - A URL instead of `managed` uses a Neo4j run elsewhere (the compose
+    file's `neo4j` service). `off` turns it off.
+- **What is copied.** Projects opt in, and only their shared graph is
+  copied: entities and current facts with an empty ACL. Facts learned
+  from one person's chats stay out.
+  - Each entity becomes an `:Entity` node plus a label for its type
+    (`:Person`).
+  - Each fact becomes a relationship typed by its predicate (`PART_OF`),
+    or points to a `:Value` node for a literal value.
+  - Every element carries `project` and `pg_id`.
+  - The copy is refreshed every 5 minutes when the graph's fingerprint
+    changes, or on demand. A Postgres advisory lock stops two servers
+    syncing the same project at once.
+- **Querying.** The Cypher console sends `Access-Mode: READ`, so Neo4j
+  itself refuses writes, and returns at most 500 rows. It is available
+  to org admins of a single-organization installation only, because
+  Neo4j Community cannot limit what a query reads.
+- **Measured on the Company project.**
+  - First sync: about 70 s, including Neo4j's own start-up. It copied
+    16,231 nodes (11,820 entities and about 4,400 values) and 19,347
+    relationships, matching the 19,347 shared facts.
+  - Queries: a node-type count took 16 ms; a 100-row graph query took
+    84 ms.
+  - A `CREATE` query was refused: "Writing in read access mode not
+    allowed".
+
 ## Sources
 
 - Mem0 paper, arXiv 2504.19413; Mem0 OSS v2→v3 migration (graph memory removed from OSS): docs.mem0.ai/migration/oss-v2-to-v3
