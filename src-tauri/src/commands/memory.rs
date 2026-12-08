@@ -26,7 +26,7 @@
 //!   similar existing memories under small integer ids, so the model cannot
 //!   invent ids, and may only ADD or REPLACE.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -724,8 +724,8 @@ pub(crate) async fn reembed_missing(client: &Client, key: &str, embedding: Optio
 // ── Write ───────────────────────────────────────────────────────────────
 
 /// Store one memory as given (no LLM). An existing active memory in the
-/// same scope with the same words, or embedding similarity ≥ 0.92, is
-/// refreshed instead of duplicated.
+/// same scope with the same words, or embedding similarity ≥ 0.92 without
+/// other numbers or names (`swaps_values`), is refreshed instead of duplicated.
 pub async fn add_memory(project_path: &str, input: NewMemory, embedding: Option<&SearchEmbeddingConfig>) -> Result<MemoryEvent, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
@@ -885,15 +885,43 @@ async fn find_duplicate(
     if ids.is_empty() {
         return Ok(None);
     }
-    let best = client
-        .query_opt(
+    // The nearest few, not just one: a true repeat may sit just behind a
+    // look-alike with other values.
+    let near = client
+        .query(
             "SELECT id, content, 1 - (embedding::text::vector <=> $4::text::vector) FROM llmwiki_memories \
-             WHERE id = ANY($1) AND embedding_model = $2 AND dims = $3 ORDER BY embedding::text::vector <=> $4::text::vector LIMIT 1",
+             WHERE id = ANY($1) AND embedding_model = $2 AND dims = $3 ORDER BY embedding::text::vector <=> $4::text::vector LIMIT 3",
             &[&ids, model, dims, literal],
         )
         .await
         .map_err(|err| db("memory similarity", err))?;
-    Ok(best.filter(|row| row.get::<_, f64>(2) >= DUPLICATE_SIMILARITY).map(|row| (row.get(0), row.get(1))))
+    Ok(near
+        .iter()
+        .filter(|row| row.get::<_, f64>(2) >= DUPLICATE_SIMILARITY)
+        .find(|row| !swaps_values(content, row.get::<_, &str>(1)))
+        .map(|row| (row.get(0), row.get(1))))
+}
+
+/// Numbers and names in a text: what tells one fact from a look-alike.
+fn distinctive_parts(text: &str) -> BTreeSet<String> {
+    let mut parts: BTreeSet<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+        .map(str::to_lowercase)
+        .collect();
+    parts.extend(entity_keys(text));
+    parts
+}
+
+/// Two similar texts state different facts when each has a number or name
+/// the other lacks ("PIN is 1234" / "PIN is 5678", "Asha lives in Pune" /
+/// "Ravi lives in Pune"). One only adding detail to the other ("the support
+/// group" / "the LGBTQ support group") is still the same fact. Embeddings
+/// alone rate such pairs above `DUPLICATE_SIMILARITY`, and the new fact was
+/// dropped as a repeat.
+fn swaps_values(a: &str, b: &str) -> bool {
+    let (x, y) = (distinctive_parts(a), distinctive_parts(b));
+    x.difference(&y).next().is_some() && y.difference(&x).next().is_some()
 }
 
 /// Scope column must equal the given value, or be empty when none is given,
@@ -2247,6 +2275,19 @@ pub async fn memory_profile(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn look_alikes_with_other_values_are_not_repeats() {
+        assert!(swaps_values("The user's PIN is 1234.", "The user's PIN is 5678."));
+        assert!(swaps_values("Asha lives in Pune.", "Ravi lives in Pune."));
+        assert!(swaps_values(
+            "Loadtest: Gustav38x0 from Quito collects teapots number 3800.",
+            "Loadtest: Hiroko7x0 from Lisbon collects kites number 700."
+        ));
+        assert!(!swaps_values("User likes hiking on weekends.", "User enjoys hiking at weekends."), "a paraphrase");
+        assert!(!swaps_values("Caroline went to the support group on 7 May.", "Caroline went to the LGBTQ support group on 7 May 2023."), "only more detail");
+        assert!(!swaps_values("Melanie ran a charity race.", "Melanie ran a charity race."));
+    }
+
     use super::*;
 
     #[test]
