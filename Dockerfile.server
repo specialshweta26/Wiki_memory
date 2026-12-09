@@ -10,6 +10,15 @@ RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build:server-web
 
+# MCP over Streamable HTTP, started on loopback by the web server.
+FROM node:22-bookworm AS mcp
+WORKDIR /app/mcp
+COPY mcp-server/package.json mcp-server/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY mcp-server/tsconfig.json ./
+COPY mcp-server/src ./src
+RUN npm run build && npm prune --omit=dev --ignore-scripts
+
 # 2. Server binary. The crate still links Tauri, so the GTK/WebKit
 #    development libraries are needed to build (not to run a window).
 FROM rust:1-bookworm AS server
@@ -26,7 +35,7 @@ COPY src/lib/source-watch-defaults.json ./src/lib/source-watch-defaults.json
 # build is used for both.
 COPY --from=web /app/dist-web ./dist
 # The desktop bundle lists the MCP server as a resource (tauri.linux.conf.json);
-# Tauri's build script checks those paths exist. The server does not ship it.
+# Tauri checks these paths; the hosted MCP bridge is built separately.
 COPY mcp-server/package.json ./mcp-server/package.json
 RUN mkdir -p mcp-server/dist mcp-server/node_modules
 # Thin LTO and fewer parallel jobs: the desktop profile (full LTO, one
@@ -49,6 +58,10 @@ COPY src-tauri/pdfium/libpdfium.so src-tauri/pdfium/libpdfium-arm64.so /tmp/pdfi
 RUN if [ "$TARGETARCH" = "arm64" ]; then cp /tmp/pdfium/libpdfium-arm64.so /usr/local/lib/libpdfium.so; \
     else cp /tmp/pdfium/libpdfium.so /usr/local/lib/libpdfium.so; fi && rm -rf /tmp/pdfium
 COPY --from=web /app/dist-web /srv/llm-wiki/web
+COPY --from=mcp /usr/local/bin/node /usr/local/bin/node
+COPY --from=mcp /app/mcp/package.json /srv/llm-wiki/mcp/package.json
+COPY --from=mcp /app/mcp/dist /srv/llm-wiki/mcp/dist
+COPY --from=mcp /app/mcp/node_modules /srv/llm-wiki/mcp/node_modules
 # Connectors (databases, SaaS) run in a Python the server starts: the SDK's
 # runner with dlt, and drivers for Postgres, MySQL and Databricks. Add other
 # drivers here (e.g. snowflake-sqlalchemy) for other sources.
@@ -60,6 +73,7 @@ RUN python3 -m venv /opt/connectors \
          psycopg2-binary pymysql databricks-sql-connector databricks-sqlalchemy \
     && rm -rf /tmp/llmwiki-sdk
 ENV LLM_WIKI_CONNECTOR_PYTHON=/opt/connectors/bin/python
+ENV LLM_WIKI_MCP_ENTRY=/srv/llm-wiki/mcp/dist/src/http.js
 ENV LLM_WIKI_BIND=0.0.0.0:8080 \
     LLM_WIKI_DATA_DIR=/var/lib/llm-wiki/data \
     LLM_WIKI_WEB_DIR=/srv/llm-wiki/web \

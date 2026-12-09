@@ -894,6 +894,9 @@
         "never": "Mai"
       },
       "apiServer": {
+        "hostedDescription": "Collega un client MCP a questo spazio di lavoro con una chiave API personale. Crea una chiave per copiare la configurazione del client.",
+        "hostedEndpoint": "Usa questo endpoint Streamable HTTP con la tua chiave API come token bearer nell’intestazione Authorization.",
+        "hostedManageKeys": "Gestisci chiavi API",
         "title": "API + MCP",
         "description": "Esponi Agilitas-Mind ai tuoi strumenti tramite l'API HTTP locale e, se vuoi, tramite il server MCP incluso per i client agent.",
         "enable": "Attiva l'API HTTP locale",

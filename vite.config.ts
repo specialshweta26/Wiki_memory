@@ -5,6 +5,7 @@ import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 
 const host = process.env.TAURI_DEV_HOST
+const serverTarget = process.env.LLM_WIKI_SERVER_URL || "http://127.0.0.1:8080"
 
 // Read version from package.json at config-load time so the Settings
 // UI can show the running app version without duplicating the string.
@@ -51,7 +52,7 @@ export default defineConfig(async ({ mode }) => ({
     port: mode === "web" || mode === "server" ? 5173 : 1420,
     strictPort: mode !== "web",
     // `npm run dev:server`: API calls go to a running llm-wiki-server.
-    proxy: mode === "server" ? { "/api": process.env.LLM_WIKI_SERVER_URL || "http://127.0.0.1:8080" } : undefined,
+    proxy: mode === "server" ? { "/api": serverTarget, "/mcp": serverTarget } : undefined,
     host: host || false,
     hmr: host
       ? {

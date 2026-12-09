@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Copy, KeyRound, Trash2, X } from "lucide-react"
+import { useTranslation } from "react-i18next"
+import { Button } from "@/components/ui/button"
 import { serverJson } from "@/web/shims/server"
 import { timeAgo } from "@/web/admin-console"
 
@@ -36,6 +38,18 @@ export function mcpConfigFor(origin: string, key: string): string {
   )
 }
 
+export function httpMcpConfigFor(origin: string, key: string): string {
+  return JSON.stringify({
+    mcpServers: {
+      "llm-wiki": {
+        type: "http",
+        url: new URL("/mcp", origin).href,
+        headers: { Authorization: `Bearer ${key}` },
+      },
+    },
+  }, null, 2)
+}
+
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [done, setDone] = useState(false)
   return (
@@ -51,6 +65,31 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       <Copy className="h-3.5 w-3.5" />
       {done ? "Copied" : label}
     </button>
+  )
+}
+
+export function HostedMcpSection() {
+  const { t } = useTranslation()
+  const [keysOpen, setKeysOpen] = useState(false)
+  return (
+    <section className="space-y-4">
+      <div>
+        <h2 className="text-lg font-semibold">{t("settings.sections.apiServer.title")}</h2>
+        <p className="text-sm text-muted-foreground">{t("settings.sections.apiServer.hostedDescription")}</p>
+      </div>
+      <div>
+        <p className="mb-2 text-sm text-muted-foreground">{t("settings.sections.apiServer.hostedEndpoint")}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="break-all rounded-md bg-muted px-3 py-2 text-xs">{new URL("/mcp", window.location.origin).href}</code>
+          <CopyButton text={new URL("/mcp", window.location.origin).href} label={t("settings.sections.apiServer.copy")} />
+        </div>
+      </div>
+      <Button type="button" variant="outline" onClick={() => setKeysOpen(true)}>
+        <KeyRound className="h-4 w-4" />
+        {t("settings.sections.apiServer.hostedManageKeys")}
+      </Button>
+      {keysOpen && <ApiKeysDialog onClose={() => setKeysOpen(false)} />}
+    </section>
   )
 }
 
@@ -94,12 +133,14 @@ export function ApiKeysDialog({ onClose }: { onClose: () => void }) {
             <div className="space-y-2 rounded-md border border-primary/40 bg-primary/5 p-3">
               <div className="font-medium">Copy your key now. It won't be shown again.</div>
               <code className="block break-all rounded bg-muted px-2 py-1 text-xs">{fresh}</code>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <CopyButton text={fresh} label="Copy key" />
-                <CopyButton text={mcpConfigFor(origin, fresh)} label="Copy MCP settings" />
+                <CopyButton text={httpMcpConfigFor(origin, fresh)} label="Copy HTTP MCP settings" />
+                <CopyButton text={mcpConfigFor(origin, fresh)} label="Copy local bridge settings" />
               </div>
               <p className="text-xs text-muted-foreground">
-                The MCP settings go in Claude's <code>mcpServers</code> configuration. Replace the path with where llm_wiki is on your computer.
+                For direct access, use Streamable HTTP at <code>{new URL("/mcp", origin).href}</code> with the API key as an Authorization bearer token.
+                For a stdio client, use the local bridge settings and replace the path with where you built the MCP bridge.
               </p>
               <button type="button" className="text-xs underline" onClick={() => setFresh(null)}>
                 Done

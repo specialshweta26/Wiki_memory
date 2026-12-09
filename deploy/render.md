@@ -22,6 +22,14 @@ All of these are paid Render plans (disks need one). Change the plans in
 4. **Apply.** The first server build compiles the Rust server in Docker and takes a while.
 5. Open `https://memoryx.onrender.com` (the web service's URL) and sign in as the admin.
 
+## Connect an MCP client
+
+In **Settings → API + MCP**, create a personal API key. Point your client's
+Streamable HTTP connection at `https://memoryx.onrender.com/mcp` and set its
+`Authorization: Bearer lwk_…` header to the key. The hosted tools use your project
+permissions. Pass `project_id` on project calls when you need a project
+other than the default.
+
 ## Storing project files in a bucket (optional)
 
 By default the server keeps project files on its Render disk. A bucket adds

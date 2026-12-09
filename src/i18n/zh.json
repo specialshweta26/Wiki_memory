@@ -894,6 +894,9 @@
         "never": "从未"
       },
       "apiServer": {
+        "hostedDescription": "使用个人 API 密钥将 MCP 客户端连接到此工作区。创建密钥后即可复制客户端配置。",
+        "hostedEndpoint": "使用此 Streamable HTTP 端点，并在 Authorization 请求头中将 API 密钥作为 Bearer 令牌发送。",
+        "hostedManageKeys": "管理 API 密钥",
         "title": "API + MCP",
         "description": "通过本地 HTTP API 将 Agilitas-Mind 开放给你的脚本和工具，也可以额外启用内置 MCP 服务供智能体客户端访问。",
         "enable": "启用本地 HTTP API",

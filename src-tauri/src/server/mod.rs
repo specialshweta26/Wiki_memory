@@ -32,6 +32,7 @@ pub(crate) mod neo4j;
 pub(crate) mod mineru;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
+mod mcp;
 pub(crate) mod rate_limit;
 pub(crate) mod storage;
 

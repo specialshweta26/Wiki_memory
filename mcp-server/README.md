@@ -20,6 +20,11 @@ Optional:
 
 ## Using the hosted server (llm-wiki-server)
 
+For a direct connection, use Streamable HTTP at `https://wiki.example.com/mcp`
+and send `Authorization: Bearer lwk_…`. Get a personal key from **Settings → API + MCP**
+in the hosted app. The HTTP transport is stateless. Use `project_id` on
+project calls to target a specific project.
+
 The same tools work against the hosted web app instead of the desktop app, with no desktop app running:
 
 1. In the web app, open your account badge (bottom right) → **API keys for agents** → **Create key**. Copy the key, or **Copy MCP settings**; the key is shown once.

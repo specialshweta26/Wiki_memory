@@ -67,6 +67,7 @@ async fn shutdown_started() {
 struct AppState {
     config: Arc<ServerConfig>,
     handlers: Arc<Semaphore>,
+    mcp: Option<super::mcp::Proxy>,
 }
 
 pub(super) async fn serve(config: Arc<ServerConfig>) -> Result<(), String> {
@@ -79,7 +80,16 @@ pub(super) async fn serve(config: Arc<ServerConfig>) -> Result<(), String> {
         config.web_dir.display(),
         config.workers.max(2)
     );
-    let state = AppState { handlers: Arc::new(Semaphore::new(config.workers.max(2))), config };
+    let address = listener.local_addr().map_err(|err| format!("could not read server address: {err}"))?;
+    let (mcp, _mcp_child) = match super::mcp::start(address).await {
+        Ok(Some((proxy, child))) => (Some(proxy), Some(child)),
+        Ok(None) => (None, None),
+        Err(err) => {
+            eprintln!("[mcp] {err}");
+            (None, None)
+        }
+    };
+    let state = AppState { handlers: Arc::new(Semaphore::new(config.workers.max(2))), config, mcp };
     let app = Router::new().fallback(entry).with_state(state);
     let server = axum::serve(listener, app).with_graceful_shutdown(async {
         shutdown_signal().await;
@@ -158,7 +168,8 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
     }
 
     // Per-caller limit, before sign-in and before taking a handler.
-    if let Some(limiter) = super::rate_limit::global().filter(|_| super::rate_limit::applies(&parts.path, &parts.headers)) {
+    let rate_limited = parts.path == "/mcp" || super::rate_limit::applies(&parts.path, &parts.headers);
+    if let Some(limiter) = super::rate_limit::global().filter(|_| rate_limited) {
         if let Err(wait) = super::rate_limit::check(limiter, super::rate_limit::caller(&parts.headers)).await {
             let mut response = convert(error(429, "Too many requests; slow down")).await;
             if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
@@ -168,7 +179,11 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
         }
     }
 
-    let limit = if parts.path == "/api/v1/upload" { MAX_UPLOAD } else { MAX_JSON_BODY };
+    let limit = match parts.path.as_str() {
+        "/api/v1/upload" => MAX_UPLOAD,
+        "/mcp" => 16 * 1024 * 1024,
+        _ => MAX_JSON_BODY,
+    };
     let declared = head.headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > limit) {
         return convert(error(413, "Request body is too large")).await;
@@ -177,6 +192,12 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => return convert(error(413, "Request body is too large or could not be read")).await,
     };
+
+    // The MCP tools call the agent API. Leave its blocking handlers free
+    // while the loopback transport is processing a request.
+    if parts.path == "/mcp" {
+        return super::mcp::forward(state.mcp.as_ref(), parts.ctx(&state.config), &head.headers, body).await;
+    }
 
     let permit = match tokio::time::timeout(QUEUE_WAIT, state.handlers.clone().acquire_owned()).await {
         Ok(Ok(permit)) => permit,

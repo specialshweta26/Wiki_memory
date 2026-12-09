@@ -45,6 +45,7 @@ import { MemorySection } from "./sections/memory-section"
 import { ConnectorsSection } from "./sections/connectors-section"
 import { GraphHealthSection } from "./sections/graph-health-section"
 import { SERVER_MODE } from "@/web/shims/server"
+import { HostedMcpSection } from "@/web/api-keys"
 import { MultimodalSection } from "./sections/multimodal-section"
 import { WebSearchSection } from "./sections/web-search-section"
 import { OutputSection } from "./sections/output-section"
@@ -697,7 +698,8 @@ export function SettingsView() {
       case "mineru":
         return SERVER_MODE ? null : <MineruSection draft={draft} setDraft={setDraft} />
       case "api-server":
-        return <ApiServerSection draft={draft} setDraft={setDraft} />
+        if (import.meta.env.MODE === "web") return null
+        return SERVER_MODE ? <HostedMcpSection /> : <ApiServerSection draft={draft} setDraft={setDraft} />
       case "output":
         return <OutputSection draft={draft} setDraft={setDraft} />
       case "interface":
@@ -721,7 +723,11 @@ export function SettingsView() {
           {/* Connectors run on the server's connector worker: web app only. */}
           {/* Connectors exist only on the server; on the server, PDF parsing
               (MinerU or PDFium) is the server's own setting, not a page. */}
-          {CATEGORIES.filter((c) => (c.id !== "connectors" || SERVER_MODE) && !(c.id === "mineru" && SERVER_MODE)).map((c) => {
+          {CATEGORIES.filter((c) =>
+            (c.id !== "connectors" || SERVER_MODE)
+            && !(c.id === "mineru" && SERVER_MODE)
+            && !(c.id === "api-server" && import.meta.env.MODE === "web"),
+          ).map((c) => {
             const Icon = c.icon
             const isActive = c.id === active
             // Mirror the gear-icon dot inside the settings sidebar

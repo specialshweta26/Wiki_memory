@@ -895,6 +895,9 @@
       },
       "apiServer": {
         "title": "API + MCP",
+        "hostedDescription": "Connect an MCP client to this workspace with a personal API key. Create a key to copy the client configuration.",
+        "hostedEndpoint": "Use this Streamable HTTP endpoint with your API key as an Authorization bearer token.",
+        "hostedManageKeys": "Manage API keys",
         "description": "Expose Agilitas-Mind to your own tools through the local HTTP API, and optionally through the bundled MCP server for agent clients.",
         "enable": "Enable local HTTP API",
         "enableHint": "Disable to make every non-/health endpoint return 503 even if a token is configured. Useful as a kill-switch without unsetting the token.",
