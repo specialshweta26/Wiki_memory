@@ -11,7 +11,6 @@ import {
   Info,
   Image as ImageIcon,
   Network,
-  History,
   Wrench,
   Clock,
   FolderSync,
@@ -56,7 +55,6 @@ import { SourceWatchSection } from "./sections/source-watch-section"
 import { MineruSection } from "./sections/mineru-section"
 import { ApiServerSection } from "./sections/api-server-section"
 import { GeneralSection } from "./sections/general-section"
-import { ChangelogSection } from "./sections/changelog-section"
 import { MaintenanceSection } from "./sections/maintenance-section"
 import { AboutSection } from "./sections/about-section"
 
@@ -77,7 +75,6 @@ type CategoryId =
   | "output"
   | "interface"
   | "maintenance"
-  | "changelog"
   | "about"
 
 interface Category {
@@ -106,7 +103,6 @@ const CATEGORIES: Category[] = [
   { id: "output", labelKey: "settings.categories.output", icon: Languages },
   { id: "interface", labelKey: "settings.categories.interface", icon: Palette },
   { id: "maintenance", labelKey: "settings.categories.maintenance", icon: Wrench },
-  { id: "changelog", labelKey: "settings.categories.changelog", icon: History },
   { id: "about", labelKey: "settings.categories.about", icon: Info },
 ]
 
@@ -699,7 +695,7 @@ export function SettingsView() {
       case "scheduled-import":
         return <ScheduledImportSection draft={draft} setDraft={setDraft} />
       case "mineru":
-        return <MineruSection draft={draft} setDraft={setDraft} />
+        return SERVER_MODE ? null : <MineruSection draft={draft} setDraft={setDraft} />
       case "api-server":
         return <ApiServerSection draft={draft} setDraft={setDraft} />
       case "output":
@@ -708,8 +704,6 @@ export function SettingsView() {
         return <InterfaceSection draft={draft} setDraft={setDraft} onThemeChange={applyTheme} />
       case "maintenance":
         return <MaintenanceSection />
-      case "changelog":
-        return <ChangelogSection />
       case "about":
         return <AboutSection />
     }
@@ -725,7 +719,9 @@ export function SettingsView() {
         </div>
         <nav className="flex-1 overflow-y-auto px-2 pb-3">
           {/* Connectors run on the server's connector worker: web app only. */}
-          {CATEGORIES.filter((c) => c.id !== "connectors" || SERVER_MODE).map((c) => {
+          {/* Connectors exist only on the server; on the server, PDF parsing
+              (MinerU or PDFium) is the server's own setting, not a page. */}
+          {CATEGORIES.filter((c) => (c.id !== "connectors" || SERVER_MODE) && !(c.id === "mineru" && SERVER_MODE)).map((c) => {
             const Icon = c.icon
             const isActive = c.id === active
             // Mirror the gear-icon dot inside the settings sidebar

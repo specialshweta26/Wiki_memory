@@ -33,18 +33,20 @@ async function hydrateSettings(job: Job) {
     setEmbeddingConfig?: (c: unknown) => void
     setProject?: (p: unknown) => void
   }
-  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage", "multimodalConfig", "mineruConfig"]) {
+  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage", "multimodalConfig"]) {
     const value = await store.get(key)
     if (value !== undefined) useWikiStore.setState({ [key]: value } as never)
   }
-  // The server's own MinerU (LLM_WIKI_MINERU=managed or a URL) parses PDFs
-  // for everyone when it is running; else each person's MinerU setting.
+  // PDFs: the server's own MinerU (LLM_WIKI_MINERU) while it is ready, else
+  // PDFium. A person's desktop MinerU setting never applies on the server.
+  let mineru: unknown = null
   try {
-    const server = await serverCall<{ mineru?: unknown }>("/api/v1/worker/mineru", { body: {} })
-    if (server.mineru) useWikiStore.setState({ mineruConfig: server.mineru } as never)
+    mineru = (await serverCall<{ mineru?: unknown }>("/api/v1/worker/mineru", { body: {} })).mineru ?? null
   } catch {
-    // an older server without the route: keep the person's setting
+    // an older server without the route: PDFium
   }
+  const current = useWikiStore.getState() as unknown as { mineruConfig: Record<string, unknown> }
+  useWikiStore.setState({ mineruConfig: mineru ?? { ...current.mineruConfig, enabled: false } } as never)
   void state
   useWikiStore.setState({ project: { id: job.projectId, name: job.projectPath.split("/").pop() || "project", path: job.projectPath } } as never)
 }

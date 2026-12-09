@@ -258,17 +258,45 @@ fn supervise(dir: &Path) {
         if up {
             backoff = Duration::from_secs(5);
         }
-        // Watch it; if it exits, start it again (unless the server is stopping).
+        // Watch it; if it exits, start it again (unless the server is
+        // stopping). If it stops answering (3 health checks, 15 s apart),
+        // imports go to PDFium at once and it is restarted.
+        let mut ticks = 0u32;
+        let mut misses = 0u32;
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            let mut guard = CHILD.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(child) = guard.as_mut() else { return };
-            match child.try_wait() {
-                Ok(None) => continue,
-                _ => {
+            {
+                let mut guard = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(child) = guard.as_mut() else { return };
+                if !matches!(child.try_wait(), Ok(None)) {
                     guard.take();
                     break;
                 }
+            }
+            ticks += 1;
+            if !up || ticks % 3 != 0 {
+                continue;
+            }
+            if healthy(&url) {
+                if misses > 0 {
+                    set("ready", "");
+                }
+                misses = 0;
+                continue;
+            }
+            misses += 1;
+            if misses == 1 {
+                // Not ready while unsure: new imports use PDFium meanwhile.
+                set("starting", "MinerU is not answering; PDFs are read with PDFium until it does.");
+            }
+            if misses >= 3 {
+                eprintln!("[mineru] mineru-api stopped answering at {url}; restarting it");
+                set("starting", "MinerU stopped answering; restarting it. PDFs are read with PDFium meanwhile.");
+                if let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                break;
             }
         }
         if super::http::shutting_down() {

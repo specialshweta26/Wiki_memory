@@ -113,12 +113,26 @@ function localMineruHeaders(token: string | undefined): HeadersInit | undefined 
 
 type TauriRequestInit = RequestInit & { maxRedirections?: number }
 
+/** One request to a self-hosted MinerU gets this long: a hung service then
+ *  fails the request (and the import falls back to PDFium) instead of
+ *  holding the import for the whole parse timeout. */
+const LOCAL_REQUEST_TIMEOUT_MS = 120_000
+
+/** The caller's abort signal, also firing after `ms`. */
+function withRequestTimeout(signal: AbortSignal | null | undefined, ms = LOCAL_REQUEST_TIMEOUT_MS): AbortSignal | undefined {
+  if (typeof AbortSignal.timeout !== "function") return signal ?? undefined
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  return typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal
+}
+
 function localMineruRequestInit(
   token: string | undefined,
   init: RequestInit = {},
 ): TauriRequestInit {
   return {
     ...init,
+    signal: withRequestTimeout(init.signal),
     headers: { ...localMineruHeaders(token), ...init.headers },
     // plugin-http uses maxRedirections while browser fetch uses redirect.
     // Set both so credentials never follow an untrusted service redirect.
@@ -784,7 +798,7 @@ async function parseWithLocalMineruTasks(
     method: "PUT",
     headers: uploadHeaders,
     body: bytesToUploadBody(bytes),
-    signal,
+    signal: withRequestTimeout(signal),
     redirect: "manual",
     maxRedirections: 0,
   } as TauriRequestInit)
@@ -806,7 +820,7 @@ async function parseWithLocalMineruTasks(
     if (file?.status === "completed" && typeof file.result_url === "string") {
       const resultUrl = new URL(file.result_url, `${apiBase}/`).toString()
       const result = await httpFetch(resultUrl, {
-        signal,
+        signal: withRequestTimeout(signal),
         ...(sameOrigin(apiBase, resultUrl) ? { headers: localMineruHeaders(config.localToken) } : {}),
       })
       if (!result.ok) throw new Error(`Local MinerU result download failed: HTTP ${result.status}`)
