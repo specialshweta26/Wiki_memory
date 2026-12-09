@@ -83,11 +83,8 @@ fn find_python(sdk: Option<&Path>) -> Result<String, String> {
     ))
 }
 
-/// The address the runner reaches this server on.
+/// The managed runner is a child process and can use the server's listener directly.
 fn server_url(config: &ServerConfig) -> String {
-    if let Some(url) = &config.internal_url {
-        return url.clone();
-    }
     let bind = config.bind.replace("0.0.0.0", "127.0.0.1").replace("[::]", "[::1]");
     format!("http://{bind}")
 }
@@ -243,7 +240,13 @@ mod tests {
         assert_eq!(server_url(&config), "http://127.0.0.1:8080");
         assert!(!listens_locally(&config.bind));
         assert!(listens_locally("127.0.0.1:8080"));
-        let internal = ServerConfig { internal_url: Some("http://wiki:8080".into()), ..Default::default() };
-        assert_eq!(server_url(&internal), "http://wiki:8080");
+        let render = ServerConfig {
+            bind: "0.0.0.0:8080".into(),
+            internal_url: Some("http://memoryx:8080".into()),
+            ..Default::default()
+        };
+        assert_eq!(server_url(&render), "http://127.0.0.1:8080");
+        let ipv6 = ServerConfig { bind: "[::]:8080".into(), ..Default::default() };
+        assert_eq!(server_url(&ipv6), "http://[::1]:8080");
     }
 }
