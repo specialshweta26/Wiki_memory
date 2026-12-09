@@ -220,6 +220,11 @@ pub fn run() -> Result<(), String> {
         events::start_bus(&config.database_url);
         eprintln!("[server] multi-instance events on (Postgres LISTEN/NOTIFY)");
     }
+    // Size the connection pools to this instance's share of Postgres.
+    match block_on(crate::commands::source_index::fit_pools_to_database(&config.database_url)) {
+        Ok(note) => eprintln!("[db] {note}"),
+        Err(err) => eprintln!("[db] could not read Postgres connection limits ({err}); using the configured pool sizes"),
+    }
     crate::commands::source_index::set_active_config(Some(crate::commands::source_index::SourceIndexConfig {
         enabled: true,
         postgres_url: config.database_url.clone(),

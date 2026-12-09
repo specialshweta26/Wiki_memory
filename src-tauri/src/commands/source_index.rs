@@ -257,7 +257,93 @@ fn pool_cell() -> &'static std::sync::Mutex<Option<PoolEntry>> {
 /// Connections per process (`LLM_WIKI_DB_POOL`, default 32). Size it to
 /// Postgres `max_connections` divided by instances (or put PgBouncer in front).
 fn pool_size() -> usize {
-    std::env::var("LLM_WIKI_DB_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(32).clamp(2, 1_000)
+    pool_limits().main
+}
+
+/// Connections each pool may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    pub main: usize,
+    pub lock: usize,
+    pub side: usize,
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// What the settings ask for: `LLM_WIKI_DB_POOL` (32), `LLM_WIKI_DB_LOCK_POOL`
+/// (16), `LLM_WIKI_DB_SIDE_POOL` (4).
+fn requested_pools() -> PoolLimits {
+    PoolLimits {
+        main: env_usize("LLM_WIKI_DB_POOL", 32).clamp(2, 1_000),
+        lock: env_usize("LLM_WIKI_DB_LOCK_POOL", 16).clamp(1, 500),
+        side: env_usize("LLM_WIKI_DB_SIDE_POOL", 4).clamp(1, 100),
+    }
+}
+
+fn limits_cell() -> &'static OnceLock<PoolLimits> {
+    static L: OnceLock<PoolLimits> = OnceLock::new();
+    &L
+}
+
+/// The pools' sizes: fitted to the database at server start
+/// (`fit_pools_to_database`), else as the settings ask.
+pub fn pool_limits() -> PoolLimits {
+    limits_cell().get().copied().unwrap_or_else(requested_pools)
+}
+
+/// This instance's share of the database's connections, and pools shrunk to
+/// fit it. `max_connections` minus Postgres's reserved slots minus `reserve`
+/// (admin tools, other apps), divided among `instances` servers. The lock
+/// and side pools keep a few connections; the main pool takes the rest, at
+/// least 4. The note is `None` when the request already fits.
+pub fn plan_pools(max_connections: usize, reserved: usize, reserve: usize, instances: usize, requested: PoolLimits) -> (PoolLimits, Option<String>) {
+    let share = max_connections.saturating_sub(reserved + reserve) / instances.max(1);
+    let total = requested.main + requested.lock + requested.side;
+    if total <= share {
+        return (requested, None);
+    }
+    let side = requested.side.min(2.max(share / 16));
+    let lock = requested.lock.min(4.max(share / 5));
+    let main = share.saturating_sub(side + lock).max(4).min(requested.main);
+    let fitted = PoolLimits { main, lock, side };
+    let note = format!(
+        "pools asked for {total} connections ({} + {} + {}), but this instance's share of Postgres is {share} \
+         (max_connections {max_connections} - reserved {reserved} - reserve {reserve}, / {instances} instances); using {} + {} + {}",
+        requested.main, requested.lock, requested.side, fitted.main, fitted.lock, fitted.side
+    );
+    (fitted, Some(note))
+}
+
+/// At server start: size the pools to this instance's share of Postgres
+/// (`LLM_WIKI_DB_INSTANCES` servers, default 1; `LLM_WIKI_DB_RESERVE`
+/// connections kept free, default 10). Returns what was decided.
+pub async fn fit_pools_to_database(url: &str) -> Result<String, String> {
+    let config: tokio_postgres::Config = url.parse().map_err(|err| format!("Invalid Postgres URL: {err}"))?;
+    let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, config.connect(NoTls))
+        .await
+        .map_err(|_| "Postgres did not answer".to_string())?
+        .map_err(|err| format!("Postgres: {err}"))?;
+    let driver = tokio::spawn(connection);
+    let row = client
+        .query_one("SELECT current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int", &[])
+        .await
+        .map_err(|err| format!("connection settings: {err}"));
+    drop(client);
+    let _ = driver.await;
+    let row = row?;
+    let (max, reserved): (i32, i32) = (row.get(0), row.get(1));
+    let instances = env_usize("LLM_WIKI_DB_INSTANCES", 1).max(1);
+    let reserve = env_usize("LLM_WIKI_DB_RESERVE", 10);
+    let (limits, note) = plan_pools(max.max(0) as usize, reserved.max(0) as usize, reserve, instances, requested_pools());
+    let _ = limits_cell().set(limits);
+    Ok(note.unwrap_or_else(|| {
+        format!(
+            "pools {} + {} + {} connections fit this instance's share of Postgres (max_connections {max}, {instances} instance(s))",
+            limits.main, limits.lock, limits.side
+        )
+    }))
 }
 
 /// How long a request waits for a free connection before failing.
@@ -417,7 +503,7 @@ impl Drop for PendingLock {
 /// Connections the lock pool may hold (`LLM_WIKI_DB_LOCK_POOL`, default 16):
 /// how many projects one server can be writing to at once.
 fn lock_pool_size() -> usize {
-    std::env::var("LLM_WIKI_DB_LOCK_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 500)
+    pool_limits().lock
 }
 
 fn lock_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
@@ -445,7 +531,7 @@ fn named_pool(cell: &'static OnceLock<std::sync::Mutex<Option<PoolEntry>>>, url:
 pub(crate) async fn side_client(wait: Duration) -> Option<deadpool_postgres::Object> {
     static POOL: OnceLock<std::sync::Mutex<Option<PoolEntry>>> = OnceLock::new();
     let url = active_config()?.url()?.to_string();
-    let size = std::env::var("LLM_WIKI_DB_SIDE_POOL").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 100);
+    let size = pool_limits().side;
     let pool = named_pool(&POOL, &url, size).ok()?;
     pool.timeout_get(&deadpool_postgres::Timeouts { wait: Some(wait), create: Some(wait.max(CONNECT_TIMEOUT)), recycle: Some(wait) }).await.ok()
 }
@@ -1851,7 +1937,15 @@ pub async fn search_indexed_wiki(
             Err(err) => eprintln!("[SourceIndex] wiki vector search skipped: {err}"),
         }
     }
-    if let Some(tsquery) = build_tsquery(query) {
+    // Words in most wiki passages are left out (see `selective_tsquery`).
+    let wiki_tsquery = match selective_tsquery(&client, "llmwiki_source_chunks", "project_key = $1 AND document_type = 'wiki'", &key, &[], query, vector_hits == 0).await {
+        Ok(q) => q,
+        Err(err) => {
+            eprintln!("[SourceIndex] wiki keyword terms skipped: {err}");
+            build_tsquery(query)
+        }
+    };
+    if let Some(tsquery) = wiki_tsquery {
         match client
             .query(
                 "SELECT source_path, chunk_index, heading_path, title, left(content, 400), provenance \
@@ -2596,7 +2690,15 @@ pub async fn hybrid_search(
             }
         }
     }
-    let tsquery = build_tsquery(query);
+    // Words in most source passages are left out (see `selective_tsquery`),
+    // unless there is no vector leg to rank by meaning.
+    let tsquery = match selective_tsquery(&client, "llmwiki_source_chunks", "project_key = $1 AND document_type = 'source'", &key, &[], query, vector.is_none()).await {
+        Ok(q) => q,
+        Err(err) => {
+            eprintln!("[SourceIndex] keyword terms skipped: {err}");
+            build_tsquery(query)
+        }
+    };
     if vector.is_none() && tsquery.is_none() {
         return Ok(None);
     }
@@ -3250,6 +3352,23 @@ pub async fn source_index_remove(project_path: String, source_path: String) -> R
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn pools_fit_each_instances_share_of_postgres() {
+        let asked = PoolLimits { main: 32, lock: 16, side: 4 };
+        // One server, max_connections 100: 100 - 3 - 10 = 87 >= 52, unchanged.
+        assert_eq!(plan_pools(100, 3, 10, 1, asked), (asked, None));
+        // Three servers share 87: 29 each.
+        let (three, note) = plan_pools(100, 3, 10, 3, asked);
+        assert!(note.is_some());
+        assert_eq!(three.main + three.lock + three.side, 29, "{three:?}");
+        assert!(three.lock >= 4 && three.side >= 2 && three.main >= 4);
+        // A tiny database still leaves every pool usable.
+        let (tiny, _) = plan_pools(20, 3, 10, 2, asked);
+        assert!(tiny.main >= 4 && tiny.lock >= 1 && tiny.side >= 1, "{tiny:?}");
+        // A big database never grows pools beyond what was asked.
+        assert_eq!(plan_pools(1000, 3, 10, 2, asked).0, asked);
+    }
+
     use super::*;
 
     #[test]

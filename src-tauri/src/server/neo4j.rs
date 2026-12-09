@@ -11,7 +11,9 @@
 //!   elsewhere (Docker Compose, a VM). `off` turns it off.
 //! - **Postgres stays the source of truth.** Neo4j holds a copy of the
 //!   projects that opt in, refreshed every `LLM_WIKI_NEO4J_SYNC_SECONDS`
-//!   (default 300) when their graph changed, or on demand. Only the shared
+//!   (default 300) when their graph changed: only what changed since the
+//!   last sync, checked by counts against Postgres (a mismatch, or a day
+//!   since the last full copy, copies in full). "Sync now" copies in full. Only the shared
 //!   graph is copied: entities and current facts with no `acl` (facts
 //!   learned from one person's chats stay out). Each entity is `:Entity`
 //!   plus its type (`:Person`, `:Customer`); each fact a relationship typed
@@ -44,6 +46,10 @@ CREATE TABLE IF NOT EXISTS llmwiki_neo4j_projects (
     updated_by     text        NOT NULL DEFAULT '',
     updated_at     timestamptz NOT NULL DEFAULT now()
 );
+-- Incremental sync: changes after `watermark` (Postgres time when the last
+-- sync started) are copied; a full copy at least every LLM_WIKI_NEO4J_FULL_HOURS.
+ALTER TABLE llmwiki_neo4j_projects ADD COLUMN IF NOT EXISTS watermark text NOT NULL DEFAULT '';
+ALTER TABLE llmwiki_neo4j_projects ADD COLUMN IF NOT EXISTS full_synced_at timestamptz;
 "#;
 
 /// Rows per Cypher statement when copying.
@@ -327,9 +333,24 @@ async fn fingerprint(client: &tokio_postgres::Client, key: &str) -> Result<Strin
     Ok(row.get(0))
 }
 
-/// Copy one project's shared graph to Neo4j and drop what is gone.
-/// Returns (nodes, relationships).
-pub async fn sync_project(key: &str) -> Result<(i64, i64), String> {
+/// How a sync went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Synced {
+    pub nodes: i64,
+    pub relationships: i64,
+    /// A full copy (else only what changed since the last sync).
+    pub full: bool,
+}
+
+fn full_every() -> Duration {
+    Duration::from_secs(env("LLM_WIKI_NEO4J_FULL_HOURS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(24).max(1) * 3600)
+}
+
+/// Bring one project's copy up to date. `full` copies everything and drops
+/// what is gone; otherwise only what changed since the last sync is copied,
+/// and counts that disagree with Postgres (rows deleted, facts revived) fall
+/// back to a full copy, as does a last full copy older than a day.
+pub async fn sync_project(key: &str, full: bool) -> Result<Synced, String> {
     let client = pg().await?;
     // One server at a time per project: another's run would delete this one's marks.
     let locked: bool = client
@@ -340,27 +361,71 @@ pub async fn sync_project(key: &str) -> Result<(i64, i64), String> {
     if !locked {
         return Err("Another server is syncing this project right now".into());
     }
-    let result = copy_project(&client, key).await;
+    let result = sync_locked(&client, key, full).await;
     let _ = client.execute("SELECT pg_advisory_unlock(hashtextextended($1, 17))", &[&key]).await;
-    let fp = fingerprint(&client, key).await.unwrap_or_default();
-    match &result {
-        Ok((nodes, rels)) => {
-            client
-                .execute(
-                    "UPDATE llmwiki_neo4j_projects SET fingerprint = $2, last_synced_at = now(), nodes = $3, relationships = $4, error = '' WHERE project_key = $1",
-                    &[&key, &fp, nodes, rels],
-                )
-                .await
-                .map_err(|e| format!("record sync: {e}"))?;
-        }
-        Err(e) => {
-            let _ = client.execute("UPDATE llmwiki_neo4j_projects SET error = $2 WHERE project_key = $1", &[&key, e]).await;
-        }
+    if let Err(e) = &result {
+        let _ = client.execute("UPDATE llmwiki_neo4j_projects SET error = $2 WHERE project_key = $1", &[&key, e]).await;
     }
     result
 }
 
-async fn copy_project(client: &tokio_postgres::Client, key: &str) -> Result<(i64, i64), String> {
+async fn sync_locked(client: &tokio_postgres::Client, key: &str, full: bool) -> Result<Synced, String> {
+    // Changes from here on are the next sync's.
+    let started: String = client.query_one("SELECT now()::text", &[]).await.map_err(|e| format!("clock: {e}"))?.get(0);
+    let previous = client
+        .query_opt(
+            "SELECT watermark, COALESCE(EXTRACT(EPOCH FROM now() - full_synced_at)::float8, 1e12) FROM llmwiki_neo4j_projects WHERE project_key = $1",
+            &[&key],
+        )
+        .await
+        .map_err(|e| format!("sync state: {e}"))?;
+    let (watermark, full_age) = previous.map(|r| (r.get::<_, String>(0), r.get::<_, f64>(1))).unwrap_or_default();
+    let mut full = full || watermark.is_empty() || full_age >= full_every().as_secs_f64();
+    let fp = fingerprint(client, key).await.unwrap_or_default();
+    let (mut nodes, mut rels) = if full { copy_project(client, key, None).await? } else { copy_project(client, key, Some(&watermark)).await? };
+    if !full {
+        let (want_nodes, want_rels) = expected_counts(client, key).await?;
+        if (want_nodes, want_rels) != (nodes, rels) {
+            eprintln!("[neo4j] {key}: copy has {nodes}/{rels}, Postgres {want_nodes}/{want_rels}; copying in full");
+            (nodes, rels) = copy_project(client, key, None).await?;
+            full = true;
+        }
+    }
+    client
+        .execute(
+            "UPDATE llmwiki_neo4j_projects SET fingerprint = $2, watermark = $3, last_synced_at = now(), \
+             full_synced_at = CASE WHEN $6 THEN now() ELSE full_synced_at END, nodes = $4, relationships = $5, error = '' WHERE project_key = $1",
+            &[&key, &fp, &started, &nodes, &rels, &full],
+        )
+        .await
+        .map_err(|e| format!("record sync: {e}"))?;
+    Ok(Synced { nodes, relationships: rels, full })
+}
+
+/// Nodes and relationships the copy should hold, by the copy's own rules:
+/// shared entities, distinct values of shared value facts, and current
+/// shared facts whose ends are both copied.
+async fn expected_counts(client: &tokio_postgres::Client, key: &str) -> Result<(i64, i64), String> {
+    let row = client
+        .query_one(
+            "WITH shared AS (SELECT id FROM llmwiki_kg_entities WHERE project_key = $1 AND cardinality(acl) = 0), \
+             facts AS (SELECT f.object_id, f.object_value FROM llmwiki_kg_facts f \
+               WHERE f.project_key = $1 AND cardinality(f.acl) = 0 AND f.invalid_at IS NULL \
+               AND f.subject_id IN (SELECT id FROM shared) \
+               AND ((f.object_id IS NOT NULL AND f.object_id IN (SELECT id FROM shared)) \
+                 OR (f.object_id IS NULL AND btrim(COALESCE(f.object_value, '')) <> ''))) \
+             SELECT (SELECT count(*) FROM shared) + (SELECT count(DISTINCT object_value) FROM facts WHERE object_id IS NULL), \
+                    (SELECT count(*) FROM facts)",
+            &[&key],
+        )
+        .await
+        .map_err(|e| format!("expected counts: {e}"))?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Copy the project's shared graph: everything (`since` None, and drop what
+/// this copy didn't touch), or only what changed after `since`.
+async fn copy_project(client: &tokio_postgres::Client, key: &str, since: Option<&str>) -> Result<(i64, i64), String> {
     let sync = uuid::Uuid::new_v4().to_string();
     // Entities, by type label.
     let mut after: i64 = 0;
@@ -368,8 +433,9 @@ async fn copy_project(client: &tokio_postgres::Client, key: &str) -> Result<(i64
         let rows = client
             .query(
                 "SELECT id, name, entity_type, description, mention_count FROM llmwiki_kg_entities \
-                 WHERE project_key = $1 AND cardinality(acl) = 0 AND id > $2 ORDER BY id LIMIT $3",
-                &[&key, &after, &BATCH],
+                 WHERE project_key = $1 AND cardinality(acl) = 0 AND id > $2 \
+                 AND ($4::text IS NULL OR updated_at > $4::text::timestamptz) ORDER BY id LIMIT $3",
+                &[&key, &after, &BATCH, &since],
             )
             .await
             .map_err(|e| format!("read entities: {e}"))?;
@@ -403,8 +469,9 @@ async fn copy_project(client: &tokio_postgres::Client, key: &str) -> Result<(i64
         let rows = client
             .query(
                 "SELECT id, subject_id, object_id, object_value, predicate, statement, valid_from FROM llmwiki_kg_facts \
-                 WHERE project_key = $1 AND cardinality(acl) = 0 AND invalid_at IS NULL AND id > $2 ORDER BY id LIMIT $3",
-                &[&key, &after, &BATCH],
+                 WHERE project_key = $1 AND cardinality(acl) = 0 AND invalid_at IS NULL AND id > $2 \
+                 AND ($4::text IS NULL OR recorded_from > $4::text::timestamptz) ORDER BY id LIMIT $3",
+                &[&key, &after, &BATCH, &since],
             )
             .await
             .map_err(|e| format!("read facts: {e}"))?;
@@ -440,17 +507,38 @@ async fn copy_project(client: &tokio_postgres::Client, key: &str) -> Result<(i64
             .collect();
         run(&stmts, false).await?;
     }
-    // What this run didn't touch is gone from the project.
     let p = json!({ "project": key, "sync": sync });
-    run(
-        &[
-            ("MATCH (:Entity {project: $project})-[x]->() WHERE x.sync <> $sync DELETE x".into(), p.clone()),
-            ("MATCH (n:Entity {project: $project}) WHERE n.sync <> $sync DETACH DELETE n".into(), p.clone()),
-            ("MATCH (v:Value {project: $project}) WHERE v.sync <> $sync DETACH DELETE v".into(), p.clone()),
-        ],
-        false,
-    )
-    .await?;
+    match since {
+        // What a full copy didn't touch is gone from the project.
+        None => {
+            run(
+                &[
+                    ("MATCH (:Entity {project: $project})-[x]->() WHERE x.sync <> $sync DELETE x".into(), p.clone()),
+                    ("MATCH (n:Entity {project: $project}) WHERE n.sync <> $sync DETACH DELETE n".into(), p.clone()),
+                    ("MATCH (v:Value {project: $project}) WHERE v.sync <> $sync DETACH DELETE v".into(), p.clone()),
+                ],
+                false,
+            )
+            .await?;
+        }
+        // Facts retired since: their relationships go, and values nothing points at.
+        Some(since) => {
+            let retired: Vec<i64> = client
+                .query(
+                    "SELECT id FROM llmwiki_kg_facts WHERE project_key = $1 AND invalid_at > $2::text::timestamptz",
+                    &[&key, &since],
+                )
+                .await
+                .map_err(|e| format!("read retired facts: {e}"))?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            for chunk in retired.chunks(BATCH as usize) {
+                run(&[("MATCH (:Entity {project: $project})-[x]->() WHERE x.pg_id IN $ids DELETE x".into(), json!({ "project": key, "ids": chunk }))], false).await?;
+            }
+            run(&[("MATCH (v:Value {project: $project}) WHERE NOT (v)--() DELETE v".into(), p.clone())], false).await?;
+        }
+    }
     let counts = run(
         &[
             ("MATCH (n {project: $project}) WHERE n:Entity OR n:Value RETURN count(n)".into(), json!({ "project": key })),
@@ -493,8 +581,8 @@ async fn sync_due() -> Result<(), String> {
         if fingerprint(&client, &key).await? == old {
             continue;
         }
-        match sync_project(&key).await {
-            Ok((n, x)) => eprintln!("[neo4j] synced {key}: {n} nodes, {x} relationships"),
+        match sync_project(&key, false).await {
+            Ok(r) => eprintln!("[neo4j] synced {key} ({}): {} nodes, {} relationships", if r.full { "full" } else { "changes" }, r.nodes, r.relationships),
             Err(e) => eprintln!("[neo4j] sync of {key} failed: {e}"),
         }
     }
@@ -546,8 +634,8 @@ pub async fn set_enabled(project_path: &str, org_id: &str, user: &str, enabled: 
         return Ok(json!({ "enabled": enabled, "synced": false }));
     }
     if enabled {
-        let (nodes, relationships) = sync_project(&key).await?;
-        Ok(json!({ "enabled": true, "synced": true, "nodes": nodes, "relationships": relationships }))
+        let r = sync_project(&key, true).await?;
+        Ok(json!({ "enabled": true, "synced": true, "nodes": r.nodes, "relationships": r.relationships }))
     } else {
         drop_project(&key).await?;
         Ok(json!({ "enabled": false }))
@@ -569,8 +657,8 @@ pub async fn sync_now(project_path: &str) -> Result<Value, String> {
     if !ready() {
         return Err(conn().err().unwrap_or_else(|| "Neo4j is not ready yet".into()));
     }
-    let (nodes, relationships) = sync_project(&key).await?;
-    Ok(json!({ "nodes": nodes, "relationships": relationships }))
+    let r = sync_project(&key, true).await?;
+    Ok(json!({ "nodes": r.nodes, "relationships": r.relationships, "full": r.full }))
 }
 
 /// Whether this installation may offer the Cypher console: one organization.
