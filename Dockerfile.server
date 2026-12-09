@@ -48,6 +48,17 @@ COPY src-tauri/pdfium/libpdfium.so src-tauri/pdfium/libpdfium-arm64.so /tmp/pdfi
 RUN if [ "$TARGETARCH" = "arm64" ]; then cp /tmp/pdfium/libpdfium-arm64.so /usr/local/lib/libpdfium.so; \
     else cp /tmp/pdfium/libpdfium.so /usr/local/lib/libpdfium.so; fi && rm -rf /tmp/pdfium
 COPY --from=web /app/dist-web /srv/llm-wiki/web
+# Connectors (databases, SaaS) run in a Python the server starts: the SDK's
+# runner with dlt, and drivers for Postgres, MySQL and Databricks. Add other
+# drivers here (e.g. snowflake-sqlalchemy) for other sources.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+COPY sdk/python /tmp/llmwiki-sdk
+RUN python3 -m venv /opt/connectors \
+    && /opt/connectors/bin/pip install --no-cache-dir "/tmp/llmwiki-sdk[dlt]" "dlt[sql_database]" sqlalchemy \
+         psycopg2-binary pymysql databricks-sql-connector databricks-sqlalchemy \
+    && rm -rf /tmp/llmwiki-sdk
+ENV LLM_WIKI_CONNECTOR_PYTHON=/opt/connectors/bin/python
 ENV LLM_WIKI_BIND=0.0.0.0:8080 \
     LLM_WIKI_DATA_DIR=/var/lib/llm-wiki/data \
     LLM_WIKI_WEB_DIR=/srv/llm-wiki/web \
@@ -55,5 +66,5 @@ ENV LLM_WIKI_BIND=0.0.0.0:8080 \
 USER llmwiki
 VOLUME ["/var/lib/llm-wiki/data"]
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"ok\":true' <&3"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/v1/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"ok\":true' <&3"]
 CMD ["llm-wiki-server"]

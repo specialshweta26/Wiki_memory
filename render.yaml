@@ -1,0 +1,111 @@
+# Render Blueprint: Memoryx (Agilitas-Mind) server, ingest worker, Neo4j and
+# Postgres with pgvector. Render → New → Blueprint → pick this repository.
+# You are asked for the values marked `sync: false` (admin account, models).
+# All services are paid plans (the server and Neo4j need disks); see
+# deploy/render.md for sizes, settings and limits.
+services:
+  # Web app + API. Its disk keeps every project's files (raw sources, wiki).
+  - type: web
+    name: memoryx
+    runtime: docker
+    dockerfilePath: ./Dockerfile.server
+    dockerContext: .
+    plan: standard
+    healthCheckPath: /api/v1/health
+    disk:
+      name: memoryx-data
+      mountPath: /var/lib/llm-wiki/data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: LLM_WIKI_DATABASE_URL
+        fromDatabase:
+          name: memoryx-db
+          property: connectionString
+      # Shared with the ingest worker (it authenticates with it).
+      - key: LLM_WIKI_WORKER_TOKEN
+        generateValue: true
+      # Where workers reach this server's model proxy (internal network).
+      - key: LLM_WIKI_INTERNAL_URL
+        fromService:
+          type: web
+          name: memoryx
+          property: hostport
+      # Neo4j Community as a private service (Cypher in Graph → Cypher).
+      - key: LLM_WIKI_NEO4J
+        fromService:
+          type: pserv
+          name: memoryx-neo4j
+          property: hostport
+      # No GPU on Render: PDFs are read with PDFium. Point this at a MinerU
+      # running elsewhere (a URL) to use it.
+      - key: LLM_WIKI_MINERU
+        value: "off"
+      - key: LLM_WIKI_ORG_NAME
+        value: Memoryx
+      # The first admin account, created on the first start.
+      - key: LLM_WIKI_ADMIN_EMAIL
+        sync: false
+      - key: LLM_WIKI_ADMIN_PASSWORD
+        sync: false
+      # Models, as JSON (see server.example.env), e.g.
+      # {"provider":"openai","apiKey":"sk-…","model":"gpt-4o-mini"}
+      - key: LLM_WIKI_LLM
+        sync: false
+      - key: LLM_WIKI_EMBEDDING
+        sync: false
+
+  # Builds wikis from imported files; scale it for more imports at once.
+  - type: worker
+    name: memoryx-ingest-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile.worker
+    dockerContext: .
+    plan: starter
+    envVars:
+      - key: LLM_WIKI_SERVER_URL
+        fromService:
+          type: web
+          name: memoryx
+          property: hostport
+      - key: LLM_WIKI_WORKER_TOKEN
+        fromService:
+          type: web
+          name: memoryx
+          envVarKey: LLM_WIKI_WORKER_TOKEN
+
+  # Neo4j Community 5.26 (GPLv3). Private: only the server reaches it, over
+  # HTTP (Bolt off), so it runs without a password on the private network.
+  - type: pserv
+    name: memoryx-neo4j
+    runtime: image
+    image:
+      url: docker.io/library/neo4j:5.26-community
+    plan: standard
+    disk:
+      name: memoryx-neo4j-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: NEO4J_AUTH
+        value: none
+      - key: NEO4J_server_bolt_enabled
+        value: "false"
+      - key: NEO4J_server_http_listen__address
+        value: 0.0.0.0:7474
+      - key: NEO4J_server_memory_heap_max__size
+        value: 1G
+      - key: NEO4J_server_memory_pagecache_size
+        value: 512M
+      - key: NEO4J_dbms_usage__report_enabled
+        value: "false"
+
+databases:
+  # Postgres 16; the server enables pgvector itself (CREATE EXTENSION vector).
+  - name: memoryx-db
+    plan: basic-1gb
+    databaseName: llmwiki
+    user: llmwiki
+    postgresMajorVersion: "16"
+    ipAllowList: []

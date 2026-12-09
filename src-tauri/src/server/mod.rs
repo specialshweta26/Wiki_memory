@@ -106,7 +106,8 @@ fn env_flag(name: &str, default: bool) -> bool {
 
 impl ServerConfig {
     pub fn from_env() -> Result<Self, String> {
-        let public_url = env("LLM_WIKI_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string());
+        // Render sets RENDER_EXTERNAL_URL (https://<service>.onrender.com).
+        let public_url = env("LLM_WIKI_PUBLIC_URL").or_else(|| env("RENDER_EXTERNAL_URL")).map(|u| u.trim_end_matches('/').to_string());
         let secure_default = public_url.as_deref().is_some_and(|u| u.starts_with("https://"));
         Ok(Self {
             bind: env("LLM_WIKI_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
@@ -127,7 +128,10 @@ impl ServerConfig {
             org_name: env("LLM_WIKI_ORG_NAME").unwrap_or_else(|| "My organization".into()),
             workers: env("LLM_WIKI_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(32),
             worker_token: env("LLM_WIKI_WORKER_TOKEN").filter(|t| t.len() >= 24),
-            internal_url: env("LLM_WIKI_INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
+            // A bare "host:port" (as Render's fromService gives) is an HTTP address.
+            internal_url: env("LLM_WIKI_INTERNAL_URL")
+                .map(|u| if u.contains("://") { u } else { format!("http://{u}") })
+                .map(|u| u.trim_end_matches('/').to_string()),
             storage: env("LLM_WIKI_STORAGE"),
         })
     }

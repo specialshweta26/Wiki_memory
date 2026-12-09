@@ -3,7 +3,9 @@
  * worker authenticates with LLM_WIKI_WORKER_TOKEN and acts as the user who
  * queued the job, so the server's path guard still applies their access.
  */
-export const SERVER_URL = (process.env.LLM_WIKI_SERVER_URL || "http://127.0.0.1:8080").replace(/\/+$/, "")
+const RAW_SERVER_URL = (process.env.LLM_WIKI_SERVER_URL || "http://127.0.0.1:8080").trim()
+// A bare "host:port" (as Render's fromService gives) is an HTTP address.
+export const SERVER_URL = (/^[a-z]+:\/\//i.test(RAW_SERVER_URL) ? RAW_SERVER_URL : `http://${RAW_SERVER_URL}`).replace(/\/+$/, "")
 export const WORKER_TOKEN = process.env.LLM_WIKI_WORKER_TOKEN || ""
 
 let actingUser = ""

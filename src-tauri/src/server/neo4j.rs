@@ -109,6 +109,8 @@ fn ready() -> bool {
 /// projects fresh. Returns at once.
 pub fn start(config: &Arc<ServerConfig>) {
     let mode = env("LLM_WIKI_NEO4J").unwrap_or_else(|| "managed".into());
+    // A bare "host:port" (as Render's fromService gives) is an HTTP address.
+    let mode = if !mode.contains("://") && mode.contains(':') { format!("http://{mode}") } else { mode };
     status_cell().lock().unwrap_or_else(|e| e.into_inner()).mode = if mode.starts_with("http") { "external".into() } else { mode.to_lowercase() };
     if matches!(mode.to_lowercase().as_str(), "off" | "0" | "false" | "no") {
         set_status("off", "Turned off (LLM_WIKI_NEO4J=off).");
