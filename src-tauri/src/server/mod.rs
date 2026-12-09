@@ -245,7 +245,7 @@ pub fn run() -> Result<(), String> {
     if let (Some(email), Some(password)) = (&config.admin_email, &config.admin_password) {
         let workspaces = config.data_dir.join("workspaces");
         if block_on(auth::bootstrap(email, password, &config.org_name, &workspaces))? {
-            eprintln!("[server] created organization '{}' and admin {email}", config.org_name);
+            eprintln!("[server] initialized admin sign-in for {email}");
         }
     }
     if config.llm.is_none() {

@@ -130,22 +130,43 @@ pub async fn session_identity(token: &str) -> Result<Option<Identity>, String> {
     }
 }
 
-/// First start: create the organization, a shared "Company" workspace and
-/// the admin account from the environment, unless the admin exists.
+/// Initialize the configured admin, including an account left without a
+/// password by an interrupted bootstrap.
 pub async fn bootstrap(admin_email: &str, admin_password: &str, org_name: &str, data_dir: &Path) -> Result<bool, String> {
-    let client = client().await?;
-    let exists = client
-        .query_opt("SELECT id FROM llmwiki_users WHERE email = $1", &[&admin_email.trim().to_lowercase()])
+    let db = client().await?;
+    let existing = db
+        .query_opt(
+            "SELECT id, (role = 'admin' AND disabled_at IS NULL AND password_hash IS NULL) \
+             FROM llmwiki_users WHERE email = $1",
+            &[&admin_email.trim().to_lowercase()],
+        )
         .await
         .map_err(|e| format!("bootstrap failed: {e}"))?;
-    if exists.is_some() {
+    drop(db);
+    if existing.as_ref().is_some_and(|row| !row.get::<_, bool>(1)) {
         return Ok(false);
     }
-    let org = tenancy::create_org(org_name).await?;
-    tenancy::create_shared_workspace(&org.id, "Company", &data_dir.join("shared").join("company"), "viewer").await?;
-    let (admin, _) = tenancy::create_user(&org.id, admin_email, "Admin", "admin", &data_dir.join("users")).await?;
-    set_password(&admin.id, admin_password).await?;
-    Ok(true)
+
+    let hash = hash_password(admin_password)
+        .map_err(|e| format!("LLM_WIKI_ADMIN_PASSWORD: {e}"))?;
+    let admin_id = match existing {
+        Some(row) => row.get::<_, String>(0),
+        None => {
+            let org = tenancy::create_org(org_name).await?;
+            tenancy::create_shared_workspace(&org.id, "Company", &data_dir.join("shared").join("company"), "viewer").await?;
+            let (admin, _) = tenancy::create_user(&org.id, admin_email, "Admin", "admin", &data_dir.join("users")).await?;
+            admin.id
+        }
+    };
+    let updated = client().await?
+        .execute(
+            "UPDATE llmwiki_users SET password_hash = $2 \
+             WHERE id = $1 AND role = 'admin' AND disabled_at IS NULL AND password_hash IS NULL",
+            &[&admin_id, &hash],
+        )
+        .await
+        .map_err(|e| format!("bootstrap failed: {e}"))?;
+    Ok(updated == 1)
 }
 
 #[cfg(test)]
@@ -172,8 +193,10 @@ mod tests {
         set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let root = std::env::temp_dir().join(format!("llm-wiki-auth-{}", uuid::Uuid::new_v4()));
         let email = format!("admin-{}@example.com", uuid::Uuid::new_v4().simple());
+        assert!(bootstrap(&email, "short", "Acme", &root).await.unwrap_err().contains("LLM_WIKI_ADMIN_PASSWORD"));
+        assert!(!root.exists());
         assert!(bootstrap(&email, "a long admin password", "Acme", &root).await.unwrap());
-        assert!(!bootstrap(&email, "a long admin password", "Acme", &root).await.unwrap(), "second start is a no-op");
+        assert!(!bootstrap(&email, "a different admin password", "Acme", &root).await.unwrap(), "second start is a no-op");
         assert!(login(&email, "wrong password!!").await.unwrap().is_none());
         assert!(login("nobody@example.com", "a long admin password").await.unwrap().is_none());
         let token = login(&email.to_uppercase(), "a long admin password").await.unwrap().expect("login");
@@ -183,6 +206,13 @@ mod tests {
         assert!(me.workspaces.iter().any(|w| w.workspace.name == "Company" && w.role == "editor"));
         logout(&token).await.unwrap();
         assert!(session_identity(&token).await.unwrap().is_none());
+        {
+            let db = client().await.unwrap();
+            db.execute("UPDATE llmwiki_users SET password_hash = NULL WHERE id = $1", &[&me.user.id]).await.unwrap();
+        }
+        assert!(bootstrap(&email, "a recovered admin password", "Acme", &root).await.unwrap());
+        let token = login(&email, "a recovered admin password").await.unwrap().expect("recovered login");
+        assert_eq!(session_identity(&token).await.unwrap().unwrap().user.id, me.user.id);
         tenancy::delete_user(&me.user.id).await.unwrap();
         let client = client().await.unwrap();
         client.execute("DELETE FROM llmwiki_orgs WHERE id = $1", &[&me.org.id]).await.unwrap();

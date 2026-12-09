@@ -17,7 +17,7 @@ All of these are paid Render plans (disks need one). Change the plans in
 1. Push this repository to GitHub (Render reads `render.yaml` from it).
 2. In Render: **New → Blueprint**, connect the repository, pick the branch.
 3. Fill in the values Render asks for:
-   - `LLM_WIKI_ADMIN_EMAIL`, `LLM_WIKI_ADMIN_PASSWORD`: the first admin, created on the first start.
+   - `LLM_WIKI_ADMIN_EMAIL`, `LLM_WIKI_ADMIN_PASSWORD`: the first admin, created on the first start. The password must contain at least 10 characters.
    - `LLM_WIKI_LLM`, `LLM_WIKI_EMBEDDING`: the models, as JSON (see `server.example.env`).
 4. **Apply.** The first server build compiles the Rust server in Docker and takes a while.
 5. Open `https://memoryx.onrender.com` (the web service's URL) and sign in as the admin.

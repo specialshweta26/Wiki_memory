@@ -27,6 +27,7 @@ COPY src/lib/source-watch-defaults.json ./src/lib/source-watch-defaults.json
 COPY --from=web /app/dist-web ./dist
 # The desktop bundle lists the MCP server as a resource (tauri.linux.conf.json);
 # Tauri's build script checks those paths exist. The server does not ship it.
+COPY mcp-server/package.json ./mcp-server/package.json
 RUN mkdir -p mcp-server/dist mcp-server/node_modules
 # Thin LTO and fewer parallel jobs: the desktop profile (full LTO, one
 # codegen unit) needs far more memory and time than a typical Docker VM has.
@@ -38,7 +39,7 @@ RUN cd src-tauri && cargo build --release --bin llm-wiki-server
 # 3. Runtime.
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 libsoup-3.0-0 \
+      ca-certificates curl gosu libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 libsoup-3.0-0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /var/lib/llm-wiki llmwiki
 COPY --from=server /app/src-tauri/target/release/llm-wiki-server /usr/local/bin/llm-wiki-server
@@ -63,8 +64,9 @@ ENV LLM_WIKI_BIND=0.0.0.0:8080 \
     LLM_WIKI_DATA_DIR=/var/lib/llm-wiki/data \
     LLM_WIKI_WEB_DIR=/srv/llm-wiki/web \
     PDFIUM_DYNAMIC_LIB_PATH=/usr/local/lib/libpdfium.so
-USER llmwiki
+COPY --chmod=755 deploy/server-entrypoint.sh /usr/local/bin/server-entrypoint
 VOLUME ["/var/lib/llm-wiki/data"]
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/v1/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"ok\":true' <&3"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "http://127.0.0.1:8080/api/v1/health"]
+ENTRYPOINT ["/usr/local/bin/server-entrypoint"]
 CMD ["llm-wiki-server"]
