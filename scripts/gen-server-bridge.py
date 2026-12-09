@@ -24,6 +24,10 @@ SPECIAL = {
     "memory_list", "memory_add", "memory_update", "memory_delete", "memory_delete_all", "memory_history_cmd",
     "source_index_set_config", "source_index_test", "set_proxy_env", "anytxt_search",
     "claude_cli_detect", "codex_cli_detect", "api_server_status", "api_server_reload_config", "clip_server_status",
+    # hand-written in bridge.rs (per-user scope, server data rules)
+    "records_import_csv", "records_remove_csv", "kg_health", "kg_conflicts", "kg_resolve_conflict", "kg_duplicates",
+    "kg_merge_entities", "kg_unmerge", "kg_keep_apart", "memory_proposals", "memory_approve", "memory_reject",
+    "memory_conversation_graph",
 }
 
 # Commands that change files or indexes need write access to every path.
@@ -32,7 +36,7 @@ WRITE = {
     "apply_text_selection_edit", "create_missing_wiki_page", "set_file_history_settings", "restore_file_history",
     "clear_file_history", "export_project_archive", "import_project_archive", "rebuild_wiki_index",
     "vector_upsert_chunks", "vector_delete_page", "vector_clear_chunks", "vector_optimize_chunks", "vector_drop_legacy",
-    "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove",
+    "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove", "source_index_remove_wiki_pages",
     "kg_remove_source", "create_project", "invalidate_project_file_snapshot_paths",
     "extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "write_file_base64",
 }

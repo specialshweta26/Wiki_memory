@@ -627,6 +627,19 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
             ctx.check_path_arg(&a.paths, true, true, a.project_path.as_str())?;
             to_json(super::block_on(crate::commands::source_index::source_index_wiki_pages(a.project_path, a.paths, ctx.embedding()?))?)
         })(),
+        "source_index_remove_wiki_pages" => (|| -> Result<Value, String> {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)] project_path: String,
+                #[serde(default)] paths: Vec<String>,
+            }
+            let a: A = parse(args)?;
+            ctx.check_path_arg(&a.project_path, true, true, a.project_path.as_str())?;
+            ctx.check_path_arg(&a.paths, true, true, a.project_path.as_str())?;
+            to_json(super::block_on(crate::commands::source_index::source_index_remove_wiki_pages(a.project_path, a.paths))?)
+        })(),
         "source_index_remove" => (|| -> Result<Value, String> {
             #[derive(Deserialize)]
             #[allow(dead_code)]
@@ -738,7 +751,7 @@ pub(crate) fn dispatch(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<
 }
 
 /// Commands in this table that change project files.
-pub(crate) const WRITE_COMMANDS: &[&str] = &["extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "set_file_history_settings", "restore_file_history", "clear_file_history", "invalidate_project_file_snapshot_paths", "write_file", "write_file_base64", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "copy_file", "copy_directory", "delete_file", "create_directory", "kg_remove_source", "create_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_delete_page", "vector_clear_chunks", "vector_optimize_chunks", "vector_drop_legacy"];
+pub(crate) const WRITE_COMMANDS: &[&str] = &["extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "set_file_history_settings", "restore_file_history", "clear_file_history", "invalidate_project_file_snapshot_paths", "write_file", "write_file_base64", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "copy_file", "copy_directory", "delete_file", "create_directory", "kg_remove_source", "create_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_delete_page", "vector_clear_chunks", "vector_optimize_chunks", "vector_drop_legacy"];
 
-/// Commands handled by this table (59).
-pub(crate) const COMMANDS: &[&str] = &["agent_list_skills", "web_search", "extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "submit_answer_feedback", "list_answer_feedback", "get_file_history_settings", "set_file_history_settings", "list_file_history", "restore_file_history", "get_file_history_stats", "clear_file_history", "invalidate_project_file_snapshot_paths", "get_file_change_queue", "read_file", "preprocess_file", "write_file", "write_file_base64", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "list_directory", "copy_file", "copy_directory", "delete_file", "find_related_wiki_pages", "create_directory", "read_file_as_base64", "file_exists", "get_file_modified_time", "get_file_size", "get_file_md5", "kg_neighborhood", "kg_atlas", "kg_status", "kg_remove_source", "create_project", "open_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "search_project", "embedding_fetch", "embedding_fetch_batch", "get_page_links", "source_history_cmd", "source_index_status", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_search_chunks", "vector_delete_page", "vector_count_chunks", "vector_clear_chunks", "vector_optimize_chunks", "vector_legacy_row_count", "vector_drop_legacy"];
+/// Commands handled by this table (60).
+pub(crate) const COMMANDS: &[&str] = &["agent_list_skills", "web_search", "extract_and_save_pdf_images_cmd", "extract_and_save_office_images_cmd", "submit_answer_feedback", "list_answer_feedback", "get_file_history_settings", "set_file_history_settings", "list_file_history", "restore_file_history", "get_file_history_stats", "clear_file_history", "invalidate_project_file_snapshot_paths", "get_file_change_queue", "read_file", "preprocess_file", "write_file", "write_file_base64", "write_file_atomic", "apply_text_selection_edit", "create_missing_wiki_page", "list_directory", "copy_file", "copy_directory", "delete_file", "find_related_wiki_pages", "create_directory", "read_file_as_base64", "file_exists", "get_file_modified_time", "get_file_size", "get_file_md5", "kg_neighborhood", "kg_atlas", "kg_status", "kg_remove_source", "create_project", "open_project", "export_project_archive", "import_project_archive", "rebuild_wiki_index", "search_project", "embedding_fetch", "embedding_fetch_batch", "get_page_links", "source_history_cmd", "source_index_status", "source_index_document", "source_index_project", "source_index_wiki_pages", "source_index_remove_wiki_pages", "source_index_remove", "vector_upsert_chunks", "vector_search_chunks", "vector_delete_page", "vector_count_chunks", "vector_clear_chunks", "vector_optimize_chunks", "vector_legacy_row_count", "vector_drop_legacy"];

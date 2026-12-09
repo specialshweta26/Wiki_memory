@@ -855,6 +855,14 @@ export async function removePageEmbedding(
   } catch {
     // non-critical
   }
+  // The page is also indexed for search in Postgres (hosted app, or a
+  // desktop with the source index on); a deleted page must not stay findable.
+  if (!pageId) return
+  try {
+    await invoke("source_index_remove_wiki_pages", { projectPath: normalizePath(projectPath), paths: [`wiki/${pageId}.md`] })
+  } catch {
+    // no source index here: nothing to remove
+  }
 }
 
 /**

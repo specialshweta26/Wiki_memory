@@ -589,7 +589,19 @@ export async function deleteSourceFolder(
   options: { folderAlreadyDeleted?: boolean } = {},
 ): Promise<DeleteSourceFolderResult> {
   const deletedWikiPaths: string[] = []
-  const files = collectAllFilesIncludingDot(folder).map((file) => file.path)
+  // What the folder holds on disk, not what the tree on screen loaded: a
+  // folder node without its children (a lazily loaded or filtered tree, as
+  // in the hosted app) used to yield no files, so only the files were
+  // removed and every page built from them stayed.
+  let onDisk: FileNode[] | null = null
+  if (!options.folderAlreadyDeleted) {
+    try {
+      onDisk = await listDirectory(folder.path, true)
+    } catch {
+      onDisk = null
+    }
+  }
+  const files = collectAllFilesIncludingDot(onDisk ? { ...folder, is_dir: true, children: onDisk } : folder).map((file) => file.path)
   if (files.length > 0) {
     const result = await deleteSourceFiles(projectPath, files, {
       fileAlreadyDeleted: options.folderAlreadyDeleted,

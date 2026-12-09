@@ -33,8 +33,19 @@
  * The field name is matched as a whole word at line start, so
  * `parseFrontmatterArray(c, "rel")` won't match `related: [...]`.
  */
+/**
+ * Frontmatter fences, tolerating what models and editors leave around them:
+ * a byte-order mark, blank lines before the opening `---`, and trailing
+ * spaces on either fence (a Markdown line break, `---  `). A page whose fences
+ * didn't match used to look source-less, so deleting its source kept it.
+ */
+const FRONTMATTER_OPEN = String.raw`^\uFEFF?(?:[ \t]*\r?\n)*---[ \t]*\r?\n`
+const FRONTMATTER_OPEN_RE = new RegExp(FRONTMATTER_OPEN)
+const FRONTMATTER_RE = new RegExp(`${FRONTMATTER_OPEN}([\\s\\S]*?)\\r?\\n---[ \\t]*(?=\\r?\\n|$)`)
+const FRONTMATTER_PARTS_RE = new RegExp(`^(${FRONTMATTER_OPEN.slice(1)})([\\s\\S]*?)(\\r?\\n---[ \\t]*)(?=\\r?\\n|$)`)
+
 export function parseFrontmatterArray(content: string, fieldName: string): string[] {
-  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  const fmMatch = content.match(FRONTMATTER_RE)
   if (!fmMatch) return []
   const fm = fmMatch[1]
   // Anchor to start of line + exact field name + colon. The negative
@@ -116,7 +127,7 @@ export function writeFrontmatterArray(
   fieldName: string,
   values: string[],
 ): string {
-  const fmMatch = content.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/)
+  const fmMatch = content.match(FRONTMATTER_PARTS_RE)
   if (!fmMatch) return content
 
   const [, openDelim, fmBody, closeDelim] = fmMatch
@@ -190,7 +201,7 @@ export function mergeArrayFieldsIntoContent(
   fields: readonly string[],
 ): string {
   if (!existingContent) return newContent
-  if (!/^---\r?\n/.test(existingContent)) return newContent
+  if (!FRONTMATTER_OPEN_RE.test(existingContent)) return newContent
 
   let result = newContent
   let changed = false

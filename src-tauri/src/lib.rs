@@ -706,6 +706,7 @@ pub fn run() {
             commands::source_index::source_index_project,
             commands::source_index::source_index_wiki_pages,
             commands::source_index::source_index_remove,
+            commands::source_index::source_index_remove_wiki_pages,
             commands::source_index::source_history_cmd,
             commands::memory::memory_list,
             commands::memory_graph::memory_conversation_graph,

@@ -1514,6 +1514,45 @@ pub async fn remove_sources(project_path: &str, source_paths: &[String]) -> Resu
     Ok(())
 }
 
+/// A wiki page's index path (`wiki/concepts/x.md`) from an absolute or
+/// project-relative path; `None` for anything outside `wiki/`.
+fn wiki_rel_for(project_path: &str, page_path: &str) -> Option<String> {
+    let normalized = page_path.replace('\\', "/");
+    let project = project_key(project_path);
+    let rel = normalized.strip_prefix(&format!("{project}/")).unwrap_or(&normalized);
+    let rel = rel.trim_start_matches('/');
+    let rel = if rel.starts_with("wiki/") { rel.to_string() } else if !rel.contains('/') || rel.split('/').count() == 2 { format!("wiki/{rel}") } else { return None };
+    let rel = if rel.to_lowercase().ends_with(".md") { rel } else { format!("{rel}.md") };
+    (!rel.split('/').any(|part| part == ".." || part.is_empty())).then_some(rel)
+}
+
+/// Remove deleted wiki pages from the search index (their passages, history,
+/// revisions and document rows). Pages are indexed for search alongside the
+/// sources; deleting a page must not leave its passages behind.
+pub async fn remove_wiki_pages(project_path: &str, page_paths: &[String]) -> Result<usize, String> {
+    let rels: Vec<String> = page_paths.iter().filter_map(|p| wiki_rel_for(project_path, p)).collect();
+    if rels.is_empty() {
+        return Ok(0);
+    }
+    let key = project_key(project_path);
+    let client = active_client().await?;
+    let _guard = project_write_lock(&key).await;
+    for table in ["llmwiki_source_chunks", "llmwiki_source_chunks_history", "llmwiki_source_revisions"] {
+        client
+            .execute(format!("DELETE FROM {table} WHERE project_key = $1 AND source_path = ANY($2)").as_str(), &[&key, &rels])
+            .await
+            .map_err(|err| format!("remove wiki pages from {table} failed: {err}"))?;
+    }
+    let removed = client
+        .execute(
+            "DELETE FROM llmwiki_source_documents WHERE project_key = $1 AND source_path = ANY($2) AND document_type = 'wiki'",
+            &[&key, &rels],
+        )
+        .await
+        .map_err(|err| format!("remove wiki page documents failed: {err}"))?;
+    Ok(removed as usize)
+}
+
 fn list_source_files(project_path: &str) -> Vec<String> {
     let root = Path::new(project_path).join("raw").join("sources");
     if !root.is_dir() {
@@ -3338,6 +3377,19 @@ pub async fn source_index_wiki_pages(
     .await
 }
 
+/// Remove deleted wiki pages from the search index. A no-op when the index
+/// is disabled.
+#[tauri::command]
+pub async fn source_index_remove_wiki_pages(project_path: String, paths: Vec<String>) -> Result<usize, String> {
+    run_guarded_async("source_index_remove_wiki_pages", async move {
+        if active_config().is_none() {
+            return Ok(0);
+        }
+        remove_wiki_pages(&project_path, &paths).await
+    })
+    .await
+}
+
 /// Remove a deleted source's chunks. A no-op when the index is disabled.
 #[tauri::command]
 pub async fn source_index_remove(project_path: String, source_path: String) -> Result<(), String> {
@@ -3352,6 +3404,16 @@ pub async fn source_index_remove(project_path: String, source_path: String) -> R
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn wiki_page_index_paths() {
+        let p = "/data/projects/acme";
+        assert_eq!(wiki_rel_for(p, "/data/projects/acme/wiki/concepts/x.md").as_deref(), Some("wiki/concepts/x.md"));
+        assert_eq!(wiki_rel_for(p, "wiki/entities/y.md").as_deref(), Some("wiki/entities/y.md"));
+        assert_eq!(wiki_rel_for(p, "concepts/x").as_deref(), Some("wiki/concepts/x.md"), "a page id");
+        assert_eq!(wiki_rel_for(p, "/data/projects/acme/raw/sources/a.pdf"), None, "not a wiki page");
+        assert_eq!(wiki_rel_for(p, "wiki/../raw/x.md"), None);
+    }
+
     #[test]
     fn pools_fit_each_instances_share_of_postgres() {
         let asked = PoolLimits { main: 32, lock: 16, side: 4 };
