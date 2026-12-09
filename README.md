@@ -1,7 +1,7 @@
 # Agilitas-Mind
 
 <p align="center">
-  <img src="logo.jpg" width="128" height="128" style="border-radius: 22%;" alt="Agilitas-Mind Logo">
+  <img src="logo.png" width="200" alt="Memoryx logo">
 </p>
 
 <p align="center">
