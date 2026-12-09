@@ -29,6 +29,7 @@ pub(crate) mod connectors;
 pub(crate) mod data_intel;
 pub(crate) mod data_keys;
 pub(crate) mod neo4j;
+pub(crate) mod mineru;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
 pub(crate) mod rate_limit;
@@ -247,6 +248,7 @@ pub fn run() -> Result<(), String> {
     secrets::init(&config.data_dir);
     connector_runner::start(&config);
     neo4j::start(&config);
+    mineru::start(&config);
     start_memory_consolidation(&config);
     block_on(http::serve(config))
 }
@@ -1131,6 +1133,8 @@ fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
                 Err(e) => error(500, e),
             }
         }
+        // The server's own MinerU for PDF imports, when it runs one.
+        (Method::Post, ["mineru"]) => json_reply(200, json!({ "ok": true, "mineru": mineru::worker_config() })),
         (Method::Post, ["jobs", id, "heartbeat"]) => match block_on(jobs::heartbeat(id)) {
             Ok(cancelled) => json_reply(200, json!({ "ok": true, "cancelled": cancelled })),
             Err(e) => error(500, e),

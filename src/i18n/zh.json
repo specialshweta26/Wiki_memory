@@ -1065,6 +1065,18 @@
       },
       "mineru": {
         "title": "MinerU PDF 解析",
+        "server": {
+          "title": "服务器 MinerU",
+          "ready": "此服务器上导入的每个 PDF 都由 {{endpoint}} 上的 MinerU（{{engine}} 级别）解析，失败时回退到 PDFium。运行期间，下面你自己的设置不会用于服务器导入。",
+          "off": "服务器使用 PDFium 读取 PDF。管理员可以让 MinerU 随服务器一起运行（LLM_WIKI_MINERU=managed）。",
+          "state": {
+            "off": "已关闭",
+            "installing": "安装中",
+            "starting": "启动中",
+            "ready": "运行中",
+            "unavailable": "不可用"
+          }
+        },
         "description": "使用 MinerU 云端或自托管本地服务获得更高质量的 PDF 解析（表格、公式、复杂排版）。默认使用内置 pdfium 提取。",
         "privacyNotice": "启用后，PDF 内容会上传到 MinerU 云端进行解析。除非你接受这一点，否则不要用于敏感文档。",
         "enabled": "启用 MinerU",

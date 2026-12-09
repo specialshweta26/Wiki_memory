@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { invoke } from "@tauri-apps/api/core"
 import { useTranslation } from "react-i18next"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -13,6 +14,50 @@ interface Props {
 }
 
 type TestState = "idle" | "running" | "success" | "failed"
+
+/** The hosted server's own MinerU (server/mineru.rs). */
+interface ServerMineru {
+  mode: string
+  state: "off" | "installing" | "starting" | "ready" | "unavailable"
+  message: string
+  endpoint?: string | null
+  engine: string
+}
+
+const SERVER = typeof __LLM_WIKI_SERVER__ !== "undefined" && __LLM_WIKI_SERVER__
+
+/** In the hosted app, PDF imports run on the server: show what it parses with. */
+function ServerMineruStatus() {
+  const { t } = useTranslation()
+  const [status, setStatus] = useState<ServerMineru | null>(null)
+  useEffect(() => {
+    let alive = true
+    const load = () =>
+      invoke<ServerMineru>("mineru_server_status")
+        .then((s) => alive && setStatus(s))
+        .catch(() => undefined)
+    void load()
+    const timer = setInterval(load, 5000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [])
+  if (!status) return null
+  const ready = status.state === "ready"
+  return (
+    <div className={`rounded-md border px-3 py-2 text-sm ${ready ? "border-emerald-500/40 bg-emerald-500/5" : ""}`}>
+      <div className="font-medium">
+        {t("settings.sections.mineru.server.title")}: {t(`settings.sections.mineru.server.state.${status.state}`)}
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {ready
+          ? t("settings.sections.mineru.server.ready", { endpoint: status.endpoint ?? "", engine: status.engine })
+          : status.message || t("settings.sections.mineru.server.off")}
+      </p>
+    </div>
+  )
+}
 
 export function MineruSection({ draft, setDraft }: Props) {
   const { t } = useTranslation()
@@ -38,6 +83,7 @@ export function MineruSection({ draft, setDraft }: Props) {
 
   return (
     <div className="space-y-6">
+      {SERVER && <ServerMineruStatus />}
       <div>
         <h2 className="text-xl font-semibold">
           {t("settings.sections.mineru.title", { defaultValue: "MinerU PDF Parser" })}

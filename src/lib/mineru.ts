@@ -738,6 +738,89 @@ async function fetchLocalMineruV1Artifact(
   })
 }
 
+/**
+ * MinerU 4.4+ task flow: `POST /v1/tasks` declares the file, the bytes go to
+ * the returned upload link (`PUT`), `GET /v1/tasks/{id}` reports progress,
+ * and each file's `result_url` is a ZIP with `markdown.md` and images.
+ * Returns `null` when the server predates this flow (404/405 on create).
+ */
+async function parseWithLocalMineruTasks(
+  config: MineruConfig,
+  fileName: string,
+  bytes: Uint8Array,
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal,
+  assetOptions?: MineruAssetOptions,
+): Promise<MineruExtractedMarkdown | null> {
+  const httpFetch = await getHttpFetch()
+  const apiBase = localMineruV1Base(config.localEndpoint)
+  const parseMethod = config.localParseMethod === "ocr" ? "ocr" : config.localParseMethod === "txt" ? "txt" : "auto"
+  const createRes = await httpFetch(`${apiBase}/tasks`, localMineruRequestInit(config.localToken, {
+    method: "POST",
+    signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      files: [{ file_name: fileName, bytes: bytes.byteLength, sha256sum: await sha256OfBytes(bytes) }],
+      tier: localMineruV1Tier(config.localEffort),
+      ocr_mode: parseMethod,
+      output_formats: ["default"],
+    }),
+  }))
+  if (createRes.status === 404 || createRes.status === 405) return null
+  if (!createRes.ok) throw new Error(`Local MinerU task creation failed: HTTP ${createRes.status}`)
+  const task = await createRes.json() as { task_id?: unknown; files?: Array<{ upload?: { url?: unknown; headers?: unknown } | null }> }
+  const taskId = typeof task.task_id === "string" ? task.task_id : ""
+  const upload = task.files?.[0]?.upload
+  if (!taskId || !upload || typeof upload.url !== "string") throw new Error("Local MinerU returned an invalid task")
+  const uploadUrl = new URL(upload.url, `${apiBase}/`).toString()
+  const returnedHeaders = upload.headers && typeof upload.headers === "object"
+    ? Object.fromEntries(Object.entries(upload.headers).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+    : {}
+  const uploadHeaders = sameOrigin(apiBase, uploadUrl)
+    ? { ...localMineruHeaders(config.localToken), "Content-Type": "application/octet-stream", ...returnedHeaders }
+    : { "Content-Type": "application/octet-stream", ...returnedHeaders }
+  onProgress?.("Uploading to local MinerU...")
+  const put = await httpFetch(uploadUrl, {
+    method: "PUT",
+    headers: uploadHeaders,
+    body: bytesToUploadBody(bytes),
+    signal,
+    redirect: "manual",
+    maxRedirections: 0,
+  } as TauriRequestInit)
+  if (!put.ok) throw new Error(`Local MinerU upload failed: HTTP ${put.status}`)
+
+  onProgress?.("Waiting for local MinerU to finish...")
+  const start = Date.now()
+  while (Date.now() - start < LOCAL_POLL_TIMEOUT_MS) {
+    throwIfAborted(signal)
+    const poll = await httpFetch(`${apiBase}/tasks/${encodeURIComponent(taskId)}`, localMineruRequestInit(config.localToken, { signal }))
+    if (!poll.ok) throw new Error(`Local MinerU status check failed: HTTP ${poll.status}`)
+    const detail = await poll.json() as {
+      status?: unknown
+      progress?: { completed?: unknown; total?: unknown }
+      files?: Array<{ status?: unknown; result_url?: unknown; error?: { message?: unknown } | null }>
+      error?: { message?: unknown } | null
+    }
+    const file = detail.files?.[0]
+    if (file?.status === "completed" && typeof file.result_url === "string") {
+      const resultUrl = new URL(file.result_url, `${apiBase}/`).toString()
+      const result = await httpFetch(resultUrl, {
+        signal,
+        ...(sameOrigin(apiBase, resultUrl) ? { headers: localMineruHeaders(config.localToken) } : {}),
+      })
+      if (!result.ok) throw new Error(`Local MinerU result download failed: HTTP ${result.status}`)
+      return extractMarkdownFromZipResponse(result, signal, assetOptions)
+    }
+    if (["failed", "canceled", "cancelled"].includes(String(detail.status)) || file?.status === "failed") {
+      const reason = file?.error?.message ?? detail.error?.message
+      throw new Error(`Local MinerU parsing failed${typeof reason === "string" ? `: ${reason}` : ""}`)
+    }
+    await waitForPollInterval(signal)
+  }
+  throw new Error("Local MinerU parsing timed out")
+}
+
 async function parseWithLocalMineruV1(
   config: MineruConfig,
   fileName: string,
@@ -746,6 +829,9 @@ async function parseWithLocalMineruV1(
   signal?: AbortSignal,
   assetOptions?: MineruAssetOptions,
 ): Promise<MineruExtractedMarkdown> {
+  // MinerU 4.4+; the upload-session flow below is for the 4.x versions before it.
+  const viaTasks = await parseWithLocalMineruTasks(config, fileName, bytes, onProgress, signal, assetOptions)
+  if (viaTasks) return viaTasks
   const httpFetch = await getHttpFetch()
   const apiBase = localMineruV1Base(config.localEndpoint)
   const createRes = await httpFetch(`${apiBase}/uploads`, localMineruRequestInit(config.localToken, {

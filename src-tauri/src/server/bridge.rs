@@ -618,6 +618,8 @@ fn special(ctx: &Ctx, command: &str, args: &Value) -> Option<Result<Value, Strin
                 let a: A = parse(args)?;
                 block_on(super::data_intel::save_draft(&path, &ctx.identity.user.id, &a.model, &a.note))
             }
+            // The server's own MinerU PDF parser (server/mineru.rs).
+            "mineru_server_status" => to_json(super::mineru::status()),
             // Neo4j copy of the graph (server/neo4j.rs). Cypher reads every
             // synced project, so only org admins of a one-organization install.
             "neo4j_status" => {

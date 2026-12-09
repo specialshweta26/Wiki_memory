@@ -33,9 +33,17 @@ async function hydrateSettings(job: Job) {
     setEmbeddingConfig?: (c: unknown) => void
     setProject?: (p: unknown) => void
   }
-  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage", "multimodalConfig"]) {
+  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage", "multimodalConfig", "mineruConfig"]) {
     const value = await store.get(key)
     if (value !== undefined) useWikiStore.setState({ [key]: value } as never)
+  }
+  // The server's own MinerU (LLM_WIKI_MINERU=managed or a URL) parses PDFs
+  // for everyone when it is running; else each person's MinerU setting.
+  try {
+    const server = await serverCall<{ mineru?: unknown }>("/api/v1/worker/mineru", { body: {} })
+    if (server.mineru) useWikiStore.setState({ mineruConfig: server.mineru } as never)
+  } catch {
+    // an older server without the route: keep the person's setting
   }
   void state
   useWikiStore.setState({ project: { id: job.projectId, name: job.projectPath.split("/").pop() || "project", path: job.projectPath } } as never)

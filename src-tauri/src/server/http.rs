@@ -95,6 +95,7 @@ pub(super) async fn serve(config: Arc<ServerConfig>) -> Result<(), String> {
     };
     // Stop the connector runner so it does not outlive the server.
     tokio::task::spawn_blocking(super::connector_runner::stop).await.ok();
+    tokio::task::spawn_blocking(super::mineru::stop).await.ok();
     eprintln!("[server] stopped");
     result
 }

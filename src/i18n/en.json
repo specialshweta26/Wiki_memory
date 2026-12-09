@@ -1065,6 +1065,18 @@
       },
       "mineru": {
         "title": "MinerU PDF Parser",
+        "server": {
+          "title": "Server MinerU",
+          "ready": "Every PDF imported on this server is parsed by MinerU at {{endpoint}} ({{engine}} tier), with PDFium as the fallback. Your own setting below is not used for server imports while this runs.",
+          "off": "The server reads PDFs with PDFium. An administrator can run MinerU with the server (LLM_WIKI_MINERU=managed).",
+          "state": {
+            "off": "off",
+            "installing": "installing",
+            "starting": "starting",
+            "ready": "running",
+            "unavailable": "unavailable"
+          }
+        },
         "description": "Use MinerU cloud or a self-hosted local service for higher quality PDF parsing (tables, formulas, complex layouts). Default uses built-in pdfium extraction.",
         "privacyNotice": "When enabled, PDF contents are uploaded to MinerU cloud for parsing. Do not enable this for sensitive documents unless you accept that.",
         "enabled": "Enable MinerU",

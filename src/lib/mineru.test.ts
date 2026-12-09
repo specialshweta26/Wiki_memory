@@ -354,6 +354,8 @@ describe("parseWithMineru", () => {
     mockHttpFetch
       .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({ status: "ok", version: "4.0.10" }))
+      // A 4.0 server has no task API yet.
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({
         id: "upload-1",
         status: "completed",
@@ -382,11 +384,12 @@ describe("parseWithMineru", () => {
     expect(mockHttpFetch.mock.calls.map(([url]) => url)).toEqual([
       "http://127.0.0.1:8000/health",
       "http://127.0.0.1:8000/v1/health",
+      "http://127.0.0.1:8000/v1/tasks",
       "http://127.0.0.1:8000/v1/uploads",
       "http://127.0.0.1:8000/v1/parse/jobs",
       "http://127.0.0.1:8000/v1/files/zip-file-1/content",
     ])
-    const jobBody = JSON.parse(String(mockHttpFetch.mock.calls[3]?.[1]?.body))
+    const jobBody = JSON.parse(String(mockHttpFetch.mock.calls[4]?.[1]?.body))
     expect(jobBody).toMatchObject({ tier: "standard", output_formats: ["zip"] })
   })
 
@@ -394,6 +397,7 @@ describe("parseWithMineru", () => {
     mockHttpFetch
       .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({ status: "ok" }))
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({
         id: "upload-1",
         status: "pending",
@@ -419,14 +423,15 @@ describe("parseWithMineru", () => {
       modelVersion: "vlm",
     }, "/tmp/report.pdf")
 
-    expect(mockHttpFetch.mock.calls[3]?.[0]).toBe("https://objects.example/upload-1")
-    expect(mockHttpFetch.mock.calls[3]?.[1]?.headers).toEqual({ "X-Upload-Token": "signed" })
+    expect(mockHttpFetch.mock.calls[4]?.[0]).toBe("https://objects.example/upload-1")
+    expect(mockHttpFetch.mock.calls[4]?.[1]?.headers).toEqual({ "X-Upload-Token": "signed" })
   })
 
   it("resolves relative V1 upload URLs below the V1 API base", async () => {
     mockHttpFetch
       .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({ status: "ok" }))
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
       .mockResolvedValueOnce(jsonResponse({
         id: "upload-1",
         status: "pending",
@@ -451,9 +456,55 @@ describe("parseWithMineru", () => {
       modelVersion: "vlm",
     }, "/tmp/report.pdf")
 
-    expect(mockHttpFetch.mock.calls[3]?.[0]).toBe(
+    expect(mockHttpFetch.mock.calls[4]?.[0]).toBe(
       "http://127.0.0.1:8000/v1/uploads/upload-1/content",
     )
+  })
+
+  it("uses the MinerU 4.4 task flow: create, upload, poll, result ZIP", async () => {
+    mockHttpFetch
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+      .mockResolvedValueOnce(jsonResponse({ status: "ok", version: "4.4.0" }))
+      .mockResolvedValueOnce(jsonResponse({
+        task_id: "job_1",
+        status: "waiting-file",
+        files: [{
+          file_id: "file-1",
+          status: "waiting-file",
+          upload: { url: "http://127.0.0.1:8000/v1/tasks/job_1/uploads/file-1", headers: { "Content-Type": "application/octet-stream" } },
+        }],
+      }))
+      .mockResolvedValueOnce(jsonResponse({ task_id: "job_1", file_id: "file-1", status: "pending" }))
+      .mockResolvedValueOnce(jsonResponse({
+        task_id: "job_1",
+        status: "completed",
+        files: [{ file_id: "file-1", status: "completed", result_url: "http://127.0.0.1:8000/v1/files/file-1/content" }],
+      }))
+      .mockResolvedValueOnce(await zipResponse({ "markdown.md": "# Parsed with tasks" }))
+
+    await expect(parseWithMineru({
+      enabled: true,
+      backend: "local",
+      localToken: "local-secret",
+      localBackend: "hybrid-engine",
+      localEffort: "high",
+      localParseMethod: "ocr",
+      token: "",
+      modelVersion: "vlm",
+    }, "/tmp/report.pdf")).resolves.toBe("# Parsed with tasks")
+
+    expect(mockHttpFetch.mock.calls.map(([url]) => url)).toEqual([
+      "http://127.0.0.1:8000/health",
+      "http://127.0.0.1:8000/v1/health",
+      "http://127.0.0.1:8000/v1/tasks",
+      "http://127.0.0.1:8000/v1/tasks/job_1/uploads/file-1",
+      "http://127.0.0.1:8000/v1/tasks/job_1",
+      "http://127.0.0.1:8000/v1/files/file-1/content",
+    ])
+    const create = JSON.parse(String(mockHttpFetch.mock.calls[2]?.[1]?.body))
+    expect(create).toMatchObject({ tier: "advanced", ocr_mode: "ocr", output_formats: ["default"] })
+    expect(create.files[0]).toMatchObject({ file_name: "report.pdf" })
+    expect(mockHttpFetch.mock.calls[3]?.[1]?.method).toBe("PUT")
   })
 
   it("submits a Windows-path PDF and pipeline mode to a custom local endpoint", async () => {

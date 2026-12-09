@@ -1065,6 +1065,18 @@
       },
       "mineru": {
         "title": "Parser PDF MinerU",
+        "server": {
+          "title": "MinerU del server",
+          "ready": "Ogni PDF importato su questo server viene analizzato da MinerU su {{endpoint}} (livello {{engine}}), con PDFium come riserva. La tua impostazione qui sotto non viene usata per le importazioni sul server mentre questo è attivo.",
+          "off": "Il server legge i PDF con PDFium. Un amministratore può avviare MinerU con il server (LLM_WIKI_MINERU=managed).",
+          "state": {
+            "off": "spento",
+            "installing": "installazione",
+            "starting": "avvio",
+            "ready": "in esecuzione",
+            "unavailable": "non disponibile"
+          }
+        },
         "description": "Usa MinerU cloud o un servizio locale self-hosted per un'analisi dei PDF di qualità superiore (tabelle, formule, layout complessi). Per impostazione predefinita si usa l'estrazione integrata con pdfium.",
         "privacyNotice": "Se attivo, il contenuto dei PDF viene caricato sul cloud MinerU per l'analisi. Non attivarlo per documenti sensibili se non accetti questa condizione.",
         "enabled": "Attiva MinerU",
