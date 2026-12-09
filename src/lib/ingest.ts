@@ -633,6 +633,8 @@ export interface AutoIngestOptions {
    * the project mutex; autoIngest always acquires it inside this callback.
    */
   runCommit?: IngestCommitRunner
+  /** Best-effort progress milestones for the active queue task. */
+  onProgress?: (percent: number) => void
 }
 
 export async function autoIngest(
@@ -782,7 +784,10 @@ async function autoIngestImpl(
   // ── MinerU preprocessing for PDF files ──
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""
   const isPdf = lowerExt === "pdf"
-  const mineruCfg = useWikiStore.getState().mineruConfig
+  const { mineruConfig: mineruCfg, multimodalConfig: mmCfg } = useWikiStore.getState()
+  const skipPdfImages = isPdf && !mmCfg.enabled
+  const reportProgress = options?.onProgress
+  if (skipPdfImages) console.log(`[ingest:images] skipping PDF image extraction for "${fileName}" (captions disabled)`)
   let mineruSucceeded = false
   let mineruSavedImages: SavedImage[] = []
   const mineruConfigured = mineruCfg.backend === "local" || Boolean(mineruCfg.token)
@@ -794,10 +799,7 @@ async function autoIngestImpl(
       console.log(`[ingest:mineru] submitting "${fileName}" to MinerU API`)
       const mineruResult = await parseWithMineruResult(mineruCfg, sp, undefined, (msg) => {
         activity.updateItem(activityId, { detail: `MinerU: ${msg}` })
-      }, signal, {
-        projectPath: pp,
-        sourceSummarySlug,
-      })
+      }, signal, skipPdfImages ? undefined : { projectPath: pp, sourceSummarySlug })
       await createDirectory(`${cacheDir}/.cache`)
       await writeFile(cachePath, mineruResult.markdown)
       mineruSavedImages = mineruResult.savedImages
@@ -841,7 +843,9 @@ async function autoIngestImpl(
       )
     }
   }
-  if (isPdf && mineruSavedImages.length === 0 && hasMineruImageRefs(sourceContent, sourceSummarySlug)) {
+  reportProgress?.(10)
+  const hasMineruImages = isPdf && !skipPdfImages && hasMineruImageRefs(sourceContent, sourceSummarySlug)
+  if (hasMineruImages && mineruSavedImages.length === 0) {
     mineruSavedImages = await savedImagesFromMineruMarkdown(pp, sourceSummarySlug, sourceContent)
     if (mineruSavedImages.length > 0) {
       const extractionKey = await imageExtractionKey(pp, sp, sourceSummarySlug)
@@ -849,9 +853,19 @@ async function autoIngestImpl(
     }
   }
 
+  async function extractIngestImages(): Promise<SavedImage[]> {
+    if (skipPdfImages) return []
+    activity.updateItem(activityId, { detail: "Extracting embedded images..." })
+    const embeddedImages = hasMineruImages
+      ? mineruSavedImages
+      : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
+    const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
+    return [...embeddedImages, ...markdownImages]
+  }
+
   // ── Cache check: skip re-ingest if source content hasn't changed ──
   //
-  // Image cascade still runs on cache hits. Reason: a user may have
+  // When image extraction is enabled for the source, it also runs on cache hits. A user may have
   // ingested this source on a previous app version that didn't extract
   // images yet, or the media dir may have been deleted out from under
   // us. `extractAndSaveSourceImages` + injection are both idempotent
@@ -865,37 +879,9 @@ async function autoIngestImpl(
     return runCommit(async () => {
       throwIfIngestAborted(signal, activityId)
       try {
-      console.log(`[ingest:diag] cache-hit branch: starting image extraction for ${sp}`)
-      const skipNativePdfImageExtraction = isPdf && hasMineruImageRefs(sourceContent, sourceSummarySlug)
-      let savedImages = skipNativePdfImageExtraction
-        ? mineruSavedImages
-        : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
-      const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
-      savedImages = [...savedImages, ...markdownImages]
-      console.log(`[ingest:diag] cache-hit branch: got ${savedImages.length} image(s)`)
-      if (savedImages.length > 0) {
-        // Caption first (populates the cache), THEN inject — the
-        // safety-net section uses the cache to populate alt text.
-        // Doing them in this order means cache-hit re-runs (e.g.
-        // user re-imports an old PDF after captioning was added)
-        // converge: first run grows the cache, second run uses it.
-        //
-        // Master-toggle gate: when multimodal is OFF the entire
-        // image-cascade is skipped here. This matches the
-        // full-pipeline branch's strip-and-skip behavior for the
-        // cache-hit path, so a user re-importing an old file
-        // after disabling captioning sees images disappear from
-        // the wiki side. (If a previous ingest had already written
-        // a `## Embedded Images` block, it stays — re-import
-        // doesn't proactively scrub old wiki content. The user
-        // would need to delete the wiki/sources/<slug>.md page
-        // to start clean.)
-        const mmCfg = useWikiStore.getState().multimodalConfig
-        if (!mmCfg.enabled) {
-          console.log(
-            `[ingest:caption] cache-hit + disabled — skipping caption + safety-net inject (${savedImages.length} image(s) untouched on disk)`,
-          )
-        } else {
+        const savedImages = await extractIngestImages()
+        if (savedImages.length > 0 && mmCfg.enabled) {
+          // Caption before injecting the images so the summary can use the cached alt text.
           const captionLlm = resolveCaptionConfig(mmCfg, llmConfig)
           if (captionLlm) {
             try {
@@ -935,15 +921,13 @@ async function autoIngestImpl(
           // empty-alt content.
           await reembedSourceSummary(pp, sourceIdentity, sourceSummarySlug)
         }
-      } else {
-        console.log(`[ingest:diag] cache-hit branch: skipping injection (no images returned from extraction)`)
-      }
       } catch (err) {
         console.warn(
           `[ingest:images] cache-hit injection failed for "${fileName}":`,
           err instanceof Error ? err.message : err,
         )
       }
+      reportProgress?.(90)
       await injectDocumentMetadata(sp, `${pp}/${sourceSummaryPath}`, sourceContent)
       // Index the full source text for passage retrieval. Unchanged sources
       // are skipped by content hash, so this only embeds sources that were
@@ -958,34 +942,7 @@ async function autoIngestImpl(
     })
   }
 
-  // ── Step 0.5: Extract embedded images ─────────────────────────
-  // Pulls every embedded image out of PDF / PPTX / DOCX into
-  // `wiki/media/<source-slug>/`. We DON'T inject the markdown
-  // references into sourceContent here — without VLM captions
-  // (Phase 3a) the alt text is empty, which gives the LLM no
-  // semantic signal to preserve them. The LLM tends to silently
-  // strip empty-alt images when summarizing.
-  //
-  // Instead, the markdown section is appended to the source-summary
-  // page on disk AFTER writeFileBlocks (see Step 5b below). That
-  // guarantees images appear in `wiki/sources/<slug>.md` regardless
-  // of LLM behavior. Once Phase 3a lands, we'll re-introduce the
-  // sourceContent injection because the captioned alt-text gives
-  // the LLM something meaningful to work with.
-  //
-  // Failure here is never fatal — extractAndSaveSourceImages logs
-  // and returns [] on any error.
-  activity.updateItem(activityId, { detail: "Extracting embedded images..." })
-  console.log(`[ingest:diag] full-pipeline branch: starting image extraction for ${sp}`)
-  const skipNativePdfImageExtraction = isPdf && (
-    hasMineruImageRefs(sourceContent, sourceSummarySlug)
-  )
-  let savedImages = skipNativePdfImageExtraction
-    ? mineruSavedImages
-    : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
-  const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
-  savedImages = [...savedImages, ...markdownImages]
-  console.log(`[ingest:diag] full-pipeline branch: got ${savedImages.length} image(s)`)
+  const savedImages = await extractIngestImages()
   if (savedImages.length > 0) {
     console.log(
       `[ingest:images] saved ${savedImages.length} image(s) for "${sourceIdentity}" → wiki/media/${sourceSummarySlug}/`,
@@ -993,9 +950,8 @@ async function autoIngestImpl(
   }
 
   // ── Step 0.6: Caption embedded images ─────────────────────────
-  // Now that read_file's combined extraction has put `![](abs_path)`
-  // markers inline in `sourceContent`, walk them and replace the
-  // empty alt text with a vision-model-generated factual caption.
+  // Add the extracted images to the source text and use the vision model
+  // to replace empty alt text with factual captions.
   // SHA-256-keyed cache (`<project>/.llm-wiki/image-caption-cache.json`)
   // dedupes across runs and across documents (shared logos / chart
   // templates caption once, not once per document).
@@ -1026,24 +982,13 @@ async function autoIngestImpl(
   // though the user disabled captioning. This was the user-
   // surprising behavior that prompted the fix.
   //
-  // Rust extraction itself is untouched: images still land on disk
-  // under wiki/media/<slug>/ (cheap), and the raw-source preview
-  // (which renders read_file output directly) still shows them —
-  // that surface is "the source document as-is", separate from
-  // "the curated wiki knowledge".
   let enrichedSourceContent = stripWikiMediaAbsPaths(
     pp,
     appendSavedImageRefsForCaption(sourceContent, savedImages),
   )
-  const mmCfg = useWikiStore.getState().multimodalConfig
   const captionLlm = resolveCaptionConfig(mmCfg, llmConfig)
-  if (!mmCfg.enabled && savedImages.length > 0) {
-    // Strip recognized `![alt](url)` references with the shared parser. Preserve a single space
-    // where the ref used to sit so adjacent words don't fuse.
+  if (!mmCfg.enabled && (isPdf || savedImages.length > 0)) {
     enrichedSourceContent = stripMarkdownImageReferences(sourceContent)
-    console.log(
-      `[ingest:caption] disabled — stripped image refs from sourceContent (${savedImages.length} image(s) won't appear in wiki pages)`,
-    )
   } else if (
     captionLlm &&
     savedImages.length > 0 &&
@@ -1090,6 +1035,7 @@ async function autoIngestImpl(
   let precomputedAnalysis = ""
   let longSourceCheckpointPath: string | undefined
 
+  reportProgress?.(20)
   if (enrichedSourceContent.length > sourceBudget) {
     const longSourcePlan = await analyzeLongSourceInChunks(
       pp,
@@ -1104,6 +1050,7 @@ async function autoIngestImpl(
       sourceBudget,
       activityId,
       signal,
+      reportProgress,
     )
     if (longSourcePlan.chunked) {
       sourceContext = longSourcePlan.sourceContext
@@ -1161,6 +1108,7 @@ async function autoIngestImpl(
 
   // ── Step 2: Generation ────────────────────────────────────────
   // LLM takes the analysis as context and produces wiki files + review items
+  reportProgress?.(50)
   activity.updateItem(activityId, { detail: "Step 2/2: Generating wiki pages..." })
 
   const generationFingerprint = await sourceGenerationFingerprint(sp, sourceContent)
@@ -1308,6 +1256,7 @@ async function autoIngestImpl(
   // ── Step 3: Write files ───────────────────────────────────────
   return runCommit(async () => {
   throwIfIngestAborted(signal, activityId)
+  reportProgress?.(70)
   activity.updateItem(activityId, { detail: "Writing files..." })
   await migrateLegacySourceSummaryIfSafe(pp, sourceIdentity, sourceSummaryPath)
   const writeResult = await writeFileBlocks(
@@ -1616,6 +1565,7 @@ async function autoIngestImpl(
   }
 
   // ── Step 6: Generate embeddings (if enabled) ───────────────
+  reportProgress?.(90)
   const embCfg = useWikiStore.getState().embeddingConfig
   if (embCfg.enabled && embCfg.model && writtenPaths.length > 0) {
     try {
@@ -3367,6 +3317,7 @@ async function analyzeLongSourceInChunks(
   sourceBudget: number,
   activityId: string,
   signal?: AbortSignal,
+  reportProgress?: AutoIngestOptions["onProgress"],
 ): Promise<LongSourcePlan> {
   const targetChars = clampNumber(Math.floor(sourceBudget * 0.55), LONG_SOURCE_CHUNK_MIN, LONG_SOURCE_CHUNK_MAX)
   const overlapChars = clampNumber(Math.floor(targetChars * 0.08), 800, 3_000)
@@ -3402,6 +3353,7 @@ async function analyzeLongSourceInChunks(
   const analysisRequest = ingestAnalysisRequest(llmConfig)
   for (const chunk of chunks) {
     if (chunk.index <= completedThrough) continue
+    reportProgress?.(20 + 10 * Math.floor(3 * completedThrough / chunks.length))
     throwIfIngestAborted(signal, activityId)
     activity.updateItem(activityId, {
       detail: `Analyzing long source chunk ${chunk.index}/${chunk.total}...`,
@@ -3768,12 +3720,14 @@ export async function startIngest(
   // Failure-tolerant — `extractAndSaveSourceImages` returns [] on
   // any error and logs internally; we never want image extraction
   // to break the ingest chat flow.
-  void extractSourceImagesOnce(pp, sp, sourceSummarySlug).catch((err) => {
-    console.warn(
-      `[startIngest:images] eager extraction failed for "${getFileName(sp)}":`,
-      err instanceof Error ? err.message : err,
-    )
-  })
+  if (!/\.pdf$/i.test(sp) || useWikiStore.getState().multimodalConfig.enabled) {
+    void extractSourceImagesOnce(pp, sp, sourceSummarySlug).catch((err) => {
+      console.warn(
+        `[startIngest:images] eager extraction failed for "${getFileName(sp)}":`,
+        err instanceof Error ? err.message : err,
+      )
+    })
+  }
 
   const [sourceContent, schema, purpose, index] = await Promise.all([
     tryReadSourceTextFile(sp),

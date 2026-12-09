@@ -1144,10 +1144,27 @@ fn worker_route(ctx: &Ctx, body: &[u8]) -> Option<Reply> {
         }
         // The server's own MinerU for PDF imports, when it runs one.
         (Method::Post, ["mineru"]) => json_reply(200, json!({ "ok": true, "mineru": mineru::worker_config() })),
-        (Method::Post, ["jobs", id, "heartbeat"]) => match block_on(jobs::heartbeat(id)) {
-            Ok(cancelled) => json_reply(200, json!({ "ok": true, "cancelled": cancelled })),
-            Err(e) => error(500, e),
-        },
+        (Method::Post, ["jobs", id, "heartbeat"]) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Heartbeat {
+                worker_id: Option<String>,
+                progress: Option<i32>,
+            }
+            let req: Heartbeat = match body_json(body) {
+                Ok(req) => req,
+                Err(reply) => return Some(reply),
+            };
+            match block_on(jobs::heartbeat(id, req.worker_id.as_deref(), req.progress)) {
+                Ok(cancelled) => {
+                    if req.progress.is_some() && !cancelled {
+                        notify_job(id);
+                    }
+                    json_reply(200, json!({ "ok": true, "cancelled": cancelled }))
+                }
+                Err(e) => error(500, e),
+            }
+        }
         (Method::Post, ["jobs", id, "finish"]) => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]

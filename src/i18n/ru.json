@@ -1130,6 +1130,7 @@
     "done": "Готово: {{title}}",
     "clearCompleted": "Очистить завершённые",
     "ingestQueue": "Очередь обработки",
+    "ingestProgress": "Ход обработки файла {{name}}",
     "ingestQueuePaused": "Очередь обработки (приостановлена)",
     "pauseQueue": "Пауза",
     "resumeQueue": "Продолжить",

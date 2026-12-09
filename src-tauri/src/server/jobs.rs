@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS llmwiki_ingest_state (
 -- ingest: build wiki pages from the source; delete: remove what was built
 -- from a source that is gone (wiki pages, passages, graph facts).
 ALTER TABLE llmwiki_ingest_jobs ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'ingest';
+ALTER TABLE llmwiki_ingest_jobs ADD COLUMN IF NOT EXISTS progress integer NOT NULL DEFAULT 0;
 "#;
 
 /// A job whose worker stopped sending heartbeats goes back to the queue.
@@ -68,6 +69,7 @@ pub struct Task {
     pub error: Option<String>,
     pub retry_count: i32,
     pub queued_by: String,
+    pub progress: i32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -102,7 +104,8 @@ pub async fn list(project_path: &str) -> Result<(Vec<Task>, Summary), String> {
     let rows = client
         .query(
             "SELECT j.id, j.project_id, j.source_path, j.folder_context, j.status, j.added_at, j.error, j.retry_count, \
-             COALESCE(u.name, u.email, '') FROM llmwiki_ingest_jobs j LEFT JOIN llmwiki_users u ON u.id = j.user_id \
+             COALESCE(u.name, u.email, ''), CASE WHEN j.status = 'pending' THEN 0 ELSE j.progress END \
+             FROM llmwiki_ingest_jobs j LEFT JOIN llmwiki_users u ON u.id = j.user_id \
              WHERE j.project_path = $1 AND j.status <> 'done' ORDER BY j.position",
             &[&project_path],
         )
@@ -120,6 +123,7 @@ pub async fn list(project_path: &str) -> Result<(Vec<Task>, Summary), String> {
             error: r.get(6),
             retry_count: r.get(7),
             queued_by: r.get(8),
+            progress: r.get(9),
         })
         .collect();
     let completed: i64 = client
@@ -335,7 +339,7 @@ pub async fn claim(worker_id: &str) -> Result<Option<Claimed>, String> {
     let row = client
         .query_opt(
             "UPDATE llmwiki_ingest_jobs SET status = 'processing', worker_id = $1, started_at = now(), heartbeat_at = now(), \
-             error = NULL, cancel_requested = false \
+             error = NULL, cancel_requested = false, progress = 0 \
              WHERE id = (SELECT j.id FROM llmwiki_ingest_jobs j \
                WHERE j.status = 'pending' \
                AND NOT EXISTS (SELECT 1 FROM llmwiki_ingest_state s WHERE s.project_path = j.project_path AND s.paused) \
@@ -358,12 +362,14 @@ pub async fn claim(worker_id: &str) -> Result<Option<Claimed>, String> {
 }
 
 /// Keep a job alive; returns whether someone asked to cancel it.
-pub async fn heartbeat(id: &str) -> Result<bool, String> {
+pub async fn heartbeat(id: &str, worker_id: Option<&str>, progress: Option<i32>) -> Result<bool, String> {
+    let progress = progress.map(|percent| percent.clamp(0, 99));
     let row = client()
         .await?
         .query_opt(
-            "UPDATE llmwiki_ingest_jobs SET heartbeat_at = now() WHERE id = $1 AND status = 'processing' RETURNING cancel_requested",
-            &[&id],
+            "UPDATE llmwiki_ingest_jobs SET heartbeat_at = now(), progress = GREATEST(progress, $3::integer) \
+             WHERE id = $1 AND status = 'processing' AND ($2::text IS NULL OR worker_id = $2) RETURNING cancel_requested",
+            &[&id, &worker_id, &progress],
         )
         .await
         .map_err(|e| db("heartbeat", e))?;
@@ -378,7 +384,8 @@ pub async fn finish(id: &str, status: &str, error: Option<&str>, written: &Value
     client()
         .await?
         .execute(
-            "UPDATE llmwiki_ingest_jobs SET status = $2, error = $3, written_files = $4::text::jsonb, finished_at = now(), worker_id = NULL \
+            "UPDATE llmwiki_ingest_jobs SET status = $2, error = $3, written_files = $4::text::jsonb, \
+             finished_at = now(), worker_id = NULL, progress = CASE WHEN $2 = 'done' THEN 100 ELSE progress END \
              WHERE id = $1 AND status = 'processing'",
             &[&id, &status, &error, &written.to_string()],
         )
@@ -480,8 +487,12 @@ mod tests {
         assert_eq!(first.source_path, "raw/sources/b.pdf");
         assert!(claim("w").await.unwrap().map(|c| c.project_path != p).unwrap_or(true), "one job at a time per project");
 
+        assert!(!heartbeat(&first.id, Some("w"), Some(40)).await.unwrap());
+        assert!(!heartbeat(&first.id, Some("w"), Some(10)).await.unwrap());
+        assert!(heartbeat(&first.id, Some("other"), Some(90)).await.unwrap());
+        assert_eq!(list(&p).await.unwrap().0[0].progress, 40);
         act(&p, "cancel", &[first.id.clone()], &[], None).await.unwrap();
-        assert!(heartbeat(&first.id).await.unwrap(), "running job sees the cancel request");
+        assert!(heartbeat(&first.id, None, None).await.unwrap(), "running job sees the cancel request");
         finish(&first.id, "cancelled", Some("Ingest cancelled"), &json!([])).await.unwrap();
 
         let second = claim("w").await.unwrap().expect("next job");
@@ -492,6 +503,7 @@ mod tests {
         let (tasks, summary) = list(&p).await.unwrap();
         assert_eq!((tasks.len(), summary.completed, summary.pending), (1, 1, 1), "{tasks:?}");
         assert_eq!(tasks[0].retry_count, 1);
+        assert_eq!(tasks[0].progress, 0, "retry starts at zero");
         act(&p, "remove", &[tasks[0].id.clone()], &[], None).await.unwrap();
         assert!(list(&p).await.unwrap().0.is_empty());
 

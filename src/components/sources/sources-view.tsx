@@ -29,6 +29,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { importSourceUrls, parseImportUrls, type UrlImportResult } from "@/lib/url-source-import"
 import { listIngestedSourceIdentities } from "@/lib/ingest-cache"
 import { getQueue, subscribeIngestQueue, type IngestTask } from "@/lib/ingest-queue"
+import { IngestProgress } from "@/components/ui/ingest-progress"
 import { SERVER_MODE } from "@/web/shims/server"
 import { uploadLocalFolder } from "@/web/upload-folder"
 
@@ -36,6 +37,7 @@ const SOURCE_TREE_INITIAL_ROWS = 160
 const SOURCE_TREE_LOAD_BATCH = 160
 const IMPORT_SKIP_INITIAL_ROWS = 100
 type SourceIngestStatus = "not-ingested" | "ingested" | IngestTask["status"]
+type SourceIngestState = { status: SourceIngestStatus; progress?: number }
 
 export function SourcesView() {
   const { t } = useTranslation()
@@ -133,16 +135,17 @@ export function SourcesView() {
   }, [project])
 
   const sourceStatuses = useMemo(() => {
-    const statuses = new Map<string, SourceIngestStatus>()
+    const statuses = new Map<string, SourceIngestState>()
     if (!project) return statuses
     const pp = normalizePath(project.path)
     for (const identity of ingestedIdentities) {
-      statuses.set(`${pp}/raw/sources/${normalizePath(identity)}`, "ingested")
+      statuses.set(`${pp}/raw/sources/${normalizePath(identity)}`, { status: "ingested" })
     }
     for (const task of queueSnapshot) {
       if (task.projectId !== project.id || task.status === "done") continue
       const path = normalizePath(task.sourcePath)
-      statuses.set(path.startsWith("/") || /^[A-Za-z]:\//.test(path) ? path : `${pp}/${path}`, task.status)
+      const sourcePath = path.startsWith("/") || /^[A-Za-z]:\//.test(path) ? path : `${pp}/${path}`
+      if (statuses.get(sourcePath)?.status !== "processing") statuses.set(sourcePath, task)
     }
     return statuses
   }, [ingestedIdentities, project, queueSnapshot])
@@ -745,7 +748,7 @@ function SourceTree({
   pendingDeletePath: string | null
   setPendingDeletePath: (path: string | null) => void
   ingestingPath: string | null
-  sourceStatuses: ReadonlyMap<string, SourceIngestStatus>
+  sourceStatuses: ReadonlyMap<string, SourceIngestState>
   forceExpanded: boolean
 }) {
   const { t } = useTranslation()
@@ -808,7 +811,8 @@ function SourceTree({
     <>
       {visibleRows.map(({ node, depth }) => {
         const isPendingDelete = pendingDeletePath === node.path
-        const ingestStatus = sourceStatuses.get(normalizePath(node.path)) ?? "not-ingested"
+        const ingestState = sourceStatuses.get(normalizePath(node.path))
+        const ingestStatus = ingestState?.status ?? "not-ingested"
         if (node.is_dir && node.children) {
           const isCollapsed = !forceExpanded && (collapsed[node.path] ?? false)
           return (
@@ -864,14 +868,17 @@ function SourceTree({
                 className={
                   ingestStatus === "failed"
                     ? "shrink-0 text-[10px] text-destructive"
-                    : ingestStatus === "processing"
-                      ? "shrink-0 text-[10px] text-primary"
-                      : "shrink-0 text-[10px] text-muted-foreground"
+                    : "shrink-0 text-[10px] text-muted-foreground"
                 }
               >
                 {t(`sources.ingestStatus.${ingestStatus}`)}
               </span>
             </button>
+            {ingestStatus === "processing" && (
+              <span className="w-16 shrink-0">
+                <IngestProgress percent={ingestState?.progress ?? 0} fileName={node.name} />
+              </span>
+            )}
             <Button
               variant="ghost"
               size="icon"

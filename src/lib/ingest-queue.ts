@@ -21,6 +21,7 @@ export interface IngestTask {
   addedAt: number
   error: string | null
   retryCount: number
+  progress?: number
 }
 
 // ── State ─────────────────────────────────────────────────────────────────
@@ -1098,7 +1099,15 @@ async function runTask(
       run.controller.signal,
       task.folderContext,
       trackWrittenFile,
-      { runCommit },
+      {
+        runCommit,
+        onProgress: (percent) => {
+          if (run.epoch !== queueEpoch || run.controller.signal.aborted || task.status !== "processing") return
+          if (percent <= (task.progress ?? 0)) return
+          task.progress = percent
+          notifyQueueListeners()
+        },
+      },
     )
     if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
     run.writtenFiles = writtenFiles
@@ -1213,6 +1222,7 @@ async function startTask(projectId: string, task: IngestTask): Promise<boolean> 
     completion: Promise.resolve(),
   }
   task.status = "processing"
+  task.progress = 0
   activeRuns.set(task.id, run)
   await saveQueue(projectPath)
   if (currentProjectId !== projectId || run.epoch !== queueEpoch) {

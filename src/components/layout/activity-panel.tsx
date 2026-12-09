@@ -6,6 +6,7 @@ import {
   ArrowUp, ArrowDown, Trash2,
 } from "lucide-react"
 import { useTranslation } from "react-i18next"
+import { IngestProgress } from "@/components/ui/ingest-progress"
 import { useAppDialog } from "@/stores/app-dialog-store"
 import { useActivityStore, type ActivityItem } from "@/stores/activity-store"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -543,6 +544,11 @@ function QueueRow({ task, selected, onSelect, onRetry, onCancel, onRemove, onMov
           <div className="font-medium truncate">{fileName}</div>
           {task.folderContext && (
             <div className="text-[10px] text-muted-foreground/70 truncate">{task.folderContext}</div>
+          )}
+          {(task.status === "pending" || task.status === "processing") && (
+            <div className="mt-1">
+              <IngestProgress percent={task.status === "processing" ? task.progress ?? 0 : 0} fileName={fileName} />
+            </div>
           )}
           {task.status === "failed" && task.error && (
             <div className="text-[10px] text-destructive mt-0.5 truncate">{task.error}</div>

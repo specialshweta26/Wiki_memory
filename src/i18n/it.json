@@ -1130,6 +1130,7 @@
     "done": "Completato: {{title}}",
     "clearCompleted": "Rimuovi i completati",
     "ingestQueue": "Coda di elaborazione",
+    "ingestProgress": "Avanzamento dell’elaborazione di {{name}}",
     "ingestQueuePaused": "Coda di elaborazione (in pausa)",
     "pauseQueue": "Pausa",
     "resumeQueue": "Riprendi",

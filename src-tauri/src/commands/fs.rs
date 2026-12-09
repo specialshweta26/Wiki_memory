@@ -142,6 +142,12 @@ pub async fn preprocess_file(path: String) -> Result<String, String> {
                 .unwrap_or("")
                 .to_lowercase();
 
+            if ext == "pdf" {
+                if let Some(cached) = read_cache(p) {
+                    return Ok(cached);
+                }
+            }
+
             let text = match ext.as_str() {
                 "pdf" => extract_pdf_text(&path, false)?,
                 "org" => extract_org_text(&path)?,

@@ -1130,6 +1130,7 @@
     "done": "已完成：{{title}}",
     "clearCompleted": "清除已完成",
     "ingestQueue": "摄取队列",
+    "ingestProgress": "{{name}} 的摄取进度",
     "ingestQueuePaused": "摄取队列（已暂停）",
     "pauseQueue": "暂停",
     "resumeQueue": "继续",

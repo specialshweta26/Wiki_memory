@@ -1130,6 +1130,7 @@
     "done": "Done: {{title}}",
     "clearCompleted": "Clear completed",
     "ingestQueue": "Ingest Queue",
+    "ingestProgress": "Ingestion progress for {{name}}",
     "ingestQueuePaused": "Ingest Queue (paused)",
     "pauseQueue": "Pause",
     "resumeQueue": "Resume",

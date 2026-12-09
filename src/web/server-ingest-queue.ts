@@ -17,6 +17,7 @@ export interface IngestTask {
   addedAt: number
   error: string | null
   retryCount: number
+  progress?: number
   /** Who queued it (shared projects). */
   queuedBy?: string
 }
@@ -51,6 +52,8 @@ let queue: IngestTask[] = []
 let summary: Summary = EMPTY
 let poll: ReturnType<typeof setInterval> | null = null
 let unlisten: (() => void) | null = null
+let refreshSequence = 0
+let appliedSequence = 0
 const listeners = new Set<(tasks: readonly IngestTask[]) => void>()
 
 function notify() {
@@ -67,9 +70,11 @@ function notify() {
 async function refresh(): Promise<void> {
   if (!projectPath) return
   const path = projectPath
+  const sequence = ++refreshSequence
   try {
     const body = await serverJson<{ tasks: IngestTask[]; summary: Summary }>(`/api/v1/ingest?projectPath=${encodeURIComponent(path)}`)
-    if (path !== projectPath) return
+    if (path !== projectPath || sequence <= appliedSequence) return
+    appliedSequence = sequence
     queue = body.tasks
     summary = body.summary
     notify()
@@ -95,6 +100,7 @@ export function subscribeIngestQueue(listener: (tasks: readonly IngestTask[]) =>
 
 /** Open a project's queue: load it and follow changes from the server. */
 export async function restoreQueue(id: string, path: string): Promise<void> {
+  appliedSequence = refreshSequence
   projectId = id
   projectPath = path
   queue = []

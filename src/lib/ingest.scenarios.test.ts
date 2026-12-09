@@ -37,6 +37,7 @@ vi.mock("./llm-client", () => ({
 }))
 
 import { autoIngest } from "./ingest"
+import * as sourceImages from "./extract-source-images"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useActivityStore } from "@/stores/activity-store"
@@ -187,6 +188,39 @@ async function assertOutcome(
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("ingest scenarios (fixture-driven)", () => {
+  it("skips PDF images without captions on both fresh and cached ingest", async () => {
+    ctx = await setup(ingestScenarios[0])
+    const projectPath = ctx.tmp.path
+    const source = path.join(projectPath, "raw/sources/manual.pdf")
+    await writeFileRaw(source, "PDF text from the extraction cache.")
+    const store = useWikiStore.getState()
+    const { multimodalConfig, mineruConfig } = store
+    const extract = vi.spyOn(sourceImages, "extractAndSaveSourceImages").mockResolvedValue([])
+    const progress: number[] = []
+    const ingest = () => autoIngest(projectPath, source, store.llmConfig, undefined, undefined, undefined, {
+      onProgress: (percent) => progress.push(percent),
+    })
+    try {
+      useWikiStore.setState({
+        multimodalConfig: { ...multimodalConfig, enabled: false },
+        mineruConfig: { ...mineruConfig, enabled: false },
+      })
+      expect(await ingest()).not.toHaveLength(0)
+      expect(progress).toEqual([10, 20, 50, 70, 90])
+      progress.length = 0
+      await ingest()
+      expect(progress).toEqual([10, 90])
+      expect(extract).not.toHaveBeenCalled()
+
+      useWikiStore.setState({ multimodalConfig: { ...multimodalConfig, enabled: true } })
+      await ingest()
+      expect(extract).toHaveBeenCalledExactlyOnceWith(projectPath, source, "manual")
+    } finally {
+      extract.mockRestore()
+      useWikiStore.setState({ multimodalConfig, mineruConfig })
+    }
+  })
+
   it.each(ingestScenarios.map((s) => [s.name, s]))(
     "%s",
     async (_name, scenario) => {

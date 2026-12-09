@@ -33,10 +33,16 @@ async function hydrateSettings(job: Job) {
     setEmbeddingConfig?: (c: unknown) => void
     setProject?: (p: unknown) => void
   }
-  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage", "multimodalConfig"]) {
+  for (const key of ["llmConfig", "embeddingConfig", "searchApiConfig", "outputLanguage"]) {
     const value = await store.get(key)
     if (value !== undefined) useWikiStore.setState({ [key]: value } as never)
   }
+  useWikiStore.setState({
+    multimodalConfig: {
+      ...useWikiStore.getInitialState().multimodalConfig,
+      ...await store.get<Partial<ReturnType<typeof useWikiStore.getState>["multimodalConfig"]>>("multimodalConfig"),
+    },
+  })
   // PDFs: the server's own MinerU (LLM_WIKI_MINERU) while it is ready, else
   // PDFium. A person's desktop MinerU setting never applies on the server.
   let mineru: unknown = null
@@ -58,14 +64,34 @@ async function runJob(job: Job) {
   // The proxy accepts the worker token as the model key.
   const config = { ...llmConfig, apiKey: WORKER_TOKEN }
   const controller = new AbortController()
-  const heartbeat = setInterval(async () => {
+  let progress = 0
+  let reported = 0
+  let heartbeatInFlight = false
+  let finished = false
+  async function sendHeartbeat() {
+    if (heartbeatInFlight || finished || controller.signal.aborted) return
+    heartbeatInFlight = true
+    const percent = progress
     try {
-      const state = await serverCall<{ cancelled?: boolean }>(`/api/v1/worker/jobs/${job.id}/heartbeat`, { body: {} })
+      const state = await serverCall<{ cancelled?: boolean }>(`/api/v1/worker/jobs/${job.id}/heartbeat`, {
+        body: { workerId: WORKER_ID, progress: percent > reported ? percent : undefined },
+      })
+      reported = percent
       if (state.cancelled) controller.abort()
     } catch {
       // the server may be restarting; keep going
+      return
+    } finally {
+      heartbeatInFlight = false
     }
-  }, 15_000)
+    if (progress > reported) void sendHeartbeat()
+  }
+  const heartbeat = setInterval(() => void sendHeartbeat(), 15_000)
+  const onProgress = (percent: number) => {
+    if (percent <= progress) return
+    progress = percent
+    void sendHeartbeat()
+  }
   const written: string[] = []
   // Same as the desktop queue: autoIngest gets the absolute source path.
   const fullSourcePath = job.sourcePath.startsWith("/") ? job.sourcePath : `${job.projectPath.replace(/\/+$/, "")}/${job.sourcePath}`
@@ -84,6 +110,7 @@ async function runJob(job: Job) {
       await serverCall(`/api/v1/worker/jobs/${job.id}/finish`, { body: { status: "failed", error: message, writtenFiles: [] } }).catch(() => undefined)
       console.error(`[worker] removing ${job.sourcePath} failed: ${message}`)
     } finally {
+      finished = true
       clearInterval(heartbeat)
       setActingUser("")
     }
@@ -97,7 +124,7 @@ async function runJob(job: Job) {
     } catch (err) {
       console.warn(`[worker] preprocessing ${job.sourcePath} failed; ingest will read it directly:`, err instanceof Error ? err.message : err)
     }
-    await autoIngest(job.projectPath, fullSourcePath, config, controller.signal, job.folderContext, (rel) => written.push(rel))
+    await autoIngest(job.projectPath, fullSourcePath, config, controller.signal, job.folderContext, (rel) => written.push(rel), { onProgress })
     await serverCall(`/api/v1/worker/jobs/${job.id}/finish`, { body: { status: "done", writtenFiles: written } })
     console.log(`[worker] done ${job.sourcePath} (${written.length} files)`)
   } catch (err) {
@@ -106,6 +133,7 @@ async function runJob(job: Job) {
     await serverCall(`/api/v1/worker/jobs/${job.id}/finish`, { body: { status, error: message, writtenFiles: written } }).catch(() => undefined)
     console.error(`[worker] ${status} ${job.sourcePath}: ${message}`)
   } finally {
+    finished = true
     clearInterval(heartbeat)
     setActingUser("")
   }
