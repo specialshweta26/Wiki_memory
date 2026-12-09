@@ -49,6 +49,20 @@ services:
         sync: false
       - key: LLM_WIKI_ADMIN_PASSWORD
         sync: false
+      # Optional bucket for project files (version history, several server
+      # instances): an S3-compatible store such as Cloudflare R2. Leave all
+      # four empty to keep files on the disk only. For R2:
+      #   LLM_WIKI_STORAGE      s3://<bucket>/memoryx
+      #   LLM_WIKI_S3_ENDPOINT  https://<account-id>.r2.cloudflarestorage.com
+      #   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY: an R2 API token's keys
+      - key: LLM_WIKI_STORAGE
+        sync: false
+      - key: LLM_WIKI_S3_ENDPOINT
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
       # Models, as JSON (see server.example.env), e.g.
       # {"provider":"openai","apiKey":"sk-…","model":"gpt-4o-mini"}
       - key: LLM_WIKI_LLM

@@ -81,7 +81,8 @@ pub struct ServerConfig {
     pub worker_token: Option<String>,
     /// URL the worker uses to reach this server (model proxy base for it).
     pub internal_url: Option<String>,
-    /// Durable file store: `gs://bucket/prefix` or `local:/path`. Unset keeps
+    /// Durable file store: `gs://bucket/prefix`, `s3://bucket/prefix` (S3,
+    /// R2 and other S3-compatible stores) or `local:/path`. Unset keeps
     /// files only on this instance's disk (single server).
     pub storage: Option<String>,
 }
@@ -163,10 +164,14 @@ fn open_storage(config: &ServerConfig) -> Result<Option<storage::Storage>, Strin
             return Err("LLM_WIKI_STORAGE=gs:// needs a bucket name".into());
         }
         Box::new(storage::GcsStore::new(bucket, prefix))
+    } else if let Some(rest) = spec.strip_prefix("s3://") {
+        // AWS S3, Cloudflare R2, Backblaze B2, MinIO… (see storage::S3Store).
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        Box::new(storage::S3Store::from_env(bucket, prefix)?)
     } else if let Some(dir) = spec.strip_prefix("local:") {
         Box::new(storage::LocalStore { root: PathBuf::from(dir) })
     } else {
-        return Err(format!("LLM_WIKI_STORAGE must be gs://bucket[/prefix] or local:/path, got {spec}"));
+        return Err(format!("LLM_WIKI_STORAGE must be gs://bucket[/prefix], s3://bucket[/prefix] or local:/path, got {spec}"));
     };
     let data_dir = config.data_dir.canonicalize().unwrap_or_else(|_| config.data_dir.clone());
     Ok(Some(storage::Storage::new(store, data_dir)))

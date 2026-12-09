@@ -209,6 +209,156 @@ impl ObjectStore for GcsStore {
     }
 }
 
+// ── S3-compatible stores (AWS S3, Cloudflare R2, Backblaze B2, MinIO) ───
+
+/// An S3-compatible bucket, with requests signed by AWS Signature V4 from an
+/// access key (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, or the
+/// `LLM_WIKI_S3_` names). `LLM_WIKI_S3_ENDPOINT` names the service (for R2,
+/// `https://<account>.r2.cloudflarestorage.com`); unset, AWS in
+/// `LLM_WIKI_S3_REGION` (default `us-east-1`; R2 and most others: `auto`).
+/// Path-style URLs (`<endpoint>/<bucket>/<key>`), which they all accept.
+pub struct S3Store {
+    pub bucket: String,
+    pub prefix: String,
+    endpoint: String,
+    region: String,
+    access_key: String,
+    secret_key: String,
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+impl S3Store {
+    /// From `LLM_WIKI_STORAGE=s3://bucket[/prefix]` and the environment.
+    pub fn from_env(bucket: &str, prefix: &str) -> Result<Self, String> {
+        let region = env_first(&["LLM_WIKI_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]);
+        let endpoint = env_first(&["LLM_WIKI_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]);
+        let region = region.unwrap_or_else(|| if endpoint.is_some() { "auto".into() } else { "us-east-1".into() });
+        let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let access_key = env_first(&["LLM_WIKI_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]).ok_or("LLM_WIKI_STORAGE=s3:// needs an access key (AWS_ACCESS_KEY_ID)")?;
+        let secret_key = env_first(&["LLM_WIKI_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"]).ok_or("LLM_WIKI_STORAGE=s3:// needs a secret key (AWS_SECRET_ACCESS_KEY)")?;
+        if bucket.is_empty() {
+            return Err("LLM_WIKI_STORAGE=s3:// needs a bucket name".into());
+        }
+        Ok(Self { bucket: bucket.into(), prefix: prefix.trim_matches('/').into(), endpoint: endpoint.trim_end_matches('/').into(), region, access_key, secret_key })
+    }
+
+    fn object_path(&self, key: &str) -> String {
+        let name = if self.prefix.is_empty() { key.to_string() } else { format!("{}/{key}", self.prefix) };
+        let encoded: Vec<String> = std::iter::once(self.bucket.as_str()).chain(name.split('/')).map(url_encode).collect();
+        format!("/{}", encoded.join("/"))
+    }
+
+    /// A signed request for `method` on `key` (`payload` is the body).
+    fn request(&self, method: reqwest::Method, key: &str, payload: &[u8]) -> Result<reqwest::RequestBuilder, String> {
+        let path = self.object_path(key);
+        let url = format!("{}{path}", self.endpoint);
+        let host = reqwest::Url::parse(&url).map_err(|e| format!("S3 endpoint: {e}"))?.host_str().map(str::to_string).ok_or("S3 endpoint has no host")?;
+        let host = match reqwest::Url::parse(&url).ok().and_then(|u| u.port()) {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        };
+        let payload_hash = sha256_hex(payload);
+        let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("host".to_string(), host);
+        headers.insert("x-amz-content-sha256".to_string(), payload_hash.clone());
+        headers.insert("x-amz-date".to_string(), amz_date.clone());
+        let auth = sigv4_authorization(method.as_str(), &path, "", &headers, &payload_hash, &amz_date, &self.region, &self.access_key, &self.secret_key);
+        let mut builder = http().request(method, url).header("Authorization", auth);
+        for (name, value) in &headers {
+            if name != "host" {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+        }
+        Ok(builder)
+    }
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>());
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>());
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// The `Authorization` header of AWS Signature V4 for service `s3`.
+/// `headers` are the signed headers, lowercase names (host included);
+/// `path` is already URI-encoded.
+#[allow(clippy::too_many_arguments)]
+fn sigv4_authorization(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    payload_hash: &str,
+    amz_date: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+) -> String {
+    let date = &amz_date[..8];
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
+    let signed_headers = headers.keys().cloned().collect::<Vec<_>>().join(";");
+    let canonical_request = format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", sha256_hex(canonical_request.as_bytes()));
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature: String = hmac_sha256(&k_signing, string_to_sign.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}")
+}
+
+impl ObjectStore for S3Store {
+    fn put<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Content-addressed: an object that exists already has these bytes.
+            let head = self.request(reqwest::Method::HEAD, key, b"")?.send().await.map_err(|e| format!("S3 check failed: {e}"))?;
+            if head.status().is_success() {
+                return Ok(());
+            }
+            let response = self
+                .request(reqwest::Method::PUT, key, &bytes)?
+                .header("Content-Type", "application/octet-stream")
+                .body(bytes)
+                .send()
+                .await
+                .map_err(|e| format!("S3 upload failed: {e}"))?;
+            if response.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("S3 upload failed ({}): {}", response.status(), response.text().await.unwrap_or_default().chars().take(300).collect::<String>()))
+            }
+        })
+    }
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let response = self.request(reqwest::Method::GET, key, b"")?.send().await.map_err(|e| format!("S3 download failed: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("S3 download of {key} failed ({})", response.status()));
+            }
+            response.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("S3 download failed: {e}"))
+        })
+    }
+    fn describe(&self) -> String {
+        format!("s3://{}/{} at {}", self.bucket, self.prefix, self.endpoint)
+    }
+}
+
 // ── Durable files ───────────────────────────────────────────────────────
 
 /// Content people create (and the project id); everything else is derived.
@@ -574,6 +724,40 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// AWS's published Signature V4 example ("GET Object", s3 docs): the
+    /// same inputs must give the same signature.
+    #[test]
+    fn sigv4_matches_the_aws_example() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("host".to_string(), "examplebucket.s3.amazonaws.com".to_string());
+        headers.insert("range".to_string(), "bytes=0-9".to_string());
+        headers.insert("x-amz-content-sha256".to_string(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string());
+        headers.insert("x-amz-date".to_string(), "20130524T000000Z".to_string());
+        let auth = sigv4_authorization(
+            "GET",
+            "/test.txt",
+            "",
+            &headers,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "20130524T000000Z",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+    }
+
+    #[test]
+    fn hmac_matches_rfc_4231_case_2() {
+        let mac: String = hmac_sha256(b"Jefe", b"what do ya want for nothing?").iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
     use super::*;
 
     #[test]
@@ -595,6 +779,21 @@ mod tests {
         assert!(safe_join(Path::new("/r"), "/etc/passwd").is_none());
     }
 
+    /// Objects in an S3-compatible store: put, get, put again (kept), and a
+    /// missing key. Needs LLM_WIKI_TEST_S3_BUCKET and the S3 settings.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn s3_store_puts_and_gets_objects() {
+        let Ok(name) = std::env::var("LLM_WIKI_TEST_S3_BUCKET") else { return };
+        let store = S3Store::from_env(&name, &format!("test-{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let key = "objects/ab/a key with spaces+plus";
+        store.put(key, b"first".to_vec()).await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), b"first");
+        store.put(key, b"second".to_vec()).await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), b"first", "content-addressed: an existing object is kept");
+        assert!(store.get("objects/zz/missing").await.is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn two_instances_share_files_and_history() {
@@ -605,8 +804,17 @@ mod tests {
         set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
         let base = std::env::temp_dir().join(format!("llm-wiki-storage-{}", uuid::Uuid::new_v4()));
         let bucket = base.join("bucket");
-        let a = Storage::new(Box::new(LocalStore { root: bucket.clone() }), base.join("a"));
-        let b = Storage::new(Box::new(LocalStore { root: bucket.clone() }), base.join("b"));
+        // With LLM_WIKI_TEST_S3_BUCKET (and the S3 settings), through a real
+        // S3-compatible store instead of a folder.
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let store = || -> Box<dyn ObjectStore> {
+            match std::env::var("LLM_WIKI_TEST_S3_BUCKET") {
+                Ok(name) => Box::new(S3Store::from_env(&name, &format!("test-{run}")).unwrap()),
+                Err(_) => Box::new(LocalStore { root: bucket.clone() }),
+            }
+        };
+        let a = Storage::new(store(), base.join("a"));
+        let b = Storage::new(store(), base.join("b"));
         let project = format!("workspaces/projects/p{}/Notes", uuid::Uuid::new_v4().simple());
         let (pa, pb) = (a.data_dir.join(&project), b.data_dir.join(&project));
 
