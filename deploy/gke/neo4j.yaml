@@ -1,0 +1,56 @@
+# Neo4j Community 5.26 (GPLv3) for Cypher (Graph → Cypher). Only the server
+# reaches it, over HTTP inside the cluster; the password is in memoryx-secrets.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: memoryx-neo4j
+  namespace: memoryx
+spec:
+  serviceName: memoryx-neo4j
+  replicas: 1
+  selector:
+    matchLabels: { app: memoryx-neo4j }
+  template:
+    metadata:
+      labels: { app: memoryx-neo4j }
+    spec:
+      containers:
+        - name: neo4j
+          image: neo4j:5.26-community
+          ports:
+            - { name: http, containerPort: 7474 }
+          env:
+            - name: NEO4J_AUTH
+              valueFrom:
+                secretKeyRef: { name: memoryx-secrets, key: NEO4J_AUTH }
+            - { name: NEO4J_server_bolt_enabled, value: "false" }
+            - { name: NEO4J_server_http_listen__address, value: "0.0.0.0:7474" }
+            - { name: NEO4J_server_memory_heap_max__size, value: "1G" }
+            - { name: NEO4J_server_memory_pagecache_size, value: "512M" }
+            - { name: NEO4J_dbms_usage__report_enabled, value: "false" }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 500m, memory: 2Gi }
+            limits: { memory: 3Gi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard-rwo
+        resources:
+          requests: { storage: 20Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memoryx-neo4j
+  namespace: memoryx
+spec:
+  selector: { app: memoryx-neo4j }
+  ports:
+    - { name: http, port: 7474, targetPort: http }

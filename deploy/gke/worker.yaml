@@ -1,0 +1,47 @@
+# Ingest workers: build wikis from imported files. They reach the server over
+# cluster DNS and need no database or bucket access of their own.
+#   docker build -f Dockerfile.worker -t REGION-docker.pkg.dev/PROJECT_ID/memoryx/worker:TAG .
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memoryx-worker
+  namespace: memoryx
+  labels: { app: memoryx-worker }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: memoryx-worker }
+  template:
+    metadata:
+      labels: { app: memoryx-worker }
+    spec:
+      containers:
+        - name: worker
+          image: REGION-docker.pkg.dev/PROJECT_ID/memoryx/worker:TAG
+          env:
+            - name: LLM_WIKI_SERVER_URL
+              value: "http://memoryx-server.memoryx.svc.cluster.local:8080"
+            - name: LLM_WIKI_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: { name: memoryx-secrets, key: LLM_WIKI_WORKER_TOKEN }
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { memory: 1Gi }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: memoryx-worker
+  namespace: memoryx
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: memoryx-worker
+  minReplicas: 1
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

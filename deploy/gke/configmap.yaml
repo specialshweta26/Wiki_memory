@@ -1,0 +1,21 @@
+# Settings that are not secret. Values in CAPITALS are placeholders.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: memoryx-config
+  namespace: memoryx
+data:
+  LLM_WIKI_ORG_NAME: "Memoryx"
+  LLM_WIKI_PUBLIC_URL: "https://memoryx.example.com"
+  # Project files in Cloud Storage (version history; lets several replicas
+  # share files). Live events then travel between replicas via Postgres.
+  LLM_WIKI_STORAGE: "gs://PROJECT_ID-memoryx-files/memoryx"
+  # Where the ingest workers reach the server (cluster DNS).
+  LLM_WIKI_INTERNAL_URL: "http://memoryx-server.memoryx.svc.cluster.local:8080"
+  LLM_WIKI_NEO4J: "http://memoryx-neo4j.memoryx.svc.cluster.local:7474"
+  LLM_WIKI_NEO4J_USER: "neo4j"
+  # Off unless deploying mineru.yaml (needs a GPU node pool); then:
+  # LLM_WIKI_MINERU: "http://memoryx-mineru.memoryx.svc.cluster.local:8000"
+  LLM_WIKI_MINERU: "off"
+  # Server replicas sharing the database: each sizes its pools to its share.
+  LLM_WIKI_DB_INSTANCES: "2"

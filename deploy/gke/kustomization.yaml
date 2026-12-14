@@ -1,0 +1,14 @@
+# kubectl apply -k deploy/gke   (after creating memoryx-secrets; see README.md)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: memoryx
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - configmap.yaml
+  - server.yaml
+  - worker.yaml
+  - neo4j.yaml
+  - ingress.yaml
+  # - mineru.yaml   # optional, needs a GPU node pool
+  # secret.example.yaml is a template only: create the real secret yourself.

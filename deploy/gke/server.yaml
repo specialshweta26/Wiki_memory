@@ -1,0 +1,89 @@
+# Web app + API + hosted MCP (/mcp). Build and push the image first:
+#   docker build -f Dockerfile.server -t REGION-docker.pkg.dev/PROJECT_ID/memoryx/server:TAG .
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memoryx-server
+  namespace: memoryx
+  labels: { app: memoryx-server }
+spec:
+  # Two replicas share files through Cloud Storage (LLM_WIKI_STORAGE) and
+  # live events through Postgres. Without storage, run exactly one.
+  replicas: 2
+  selector:
+    matchLabels: { app: memoryx-server }
+  template:
+    metadata:
+      labels: { app: memoryx-server }
+    spec:
+      serviceAccountName: memoryx-server
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        # Cloud SQL Auth Proxy as a native sidecar (GKE 1.29+): the server
+        # reaches Cloud SQL for PostgreSQL 16 (pgvector) on 127.0.0.1:5432.
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
+          restartPolicy: Always
+          args:
+            - "--private-ip"
+            - "--structured-logs"
+            - "--port=5432"
+            - "PROJECT_ID:REGION:memoryx-db"
+          securityContext:
+            runAsNonRoot: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+      containers:
+        - name: server
+          image: REGION-docker.pkg.dev/PROJECT_ID/memoryx/server:TAG
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef: { name: memoryx-config }
+            - secretRef: { name: memoryx-secrets }
+          volumeMounts:
+            # Working copy only: the durable copy is in Cloud Storage.
+            - name: data
+              mountPath: /var/lib/llm-wiki/data
+          readinessProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+            limits: { memory: 4Gi }
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memoryx-server
+  namespace: memoryx
+  annotations:
+    cloud.google.com/backend-config: '{"default": "memoryx-server"}'
+    cloud.google.com/neg: '{"ingress": true}'
+spec:
+  type: ClusterIP
+  selector: { app: memoryx-server }
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: memoryx-server
+  namespace: memoryx
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: memoryx-server }

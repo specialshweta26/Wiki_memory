@@ -1,0 +1,51 @@
+# HTTPS with a Google-managed certificate on a reserved global static IP:
+#   gcloud compute addresses create memoryx-ip --global
+# Point memoryx.example.com's DNS A record at it before applying.
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: memoryx-cert
+  namespace: memoryx
+spec:
+  domains: ["memoryx.example.com"]
+---
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: memoryx-server
+  namespace: memoryx
+spec:
+  # Live events (/api/v1/events/stream), chat answers and MCP stream over
+  # long requests: give them an hour instead of the 30 s default.
+  timeoutSec: 3600
+  connectionDraining:
+    drainingTimeoutSec: 30
+  healthCheck:
+    type: HTTP
+    requestPath: /api/v1/health
+    port: 8080
+---
+apiVersion: networking.gke.io/v1beta1
+kind: FrontendConfig
+metadata:
+  name: memoryx-https
+  namespace: memoryx
+spec:
+  redirectToHttps:
+    enabled: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: memoryx
+  namespace: memoryx
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.global-static-ip-name: memoryx-ip
+    networking.gke.io/managed-certificates: memoryx-cert
+    networking.gke.io/v1beta1.FrontendConfig: memoryx-https
+spec:
+  defaultBackend:
+    service:
+      name: memoryx-server
+      port: { number: 8080 }
