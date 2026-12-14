@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Activity as ActivityIcon, Archive, Building2, FolderClosed, Lock, Plus, Settings2, Share2, Trash2, Users } from "lucide-react"
+import { Activity as ActivityIcon, Archive, Building2, Check, Copy, FolderClosed, Lock, Plus, Settings2, Share2, Trash2, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -29,6 +29,28 @@ export interface ServerProject {
   updatedAt: string
   path: string
   kind: "project" | "workspace"
+}
+
+/** The project's id, for API keys, agents and SDKs (`projectId` / `SOP_PROJECT_ID`), with a copy button. */
+function ProjectId({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      title="Copy the project id, for the API and agents"
+      aria-label={`Copy project id ${id}`}
+      className="mt-2 inline-flex max-w-full items-center gap-1 self-start rounded px-1 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+      onClick={async () => {
+        await navigator.clipboard.writeText(id).catch(() => undefined)
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      }}
+    >
+      <span className="font-sans">ID</span>
+      <span className="truncate">{id}</span>
+      {copied ? <Check className="h-3 w-3 shrink-0" /> : <Copy className="h-3 w-3 shrink-0" />}
+    </button>
+  )
 }
 
 interface Member {
@@ -139,6 +161,7 @@ export function ProjectsHome({ onOpen }: { onOpen: (project: WikiProject) => voi
                         {when(p.updatedAt) && <span>{when(p.updatedAt)}</span>}
                       </div>
                     </button>
+                    <ProjectId id={p.id} />
                     {p.kind === "project" && (
                       <div className="mt-3 flex gap-1 border-t pt-2">
                         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setSharing(p)}>

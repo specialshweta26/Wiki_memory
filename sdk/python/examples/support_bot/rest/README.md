@@ -23,7 +23,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install langgraph langchain-openai
 ```
 
-**2. Create two keys** at https://memoryx.onrender.com → Settings → API + MCP → Manage keys:
+**2. Create two keys** (in detail, with how to find the project id and SOP ids: [`sdk/KEYS-AND-IDS.md`](../../../../KEYS-AND-IDS.md)) at https://memoryx.onrender.com → Settings → API + MCP → Manage keys:
 
 | Key | Kind | Permissions | Projects |
 |---|---|---|---|

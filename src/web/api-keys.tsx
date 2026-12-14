@@ -282,7 +282,7 @@ export function ApiKeysDialog({ onClose }: { onClose: () => void }) {
                     <div className="mb-1 text-xs text-muted-foreground">Projects (none chosen: every project you can open)</div>
                     <div className="flex flex-wrap gap-2">
                       {projects.map((p) => (
-                        <label key={p.id} className="flex items-center gap-1 rounded border px-2 py-1 text-xs">
+                        <label key={p.id} title={`Project id: ${p.id}`} className="flex items-center gap-1 rounded border px-2 py-1 text-xs">
                           <input type="checkbox" checked={projectIds.includes(p.id)} onChange={() => setProjectIds(toggle(projectIds, p.id))} />
                           {p.name}
                         </label>

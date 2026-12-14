@@ -1,0 +1,23 @@
+{
+  "name": "memoryx-support-bot-rest",
+  "private": true,
+  "type": "module",
+  "description": "Customer support agent on LangGraph.js using the Memoryx REST API (no SDK).",
+  "scripts": {
+    "feed-sops": "tsx feed-sops.ts",
+    "bot": "tsx support-bot.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@langchain/core": "^1.1.0",
+    "@langchain/langgraph": "^1.0.0",
+    "@langchain/openai": "^1.1.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.3"
+  }
+}

@@ -20,6 +20,9 @@ tools (`search_memory`, `save_memory`, `correct_memory`, `forget_memory`,
 
 ## Run it on the Render deployment
 
+How to create the keys and find the project id, step by step: [`sdk/KEYS-AND-IDS.md`](../../../KEYS-AND-IDS.md).
+A TypeScript version is in `sdk/js/examples/support-bot-rest/`.
+
 1. **Keys** at <https://memoryx.onrender.com> → Settings → API + MCP → Manage keys:
    - *SOP feeder*: a personal key with **knowledge:read + knowledge:write**,
      limited to the SOP project.
