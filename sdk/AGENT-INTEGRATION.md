@@ -6,6 +6,8 @@ changed to make it a public memory API.
 
 ## Three ways in
 
+No framework, another platform, or just an LLM: see [`any-agent/`](any-agent/README.md) (plain LLM, tool calling for OpenAI/Claude/Gemini formats, curl, MCP client configs, and an OpenAPI 3.0 file for agent platforms).
+
 | Surface | Endpoint | For |
 |---|---|---|
 | **REST API** | `https://HOST/api/v1/agent/...` | Any language; what the SDKs call. OpenAPI 3.1: `GET /api/v1/agent/openapi.json` (no key needed) |

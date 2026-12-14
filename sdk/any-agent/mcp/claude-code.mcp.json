@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "memoryx": {
+      "type": "http",
+      "url": "https://memoryx.onrender.com/mcp",
+      "headers": { "Authorization": "Bearer lwk_YOUR_PERSONAL_KEY" }
+    }
+  }
+}

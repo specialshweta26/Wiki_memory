@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "memoryx": {
+      "type": "http",
+      "url": "https://memoryx.onrender.com/mcp",
+      "headers": { "Authorization": "Bearer ${input:memoryx-key}" }
+    }
+  },
+  "inputs": [
+    { "id": "memoryx-key", "type": "promptString", "description": "Memoryx API key (lwk_…)", "password": true }
+  ]
+}
