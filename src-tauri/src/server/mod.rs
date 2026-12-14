@@ -29,12 +29,14 @@ pub(crate) mod connectors;
 pub(crate) mod data_intel;
 pub(crate) mod data_keys;
 pub(crate) mod neo4j;
+pub(crate) mod openapi;
 pub(crate) mod mineru;
 pub(crate) mod secrets;
 pub(crate) mod jobs;
 mod mcp;
 pub(crate) mod rate_limit;
 pub(crate) mod storage;
+pub(crate) mod webhooks;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -259,6 +261,7 @@ pub fn run() -> Result<(), String> {
     connector_runner::start(&config);
     neo4j::start(&config);
     mineru::start(&config);
+    webhooks::start();
     start_memory_consolidation(&config);
     block_on(http::serve(config))
 }
@@ -439,10 +442,12 @@ fn identity(ctx: &Ctx) -> Result<Option<Identity>, String> {
             None => None,
         }
     };
-    // Projects the user can open join the path guard's list.
+    // Projects the user can open join the path guard's list; a key limited
+    // to some projects then drops the rest.
     match found {
         Some(mut identity) => {
             identity.workspaces.extend(block_on(crate::commands::projects::access_entries(&identity))?);
+            identity.apply_key_limits();
             Ok(Some(identity))
         }
         None => Ok(None),
@@ -472,6 +477,10 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
     if path == "/api/v1/auth/login" && ctx.method == Method::Post {
         return login(ctx, &body);
     }
+    // The agent API's description is public, so client generators can fetch it.
+    if ctx.method == Method::Get && (path == "/api/v1/agent/openapi.json" || path == "/api/v1/openapi.json") {
+        return json_reply(200, openapi::spec());
+    }
     if let Some(rest) = path.strip_prefix("/api/v1/invites/") {
         return invite_route(ctx, rest, &body);
     }
@@ -488,6 +497,11 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         Ok(None) => return error(401, "Sign in required"),
         Err(e) => return error(503, format!("Accounts are unavailable: {e}")),
     };
+    // Keys with chosen scopes and service keys are for agents: the agent API
+    // (where each route's scope is checked) and who-am-I, nothing else.
+    if (identity.is_scoped_key() || identity.is_service_key()) && !path.starts_with("/api/v1/agent/") && path != "/api/v1/auth/me" {
+        return error(403, "This API key can only use the agent API (/api/v1/agent/…) and /mcp");
+    }
     match (&ctx.method, path) {
         (Method::Post, "/api/v1/auth/logout") => logout(ctx),
         (Method::Get, "/api/v1/auth/me") => json_reply(200, me(&identity)),
@@ -598,8 +612,10 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
 // ── API keys ────────────────────────────────────────────────────────────
 
 /// A person's own API keys, for agents such as the llm-wiki MCP server:
-/// `GET /api/v1/auth/keys`, `POST /api/v1/auth/keys` {label} (the key is
-/// shown once), `POST /api/v1/auth/keys/{id}/revoke`. Managed only from a
+/// `GET /api/v1/auth/keys`, `POST /api/v1/auth/keys` {label, kind, scopes,
+/// projectIds, expiresInDays, ratePerSecond, rateBurst, dailyQuota} (see
+/// `tenancy::KeyOptions`; the key is shown once), `GET …/keys/{id}/usage?days=30`,
+/// `POST /api/v1/auth/keys/{id}/revoke`. Managed only from a
 /// signed-in browser, so a leaked key cannot mint more.
 fn api_keys(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
     if has_api_key(ctx) || is_worker(ctx) {
@@ -612,24 +628,38 @@ fn api_keys(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
             Err(e) => error(500, e),
         },
         (Method::Post, "") => {
-            #[derive(Deserialize, Default)]
-            struct Req {
-                #[serde(default)]
-                label: String,
-            }
-            let req: Req = if body.is_empty() { Req::default() } else {
+            let options: tenancy::KeyOptions = if body.is_empty() { Default::default() } else {
                 match body_json(body) {
-                    Ok(req) => req,
+                    Ok(options) => options,
                     Err(reply) => return reply,
                 }
             };
-            let label = req.label.trim().chars().take(80).collect::<String>();
-            let label = if label.is_empty() { "Agent key".to_string() } else { label };
-            match block_on(tenancy::issue_api_key(user, &label)) {
+            let mut options = match options.validated() {
+                Ok(options) => options,
+                Err(e) => return error(400, e),
+            };
+            if options.label.is_empty() {
+                options.label = if options.kind == "service" { "Service key".into() } else { "Agent key".into() };
+            }
+            // A key can be limited only to projects its owner can open.
+            if let Some(unknown) = options.project_ids.iter().find(|p| identity.workspace(p).is_none()) {
+                return error(400, format!("Unknown project: {unknown}"));
+            }
+            let label = options.label.clone();
+            match block_on(tenancy::issue_api_key_with(user, &options)) {
                 Ok(key) => {
-                    activity(identity, None, "apikey.created", &label, json!({ "prefix": key.prefix }));
+                    activity(identity, None, "apikey.created", &label, json!({ "prefix": key.prefix, "kind": options.kind, "scopes": options.scopes }));
                     json_reply(200, json!({ "ok": true, "key": key, "label": label }))
                 }
+                Err(e) => error(500, e),
+            }
+        }
+        (Method::Get, r) if r.ends_with("/usage") => {
+            let id = r.trim_start_matches('/').trim_end_matches("/usage");
+            let days = ctx.param("days").and_then(|d| d.parse().ok()).unwrap_or(30);
+            match block_on(tenancy::key_usage(user, id, days)) {
+                Ok(Some(usage)) => json_reply(200, json!({ "ok": true, "usage": usage })),
+                Ok(None) => error(404, "Unknown key"),
                 Err(e) => error(500, e),
             }
         }
@@ -757,6 +787,7 @@ fn me(identity: &Identity) -> Value {
         "ok": true,
         "user": { "id": identity.user.id, "email": identity.user.email, "name": identity.user.name, "role": identity.user.role },
         "org": identity.org,
+        "key": identity.key,
         "workspaces": identity.workspaces.iter().map(|w| json!({
             "id": w.workspace.id,
             "name": w.workspace.name,

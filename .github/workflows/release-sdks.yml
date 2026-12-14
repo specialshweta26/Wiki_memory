@@ -1,0 +1,117 @@
+# Publish the SDKs: push a tag `sdk-v0.2.0` (the version in both
+# sdk/python/pyproject.toml and sdk/js/package.json must match it).
+#
+# One-time setup, no tokens in the repository:
+# - PyPI: add a (pending) trusted publisher for project `memoryx-sdk`:
+#   owner/repo of this repository, workflow `release-sdks.yml`, environment `pypi`.
+# - npm: the first publish of `llm-wiki-client` needs an automation token as
+#   the `NPM_TOKEN` secret; after that, add a trusted publisher on npmjs.com
+#   (this workflow, environment `npm`) and delete the secret.
+name: Release SDKs
+
+on:
+  push:
+    tags: ["sdk-v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and test only
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          py=$(python3 -c "import tomllib;print(tomllib.load(open('sdk/python/pyproject.toml','rb'))['project']['version'])")
+          js=$(node -p "require('./sdk/js/package.json').version")
+          echo "python $py, js $js"
+          test "$py" = "$js"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then test "sdk-v$py" = "${GITHUB_REF_NAME}"; fi
+          echo "version=$py" >> "$GITHUB_OUTPUT"
+
+  python:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        working-directory: sdk/python
+        run: |
+          pip install -e .
+          python -m unittest discover -s test
+      - name: Build
+        working-directory: sdk/python
+        run: |
+          pip install build twine
+          python -m build
+          twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: sdk/python/dist/
+
+  js:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test
+        working-directory: sdk/js
+        run: |
+          npm ci
+          npm install --no-save @mastra/core zod
+          npm test
+      - name: Pack
+        working-directory: sdk/js
+        run: npm pack --dry-run
+
+  publish-python:
+    needs: [python, js]
+    if: github.event_name == 'push' || !inputs.dry_run
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-js:
+    needs: [python, js]
+    if: github.event_name == 'push' || !inputs.dry_run
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - name: Publish
+        working-directory: sdk/js
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm install -g npm@^11.5.1
+          npm ci
+          npm publish --provenance --access public

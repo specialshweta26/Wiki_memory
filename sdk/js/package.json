@@ -1,10 +1,29 @@
 {
   "name": "llm-wiki-client",
-  "version": "0.1.0",
-  "description": "TypeScript client for Agilitas-Mind memory, source search, and knowledge graph.",
+  "version": "0.2.0",
+  "description": "TypeScript client for Memoryx (Agilitas-Mind): agent memory, organisational knowledge, webhooks, and framework adapters.",
+  "keywords": [
+    "agent memory",
+    "llm",
+    "mcp",
+    "vercel ai",
+    "mastra",
+    "rag",
+    "knowledge graph"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/specialshweta26/Wiki_memory.git",
+    "directory": "sdk/js"
+  },
+  "homepage": "https://github.com/specialshweta26/Wiki_memory/blob/main/sdk/AGENT-INTEGRATION.md",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -18,7 +37,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/test/*.test.js"
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "engines": {
     "node": ">=20"
@@ -29,11 +49,19 @@
     "zod": ">=3"
   },
   "peerDependenciesMeta": {
-    "@mastra/core": { "optional": true },
-    "zod": { "optional": true }
+    "@mastra/core": {
+      "optional": true
+    },
+    "zod": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "typescript": "^5.7.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

@@ -91,13 +91,29 @@ impl ApiHost for ServerHost<'_> {
         &super::agents().cancels
     }
 
+    /// A personal key's memories are always its owner's. A service key acts
+    /// for its product's end users: the `user_id` sent is honoured and kept
+    /// apart per owner (`eu:{owner}:{user_id}`); without one, the owner's.
     fn memory_scope(&self, scope: MemoryScope) -> MemoryScope {
-        MemoryScope { user_id: self.identity.user.id.clone(), ..scope }
+        let owner = &self.identity.user.id;
+        let asked = scope.user_id.trim().to_string();
+        let user_id = if !self.identity.is_service_key() || asked.is_empty() || asked == *owner {
+            owner.clone()
+        } else if asked.starts_with(&format!("eu:{owner}:")) {
+            asked
+        } else {
+            crate::commands::tenancy::end_user_id(owner, &asked)
+        };
+        MemoryScope { user_id, ..scope }
     }
 
     fn check_memory(&self, project: &ProjectEntry, id: i64) -> Result<(), ApiResponse> {
+        let owner = &self.identity.user.id;
+        let end_users = format!("eu:{owner}:");
         match super::block_on(crate::commands::memory::get_memory(&project.path, id)) {
-            Ok(Some(memory)) if memory.user_id == self.identity.user.id => Ok(()),
+            Ok(Some(memory)) if memory.user_id == *owner => Ok(()),
+            // A service key may change any of its end users' memories.
+            Ok(Some(memory)) if self.identity.is_service_key() && memory.user_id.starts_with(&end_users) => Ok(()),
             // The team's memory: whoever may edit the project may change it.
             Ok(Some(memory)) if memory.visibility == "shared" && self.check_write(project).is_ok() => Ok(()),
             Ok(_) => Err(crate::api_server::err(404, format!("Unknown memory: {id}"))),
@@ -135,14 +151,67 @@ impl ApiHost for ServerHost<'_> {
     }
 
     /// The signed-in person in their organisation; its admins manage org memory and teams.
-    fn org_caller(&self, _user_id: &str) -> crate::commands::memory_org::OrgCaller {
-        crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, &self.identity.user.id, self.identity.user.role == "admin")
+    /// A service key's end user is an ordinary member: their org writes are
+    /// proposals for an admin.
+    fn org_caller(&self, user_id: &str) -> crate::commands::memory_org::OrgCaller {
+        let owner = &self.identity.user.id;
+        if self.identity.is_service_key() && user_id.starts_with(&format!("eu:{owner}:")) {
+            return crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, user_id, false);
+        }
+        crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, owner, self.identity.user.role == "admin")
+    }
+}
+
+/// The scope a request needs (see `tenancy::SCOPES`); `None`: any key.
+///
+/// Memory routes (`memories`, `context`, `episodes`, `org`, `webhooks`) need
+/// `memory:*`, everything else in a project `knowledge:*`. Reads are GETs and
+/// the POSTs that only search or answer; anything else is a write.
+pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Option<&'static str> {
+    use tiny_http::Method;
+    let get = matches!(method, Method::Get | Method::Head);
+    let pick = |memory: bool, read: bool| -> &'static str {
+        match (memory, read) {
+            (true, true) => "memory:read",
+            (true, false) => "memory:write",
+            (false, true) => "knowledge:read",
+            (false, false) => "knowledge:write",
+        }
+    };
+    match parts {
+        [] | ["projects"] | ["openapi.json"] => None,
+        // Receiving changes reads memories; managing one's webhooks is part of that.
+        ["webhooks", ..] => Some("memory:read"),
+        ["connectors", "catalog"] => Some("knowledge:read"),
+        ["org", rest @ ..] => Some(pick(true, get || matches!(rest, ["memories", "search"]))),
+        ["projects", _, section, rest @ ..] => {
+            let memory = matches!(*section, "memories" | "context" | "episodes");
+            let read_post = match (*section, rest) {
+                ("memories", ["search" | "answer"]) | ("context", []) => true,
+                ("search", []) | ("sources", ["search"]) | ("kg", ["search"]) | ("records", ["query"]) | ("data", ["recommend"]) => true,
+                ("chat", _) => true,
+                _ => false,
+            };
+            Some(pick(memory, get || read_post))
+        }
+        _ => Some("knowledge:write"),
     }
 }
 
 /// Route `/api/v1/agent/<rest>`; `None` when nothing matches.
 pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if let Some(scope) = required_scope(method, &parts) {
+        if !host.identity.allows(scope) {
+            return Some(crate::api_server::err(403, format!("This API key lacks the '{scope}' scope")));
+        }
+    }
+    if let (tiny_http::Method::Get, ["openapi.json"]) = (method, parts.as_slice()) {
+        return Some(crate::api_server::ok(super::openapi::spec()));
+    }
+    if let ["webhooks", rest @ ..] = parts.as_slice() {
+        return Some(webhooks_route(host, method, rest, body));
+    }
     if let ["projects", project_id, ..] = parts.as_slice() {
         if let Ok(project) = host.resolve_project(project_id) {
             super::before_project(Path::new(&project.path), &host.identity.user.id);
@@ -279,4 +348,48 @@ fn data_route(host: &ServerHost, method: &tiny_http::Method, parts: &[&str], bod
         _ => return Some(err(404, "Not found")),
     };
     Some(result.map(ok).unwrap_or_else(|e| if e.starts_with("Unknown") { err(404, e) } else { err(400, e) }))
+}
+
+/// Webhooks for memory changes (server/webhooks.rs):
+///
+/// - `GET  webhooks`: the caller's webhooks
+/// - `POST webhooks` {url, projectId, events?, description?}: the secret is
+///   in the answer, once
+/// - `DELETE webhooks/{id}`, `POST webhooks/{id}/test` (sends a ping),
+///   `POST webhooks/{id}/enable`, `POST webhooks/{id}/disable`
+fn webhooks_route(host: &ServerHost, method: &tiny_http::Method, rest: &[&str], body: &[u8]) -> ApiResponse {
+    use super::webhooks as wh;
+    use crate::api_server::{err, ok};
+    use serde_json::json;
+    use tiny_http::Method;
+    let user = &host.identity.user.id;
+    let fail = |e: String| if e.starts_with("Unknown") { err(404, e) } else { err(400, e) };
+    let found = |v: Option<Value>, id: &str| v.ok_or_else(|| format!("Unknown webhook: {id}"));
+    let result: Result<Value, String> = match (method, rest) {
+        (Method::Get, []) => super::block_on(wh::list(user)).map(|list| json!({ "webhooks": list, "eventTypes": wh::EVENT_TYPES })),
+        (Method::Post, []) => {
+            let input: wh::WebhookInput = match serde_json::from_slice(body) {
+                Ok(input) => input,
+                Err(e) => return err(400, format!("invalid JSON body: {e}")),
+            };
+            let target = input.project_id.trim();
+            let (project_id, project_key) = if target.eq_ignore_ascii_case("org") {
+                ("org".to_string(), crate::commands::memory_org::store_key(&host.identity.org.id))
+            } else {
+                match host.resolve_project(if target.is_empty() { "current" } else { target }) {
+                    Ok(p) => (p.id.clone(), crate::commands::source_index::project_key(&p.path)),
+                    Err(e) => return err(404, e),
+                }
+            };
+            super::block_on(wh::create(host.identity, &project_id, &project_key, &input))
+                .map(|(webhook, secret)| json!({ "webhook": webhook, "secret": secret }))
+        }
+        (Method::Delete, [id]) => super::block_on(wh::delete(user, id))
+            .and_then(|done| if done { Ok(json!({ "deleted": true })) } else { Err(format!("Unknown webhook: {id}")) }),
+        (Method::Post, [id, "test"]) => super::block_on(wh::ping(user, id)).and_then(|v| found(v, id)),
+        (Method::Post, [id, action @ ("enable" | "disable")]) => super::block_on(wh::set_active(user, id, *action == "enable"))
+            .and_then(|w| found(w.map(|w| json!({ "webhook": w })), id)),
+        _ => return err(404, "Not found"),
+    };
+    result.map(ok).unwrap_or_else(fail)
 }

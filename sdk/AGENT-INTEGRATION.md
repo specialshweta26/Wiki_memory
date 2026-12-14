@@ -2,21 +2,54 @@
 
 How the hosted app (Render, GKE or any host) serves agents: what it exposes,
 how agents authenticate, how to wire it into each framework, and what is
-still missing for a public memory API. Based on the code at `b64899f`.
+changed to make it a public memory API.
 
 ## Three ways in
 
 | Surface | Endpoint | For |
 |---|---|---|
-| **REST API** | `https://HOST/api/v1/agent/...` | Any language; what the SDKs call |
+| **REST API** | `https://HOST/api/v1/agent/...` | Any language; what the SDKs call. OpenAPI 3.1: `GET /api/v1/agent/openapi.json` (no key needed) |
 | **Hosted MCP** (Streamable HTTP) | `https://HOST/mcp` | MCP clients (Claude Desktop, Claude Code, Cursor, IDE agents); no code |
-| **SDKs** | `sdk/python` (`llmwiki`), `sdk/js` (`llm-wiki-client`) | Agent code, with adapters per framework |
+| **SDKs** | PyPI `memoryx-sdk` (import `llmwiki`), npm `llm-wiki-client` | Agent code, with adapters per framework |
 
-All three authenticate with a personal API key (`Authorization: Bearer lwk_…`)
-created in **Settings → API + MCP**. A key acts as its owner: it sees the
-projects the owner can open, writes only where the owner is an editor or
-owner, and can be revoked. Every key is limited to 20 requests a second
-(bursts of 60), counted across all server instances; `/mcp` counts too.
+All three authenticate with an API key (`Authorization: Bearer lwk_…`)
+created in **Settings → API + MCP → Manage keys**.
+
+## Keys
+
+| | Personal key | Service key |
+|---|---|---|
+| Acts as | its owner | its owner's product, for many end users |
+| `userId` sent by the caller | ignored: always the owner | honoured: each end user's memory kept apart |
+| Typical use | Claude/Cursor MCP, scripts, your own agent | a SaaS app or bot serving its own users |
+
+Both see only the projects the owner can open and write only where the owner
+may write. When making a key you can also choose:
+
+- **Scopes** (permissions): `memory:read`, `memory:write`, `knowledge:read`
+  (wiki, sources, graph), `knowledge:write` (sync, records). A key with chosen
+  scopes, and every service key, can use only the agent API and `/mcp`; a
+  request outside its scopes gets `403`. Keys made without scopes keep full access.
+- **Projects**: limit the key to some projects.
+- **Expiry**: 7, 30, 90 or 365 days, or never.
+- **Limits**: its own requests a second (and burst) and a daily quota; empty
+  means the server's (default 20 a second, bursts of 60, set with
+  `LLM_WIKI_RATE_PER_SECOND` / `LLM_WIKI_RATE_BURST`). Over the limit: `429`
+  with `Retry-After`; the quota resets at 00:00 UTC.
+
+Requests per key per day are recorded (`GET /api/v1/auth/keys/{id}/usage`,
+and "requests today" on the keys page), for quotas and billing.
+
+**Service keys and end users.** Send your own user id as `userId` (SDK
+`user_id=`). The server stores it as `eu:{key owner}:{userId}`, so ids from
+different key owners never collide and one end user's search never sees
+another's memories. `DELETE …/memories?userId=…` erases one end user.
+
+```python
+memory = MemoryClient(api_key=SERVICE_KEY, base_url="https://HOST", project_id="prj_…")
+memory.add("Prefers vegetarian food", user_id=customer.id)
+memory.search("food preferences", user_id=customer.id)
+```
 
 ## What an agent can do
 
@@ -49,9 +82,27 @@ citations to file and page.
 or pipeline push documents and table rows into a project (`/sync/…`,
 `/records/…`).
 
-Scope fields `user_id`, `agent_id` and `run_id` separate memories. On a
-hosted key the server **always stores memories for the key's owner** and
-ignores a caller's `user_id` (see Gaps).
+Scope fields `user_id`, `agent_id` and `run_id` separate memories. A
+personal key always stores memories for its owner; a service key stores
+them for the `user_id` sent (see Keys).
+
+## Webhooks
+
+`POST /api/v1/agent/webhooks` {url, projectId, events?} (SDK
+`create_webhook`) or the keys page: memory changes are `POST`ed to your HTTPS
+endpoint in batches of up to 100, oldest first: `memory.added`, `.replaced`,
+`.updated`, `.approved`, `.proposed`, `.shared`, `.promoted`, `.merged`,
+`.deleted`, `.deleted_all`. Each event has the end user's `userId`, the
+memory's text (none for deletions or erased memories), and its kind.
+
+- A webhook receives only what its owner could read: their memories, their
+  service keys' end users', and the project's shared memories.
+- Check `X-Memoryx-Signature` with the secret shown when it was made:
+  `verify_webhook(secret, raw_body, header)` (Python) or
+  `verifyWebhook(...)` (JS). Answer 2xx; otherwise it is retried with
+  backoff and turned off after 15 failures in a row (turn it on again to
+  resume where it stopped).
+- HTTPS to public addresses only (no private or internal networks).
 
 ## Framework adapters
 
@@ -82,6 +133,7 @@ Three patterns, usually combined:
 ### Minimal setup
 
 ```bash
+pip install memoryx-sdk        # or, before the first release:
 pip install "git+https://github.com/specialshweta26/Wiki_memory.git#subdirectory=sdk/python"
 export LLM_WIKI_API_BASE_URL=https://HOST LLM_WIKI_API_TOKEN=lwk_... LLM_WIKI_PROJECT_ID=prj_...
 ```
@@ -97,30 +149,21 @@ tools = langgraph_agent_tools(agent)
 Full example: `sdk/python/examples/tutor_agent_langgraph.py`; Node:
 `sdk/js/examples/run_node_frameworks.mjs`.
 
-## Gaps for a public memory API
+## Versioning and releases
 
-Ordered by impact for teams building products on it:
+- Everything under `/api/v1` stays compatible: fields and routes are added,
+  never removed or changed in meaning. A breaking change gets `/api/v2`, and
+  `/api/v1` is kept for at least 12 months after.
+- The OpenAPI description is generated by `scripts/gen-openapi.py`
+  (`src-tauri/openapi.json`); a test checks that every operation's
+  `x-required-scope` matches what the server enforces. Generate clients for
+  other languages from it, e.g.
+  `npx @openapitools/openapi-generator-cli generate -i https://HOST/api/v1/agent/openapi.json -g go -o memoryx-go`.
+- SDK releases: tag `sdk-vX.Y.Z` (both package versions must match);
+  `.github/workflows/release-sdks.yml` tests, builds and publishes to PyPI and
+  npm with trusted publishing. One-time setup is in that file.
 
-1. **One key = one person's memory.** A hosted key always writes memories
-   for its owner, so a product serving many end users cannot keep each end
-   user's memory apart with one service key (only with `run_id`/`agent_id`
-   conventions, or one account per end user). Needed: *service keys* that may
-   act for an end user (`user_id` honoured, isolated per end user), with the
-   owner's project permissions.
-2. **Keys have full rights.** No read-only keys, no per-project or per-scope
-   keys, no expiry. Needed: scopes (`memory:read`, `memory:write`,
-   `knowledge:read`), project restriction, expiry, last-used shown.
-3. **No published API contract.** No OpenAPI description; routes live in
-   `server/agent_api.rs` and `api_server.rs`. Needed: an OpenAPI 3 spec
-   (also gives generated clients for Java/Go/C#) and a versioning promise.
-4. **SDKs are not published.** Install from Git today. Needed: PyPI
-   (`llmwiki`) and npm (`llm-wiki-client`) releases.
-5. **No change notifications for agents.** Browsers get live events
-   (`/api/v1/events`), agents do not. Needed: webhooks (memory added,
-   replaced, approved).
-6. **One rate limit for everyone.** 20/s per key, server-wide setting; no
-   per-customer quotas or usage metering for billing.
+## Still open
 
-Already in place and worth keeping: per-key rate limits shared through
-Postgres, approval flow for shared memory, version history and temporal
-validity (`valid_from`/`valid_to`), right-to-erasure deletes, and hosted MCP.
+- Organisation-wide webhooks see `org` memories only, not team memories.
+- Usage is counted per key and day, not per end user.

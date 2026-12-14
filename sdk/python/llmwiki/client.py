@@ -805,6 +805,31 @@ class MemoryClient:
             note=_optional_text(payload, "note"),
         )
 
+    # ── Webhooks ────────────────────────────────────────────────────────
+    # Memory changes pushed to your HTTPS endpoint, signed (verify_webhook).
+
+    def webhooks(self) -> list[dict[str, Any]]:
+        return [w for w in self._request("GET", "/webhooks").get("webhooks") or [] if isinstance(w, dict)]
+
+    def create_webhook(self, url: str, *, project_id: str | None = None, events: list[str] | None = None, description: str = "") -> dict[str, Any]:
+        """Returns ``{"webhook": {...}, "secret": "whsec_…"}``; the secret is shown only now.
+
+        ``project_id``: the project (default the client's), or ``"org"`` for
+        organisation memory. ``events``: e.g. ``["memory.added"]`` (default all).
+        """
+        body: dict[str, Any] = {"url": url, "projectId": project_id or self.project_id or "current"}
+        if events:
+            body["events"] = events
+        if description:
+            body["description"] = description
+        return self._request("POST", "/webhooks", body=body)
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        return bool(self._request("DELETE", f"/webhooks/{urllib.parse.quote(webhook_id, safe='')}").get("deleted"))
+
+    def test_webhook(self, webhook_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/webhooks/{urllib.parse.quote(webhook_id, safe='')}/test", body={})
+
     def _project_path(self, project_id: str | None, suffix: str) -> str:
         project = (project_id or self.project_id).strip() or "current"
         return f"/projects/{urllib.parse.quote(project, safe='')}{suffix}"

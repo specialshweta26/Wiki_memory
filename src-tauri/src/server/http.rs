@@ -168,10 +168,24 @@ async fn entry(State(state): State<AppState>, request: Request) -> Response {
     }
 
     // Per-caller limit, before sign-in and before taking a handler.
+    // An API key's own limits and daily quota replace the server's.
     let rate_limited = parts.path == "/mcp" || super::rate_limit::applies(&parts.path, &parts.headers);
-    if let Some(limiter) = super::rate_limit::global().filter(|_| rate_limited) {
-        if let Err(wait) = super::rate_limit::check(limiter, super::rate_limit::caller(&parts.headers)).await {
-            let mut response = convert(error(429, "Too many requests; slow down")).await;
+    if rate_limited {
+        use super::rate_limit as rl;
+        let caller = rl::caller(&parts.headers);
+        let decision = match rl::api_key(&parts.headers) {
+            Some(key) => rl::for_key(caller, key, parts.path != "/mcp").await.0,
+            None => rl::Decision { limits: rl::global().limits(), quota_left: None },
+        };
+        let refusal = if decision.quota_left == Some(false) {
+            Some(("This API key's daily request quota is used up; it resets at 00:00 UTC", rl::seconds_to_utc_midnight()))
+        } else if let Some(limits) = decision.limits {
+            rl::check(rl::global(), caller, limits).await.err().map(|wait| ("Too many requests; slow down", wait))
+        } else {
+            None
+        };
+        if let Some((message, wait)) = refusal {
+            let mut response = convert(error(429, message)).await;
             if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
                 response.headers_mut().insert("retry-after", value);
             }

@@ -448,6 +448,31 @@ export class MemoryClient {
     return { projectId: text(payload, "projectId"), entities, facts, note: optionalText(payload, "note") }
   }
 
+  /** Your webhooks: memory changes pushed to your HTTPS endpoint, signed (see verifyWebhook). */
+  async webhooks(): Promise<Record<string, unknown>[]> {
+    const payload = await this.request("GET", "/webhooks")
+    return Array.isArray(payload.webhooks) ? payload.webhooks.filter(isRecord) : []
+  }
+
+  /**
+   * A new webhook; the answer's `secret` is shown only now. `projectId`: the
+   * project (default the client's) or `"org"`; `events`: e.g. `["memory.added"]` (default all).
+   */
+  async createWebhook(url: string, options: { projectId?: string; events?: string[]; description?: string } = {}): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { url, projectId: options.projectId ?? this.projectId ?? "current" }
+    if (options.events?.length) body.events = options.events
+    if (options.description) body.description = options.description
+    return this.request("POST", "/webhooks", { body })
+  }
+
+  async deleteWebhook(webhookId: string): Promise<boolean> {
+    return Boolean((await this.request("DELETE", `/webhooks/${encodeURIComponent(webhookId)}`)).deleted)
+  }
+
+  async testWebhook(webhookId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/webhooks/${encodeURIComponent(webhookId)}/test`, { body: {} })
+  }
+
   private async request(method: string, path: string, options: { body?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
     const headers: Record<string, string> = { Accept: "application/json" }
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`

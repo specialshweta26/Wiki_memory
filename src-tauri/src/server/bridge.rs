@@ -1058,6 +1058,7 @@ mod tests {
             user: User { id: "u1".into(), org_id: "org".into(), email: "a@b.c".into(), name: "A".into(), role: "member".into() },
             org: Org { id: "org".into(), name: "Org".into() },
             workspaces: vec![ws("home", "personal", "/data/users/u1", "owner"), ws("company", "shared", "/data/shared/company", "viewer")],
+            key: None,
         }
     }
 

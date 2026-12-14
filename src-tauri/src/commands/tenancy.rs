@@ -59,6 +59,21 @@ CREATE TABLE IF NOT EXISTS llmwiki_api_keys (
     last_used_at timestamptz,
     revoked_at   timestamptz
 );
+-- What a key may do (see KeyGrant). NULL scopes: full access, as before scopes.
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'personal';
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS scopes text[];
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS project_ids text[] NOT NULL DEFAULT '{}';
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS rate_per_second double precision;
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS rate_burst double precision;
+ALTER TABLE llmwiki_api_keys ADD COLUMN IF NOT EXISTS daily_quota bigint;
+-- Requests per key per day (UTC), for usage pages, quotas and billing.
+CREATE TABLE IF NOT EXISTS llmwiki_api_usage (
+    key_id   text   NOT NULL,
+    day      date   NOT NULL,
+    requests bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (key_id, day)
+);
 "#;
 
 async fn ensure_schema(client: &Client) -> Result<(), String> {
@@ -136,6 +151,35 @@ pub struct Identity {
     pub user: User,
     pub org: Org,
     pub workspaces: Vec<WorkspaceAccess>,
+    /// Set when the caller signed in with an API key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyGrant>,
+}
+
+/// The permissions that may be given to an API key.
+pub const SCOPES: &[&str] = &["memory:read", "memory:write", "knowledge:read", "knowledge:write"];
+
+/// What an API key may do.
+///
+/// - `kind` `personal`: acts as its owner. `service`: acts for the end users
+///   of the owner's product: the `user_id` a caller sends is honoured, and each
+///   end user's memory is kept apart (stored as `eu:{owner}:{user_id}`).
+/// - `scopes`: `None` is full access (keys made before scopes); otherwise a
+///   subset of [`SCOPES`], and the key reaches only the agent API and `/mcp`.
+/// - `project_ids`: when not empty, the only projects (workspace ids or
+///   project paths) the key can open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyGrant {
+    pub id: String,
+    pub kind: String,
+    pub scopes: Option<Vec<String>>,
+    pub project_ids: Vec<String>,
+}
+
+/// The user id under which a service key's end user's memories are stored.
+pub fn end_user_id(owner: &str, end_user: &str) -> String {
+    format!("eu:{owner}:{end_user}")
 }
 
 impl Identity {
@@ -154,6 +198,89 @@ impl Identity {
 
     pub fn can_write(&self, id_or_path: &str) -> bool {
         self.workspace(id_or_path).is_some_and(|w| w.role == "owner" || w.role == "editor")
+    }
+
+    /// Whether the caller holds `scope` (sessions and full-access keys hold all).
+    pub fn allows(&self, scope: &str) -> bool {
+        match self.key.as_ref().and_then(|k| k.scopes.as_ref()) {
+            None => true,
+            Some(scopes) => scopes.iter().any(|s| s == scope || s == "*"),
+        }
+    }
+
+    /// A key with chosen scopes: it may use only the agent API and `/mcp`.
+    pub fn is_scoped_key(&self) -> bool {
+        self.key.as_ref().is_some_and(|k| k.scopes.is_some())
+    }
+
+    pub fn is_service_key(&self) -> bool {
+        self.key.as_ref().is_some_and(|k| k.kind == "service")
+    }
+
+    /// Drop the workspaces a project-limited key may not open. Call after
+    /// every workspace has been added.
+    pub fn apply_key_limits(&mut self) {
+        let Some(allowed) = self.key.as_ref().map(|k| k.project_ids.clone()).filter(|p| !p.is_empty()) else { return };
+        let norm = |p: &str| p.trim_end_matches('/').to_string();
+        self.workspaces.retain(|w| {
+            allowed.iter().any(|a| *a == w.workspace.id || norm(a) == norm(&w.workspace.project_path))
+        });
+    }
+}
+
+/// Options for a new API key.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeyOptions {
+    pub label: String,
+    /// `personal` (default) or `service`.
+    pub kind: String,
+    /// `None` or empty: full access.
+    pub scopes: Option<Vec<String>>,
+    pub project_ids: Vec<String>,
+    /// Days until the key stops working; `None`: never.
+    pub expires_in_days: Option<i64>,
+    pub rate_per_second: Option<f64>,
+    pub rate_burst: Option<f64>,
+    pub daily_quota: Option<i64>,
+}
+
+impl KeyOptions {
+    /// Check and tidy the options; `Err` explains what is wrong.
+    pub fn validated(mut self) -> Result<Self, String> {
+        self.label = self.label.trim().chars().take(80).collect();
+        self.kind = match self.kind.trim() {
+            "" | "personal" => "personal".into(),
+            "service" => "service".into(),
+            other => return Err(format!("Unknown key kind '{other}' (personal or service)")),
+        };
+        if let Some(scopes) = &mut self.scopes {
+            scopes.iter_mut().for_each(|s| *s = s.trim().to_string());
+            scopes.retain(|s| !s.is_empty());
+            scopes.sort();
+            scopes.dedup();
+            if let Some(bad) = scopes.iter().find(|s| !SCOPES.contains(&s.as_str()) && *s != "*") {
+                return Err(format!("Unknown scope '{bad}' (use {})", SCOPES.join(", ")));
+            }
+            if scopes.is_empty() || scopes.iter().any(|s| s == "*") {
+                self.scopes = None;
+            }
+        }
+        self.project_ids.iter_mut().for_each(|p| *p = p.trim().to_string());
+        self.project_ids.retain(|p| !p.is_empty());
+        if self.expires_in_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+            return Err("expiresInDays must be between 1 and 3650".into());
+        }
+        if self.rate_per_second.is_some_and(|r| !(r > 0.0 && r <= 10_000.0)) {
+            return Err("ratePerSecond must be above 0 and at most 10000".into());
+        }
+        if self.rate_burst.is_some_and(|r| !(1.0..=100_000.0).contains(&r)) {
+            return Err("rateBurst must be between 1 and 100000".into());
+        }
+        if self.daily_quota.is_some_and(|q| q < 1) {
+            return Err("dailyQuota must be at least 1".into());
+        }
+        Ok(self)
     }
 }
 
@@ -315,15 +442,23 @@ pub async fn create_user(org_id: &str, email: &str, name: &str, role: &str, work
 }
 
 pub async fn issue_api_key(user_id: &str, label: &str) -> Result<IssuedKey, String> {
+    issue_api_key_with(user_id, &KeyOptions { label: label.into(), ..Default::default() }.validated()?).await
+}
+
+/// A new key with the given (validated) options.
+pub async fn issue_api_key_with(user_id: &str, options: &KeyOptions) -> Result<IssuedKey, String> {
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let secret = format!("{KEY_PREFIX}{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let prefix: String = secret.chars().take(12).collect();
     let id = new_id("key");
+    let kind = if options.kind.is_empty() { "personal" } else { options.kind.as_str() };
+    let days = options.expires_in_days.map(|d| d as f64);
     client
         .execute(
-            "INSERT INTO llmwiki_api_keys (id, user_id, prefix, key_hash, label) VALUES ($1,$2,$3,$4,$5)",
-            &[&id, &user_id, &prefix, &hash_key(&secret), &label],
+            "INSERT INTO llmwiki_api_keys (id, user_id, prefix, key_hash, label, kind, scopes, project_ids, expires_at, rate_per_second, rate_burst, daily_quota) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8, now() + make_interval(days => $9::float8::int), $10,$11,$12)",
+            &[&id, &user_id, &prefix, &hash_key(&secret), &options.label, &kind, &options.scopes, &options.project_ids, &days, &options.rate_per_second, &options.rate_burst, &options.daily_quota],
         )
         .await
         .map_err(|err| db("issue API key", err))?;
@@ -336,8 +471,10 @@ pub async fn list_api_keys(user_id: &str) -> Result<Vec<serde_json::Value>, Stri
     ensure_schema(&client).await?;
     let rows = client
         .query(
-            "SELECT id, prefix, label, created_at::text, last_used_at::text FROM llmwiki_api_keys \
-             WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+            "SELECT k.id, k.prefix, k.label, k.created_at::text, k.last_used_at::text, k.kind, k.scopes, k.project_ids, \
+               k.expires_at::text, k.expires_at IS NOT NULL AND k.expires_at <= now(), k.rate_per_second, k.rate_burst, k.daily_quota, \
+               COALESCE((SELECT requests FROM llmwiki_api_usage u WHERE u.key_id = k.id AND u.day = (now() AT TIME ZONE 'utc')::date), 0) \
+             FROM llmwiki_api_keys k WHERE k.user_id = $1 AND k.revoked_at IS NULL ORDER BY k.created_at DESC",
             &[&user_id],
         )
         .await
@@ -351,9 +488,88 @@ pub async fn list_api_keys(user_id: &str) -> Result<Vec<serde_json::Value>, Stri
                 "label": r.get::<_, String>(2),
                 "createdAt": r.get::<_, String>(3),
                 "lastUsedAt": r.get::<_, Option<String>>(4),
+                "kind": r.get::<_, String>(5),
+                "scopes": r.get::<_, Option<Vec<String>>>(6),
+                "projectIds": r.get::<_, Vec<String>>(7),
+                "expiresAt": r.get::<_, Option<String>>(8),
+                "expired": r.get::<_, bool>(9),
+                "ratePerSecond": r.get::<_, Option<f64>>(10),
+                "rateBurst": r.get::<_, Option<f64>>(11),
+                "dailyQuota": r.get::<_, Option<i64>>(12),
+                "requestsToday": r.get::<_, i64>(13),
             })
         })
         .collect())
+}
+
+/// Requests per day for one of a person's keys, the last `days` days.
+pub async fn key_usage(user_id: &str, key_id: &str, days: i64) -> Result<Option<Vec<serde_json::Value>>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let owned = client
+        .query_opt("SELECT 1 FROM llmwiki_api_keys WHERE id = $1 AND user_id = $2", &[&key_id, &user_id])
+        .await
+        .map_err(|err| db("key usage", err))?;
+    if owned.is_none() {
+        return Ok(None);
+    }
+    let rows = client
+        .query(
+            "SELECT day::text, requests FROM llmwiki_api_usage WHERE key_id = $1 \
+             AND day > (now() AT TIME ZONE 'utc')::date - $2::int ORDER BY day",
+            &[&key_id, &(days.clamp(1, 366) as i32)],
+        )
+        .await
+        .map_err(|err| db("key usage", err))?;
+    Ok(Some(rows.iter().map(|r| serde_json::json!({ "day": r.get::<_, String>(0), "requests": r.get::<_, i64>(1) })).collect()))
+}
+
+/// A key's own request limits, for the rate limiter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyLimits {
+    pub rate_per_second: Option<f64>,
+    pub rate_burst: Option<f64>,
+    pub daily_quota: Option<i64>,
+    /// Requests counted today when this was read.
+    pub used_today: i64,
+}
+
+/// The id and limits of a live key, by its secret; `None` for unknown,
+/// revoked or expired keys.
+pub async fn key_limits(client: &Client, key: &str) -> Result<Option<(String, KeyLimits)>, String> {
+    ensure_schema(client).await?;
+    let row = client
+        .query_opt(
+            "SELECT k.id, k.rate_per_second, k.rate_burst, k.daily_quota, \
+               COALESCE((SELECT requests FROM llmwiki_api_usage u WHERE u.key_id = k.id AND u.day = (now() AT TIME ZONE 'utc')::date), 0) \
+             FROM llmwiki_api_keys k WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())",
+            &[&hash_key(key)],
+        )
+        .await
+        .map_err(|err| db("key limits", err))?;
+    Ok(row.map(|r| {
+        (r.get(0), KeyLimits { rate_per_second: r.get(1), rate_burst: r.get(2), daily_quota: r.get(3), used_today: r.get(4) })
+    }))
+}
+
+/// Add request counts for today, by key id.
+pub async fn add_usage(client: &Client, counts: &[(String, i64)]) -> Result<(), String> {
+    if counts.is_empty() {
+        return Ok(());
+    }
+    ensure_schema(client).await?;
+    let ids: Vec<&str> = counts.iter().map(|(id, _)| id.as_str()).collect();
+    let ns: Vec<i64> = counts.iter().map(|(_, n)| *n).collect();
+    client
+        .execute(
+            "INSERT INTO llmwiki_api_usage AS u (key_id, day, requests) \
+             SELECT id, (now() AT TIME ZONE 'utc')::date, n FROM unnest($1::text[], $2::bigint[]) AS t(id, n) \
+             ON CONFLICT (key_id, day) DO UPDATE SET requests = u.requests + EXCLUDED.requests",
+            &[&ids, &ns],
+        )
+        .await
+        .map_err(|err| db("record usage", err))?;
+    Ok(())
 }
 
 /// Revoke one of a person's own keys.
@@ -397,9 +613,10 @@ pub async fn authenticate(key: &str) -> Result<Option<Identity>, String> {
             // on every request made all of a key's requests queue on its row.
             "WITH touch AS (UPDATE llmwiki_api_keys SET last_used_at = now() WHERE key_hash = $1 AND revoked_at IS NULL \
                AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')) \
-             SELECT u.id, u.org_id, u.email, u.name, u.role, o.name FROM llmwiki_api_keys k \
+             SELECT u.id, u.org_id, u.email, u.name, u.role, o.name, k.id, k.kind, k.scopes, k.project_ids FROM llmwiki_api_keys k \
              JOIN llmwiki_users u ON u.id = k.user_id JOIN llmwiki_orgs o ON o.id = u.org_id \
-             WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.disabled_at IS NULL",
+             WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND u.disabled_at IS NULL \
+               AND (k.expires_at IS NULL OR k.expires_at > now())",
             &[&hash_key(key)],
         )
         .await
@@ -409,8 +626,11 @@ pub async fn authenticate(key: &str) -> Result<Option<Identity>, String> {
     };
     let user = User { id: row.get(0), org_id: row.get(1), email: row.get(2), name: row.get(3), role: row.get(4) };
     let org = Org { id: user.org_id.clone(), name: row.get(5) };
+    let key = KeyGrant { id: row.get(6), kind: row.get(7), scopes: row.get(8), project_ids: row.get(9) };
     let workspaces = workspaces_for(&client, &user.id).await?;
-    Ok(Some(Identity { user, org, workspaces }))
+    let mut identity = Identity { user, org, workspaces, key: Some(key) };
+    identity.apply_key_limits();
+    Ok(Some(identity))
 }
 
 /// The identity of a user by id (sessions), or `None` if the user is gone.
@@ -430,7 +650,7 @@ pub async fn identity_for_user(user_id: &str) -> Result<Option<Identity>, String
     let user = User { id: row.get(0), org_id: row.get(1), email: row.get(2), name: row.get(3), role: row.get(4) };
     let org = Org { id: user.org_id.clone(), name: row.get(5) };
     let workspaces = workspaces_for(&client, &user.id).await?;
-    Ok(Some(Identity { user, org, workspaces }))
+    Ok(Some(Identity { user, org, workspaces, key: None }))
 }
 
 pub(crate) async fn schema_ready() -> Result<crate::commands::source_index::Db, String> {
@@ -565,6 +785,52 @@ mod tests {
         let admin_key = issue_api_key(&asha.id, "").await.unwrap();
         let admin = authenticate(&admin_key.key).await.unwrap().unwrap();
         assert!(admin.can_write(&shared.id), "admins edit shared workspaces");
+
+        // A service key limited to one scope and one project, with a quota.
+        let options = KeyOptions {
+            label: " product ".into(),
+            kind: "service".into(),
+            scopes: Some(vec!["memory:read".into(), " memory:read".into()]),
+            project_ids: vec![ravi_home.id.clone()],
+            expires_in_days: Some(1),
+            daily_quota: Some(5),
+            ..Default::default()
+        }
+        .validated()
+        .unwrap();
+        assert_eq!((options.label.as_str(), options.scopes.clone()), ("product", Some(vec!["memory:read".to_string()])));
+        let svc = issue_api_key_with(&ravi.id, &options).await.unwrap();
+        let caller = authenticate(&svc.key).await.unwrap().expect("valid service key");
+        assert!(caller.is_service_key() && caller.is_scoped_key());
+        assert!(caller.allows("memory:read") && !caller.allows("memory:write") && !caller.allows("knowledge:read"));
+        assert_eq!(caller.workspaces.len(), 1, "limited to one project");
+        assert!(caller.workspace(&shared.id).is_none());
+        assert!(me.allows("knowledge:write") && !me.is_scoped_key(), "keys made without scopes keep full access");
+        let client = active_client().await.unwrap();
+        let (id, limits) = key_limits(&client, &svc.key).await.unwrap().expect("live key");
+        assert_eq!((id.as_str(), limits.daily_quota, limits.used_today), (svc.id.as_str(), Some(5), 0));
+        add_usage(&client, &[(svc.id.clone(), 3)]).await.unwrap();
+        add_usage(&client, &[(svc.id.clone(), 1)]).await.unwrap();
+        assert_eq!(key_limits(&client, &svc.key).await.unwrap().unwrap().1.used_today, 4);
+        let usage = key_usage(&ravi.id, &svc.id, 30).await.unwrap().unwrap();
+        assert_eq!(usage.last().unwrap()["requests"], 4);
+        assert!(key_usage(&asha.id, &svc.id, 30).await.unwrap().is_none(), "only the owner sees a key's usage");
+        let listed = list_api_keys(&ravi.id).await.unwrap();
+        let row = listed.iter().find(|k| k["id"] == svc.id.as_str()).unwrap();
+        assert_eq!((row["kind"].as_str(), row["requestsToday"].as_i64(), row["expired"].as_bool()), (Some("service"), Some(4), Some(false)));
+        client.execute("UPDATE llmwiki_api_keys SET expires_at = now() - interval '1 second' WHERE id = $1", &[&svc.id]).await.unwrap();
+        assert!(authenticate(&svc.key).await.unwrap().is_none(), "expired keys stop working");
+        assert!(key_limits(&client, &svc.key).await.unwrap().is_none());
+        drop(client);
+        for bad in [
+            KeyOptions { kind: "robot".into(), ..Default::default() },
+            KeyOptions { scopes: Some(vec!["admin".into()]), ..Default::default() },
+            KeyOptions { expires_in_days: Some(0), ..Default::default() },
+            KeyOptions { rate_per_second: Some(0.0), ..Default::default() },
+        ] {
+            assert!(bad.validated().is_err());
+        }
+        assert_eq!(KeyOptions { scopes: Some(vec![]), ..Default::default() }.validated().unwrap().scopes, None, "no scopes chosen: full access");
 
         assert!(authenticate("lwk_wrong").await.unwrap().is_none());
         assert!(authenticate("not-a-tenant-key").await.unwrap().is_none());

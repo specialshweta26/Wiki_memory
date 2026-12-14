@@ -102,6 +102,11 @@ CREATE TABLE IF NOT EXISTS llmwiki_memory_history (
     at          timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS llmwiki_memory_history_memory ON llmwiki_memory_history (memory_id, at);
+-- Whose memory changed, and how visible it was, when the change happened:
+-- webhooks send each change only to those allowed to see it, deleted or not.
+ALTER TABLE llmwiki_memory_history ADD COLUMN IF NOT EXISTS user_id text;
+ALTER TABLE llmwiki_memory_history ADD COLUMN IF NOT EXISTS visibility text;
+CREATE INDEX IF NOT EXISTS llmwiki_memory_history_feed ON llmwiki_memory_history (project_key, id);
 -- Event time, separate from when the row was stored: observed_at is when it
 -- was said, valid_from when it became true; valid_to (on replacement) is
 -- when it stopped being true. last_accessed_at drives recency ranking.
@@ -671,8 +676,21 @@ fn default_expiry(kind: &str) -> Option<String> {
 pub(crate) async fn record(client: &Client, key: &str, memory_id: i64, event: &str, old: Option<&str>, new: Option<&str>, actor: &str) -> Result<(), String> {
     client
         .execute(
-            "INSERT INTO llmwiki_memory_history (memory_id, project_key, event, old_content, new_content, actor) VALUES ($1,$2,$3,$4,$5,$6)",
+            "INSERT INTO llmwiki_memory_history (memory_id, project_key, event, old_content, new_content, actor, user_id, visibility) \
+             SELECT $1,$2,$3,$4,$5,$6, m.user_id, m.visibility FROM (SELECT 1) one LEFT JOIN llmwiki_memories m ON m.id = $1",
             &[&memory_id, &key, &event, &old, &new, &actor],
+        )
+        .await
+        .map_err(|err| db("memory history", err))?;
+    Ok(())
+}
+
+/// A change whose memory row is already gone: its owner and visibility given.
+async fn record_gone(client: &Client, key: &str, memory_id: i64, event: &str, actor: &str, user_id: &str, visibility: &str) -> Result<(), String> {
+    client
+        .execute(
+            "INSERT INTO llmwiki_memory_history (memory_id, project_key, event, actor, user_id, visibility) VALUES ($1,$2,$3,$4,$5,$6)",
+            &[&memory_id, &key, &event, &actor, &user_id, &visibility],
         )
         .await
         .map_err(|err| db("memory history", err))?;
@@ -1851,11 +1869,12 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
     let client = active_client().await?;
     ensure_schema(&client).await?;
     let key = project_key(project_path);
-    let deleted = client
-        .execute("DELETE FROM llmwiki_memories WHERE id = $1 AND project_key = $2", &[&id, &key])
+    let gone = client
+        .query_opt("DELETE FROM llmwiki_memories WHERE id = $1 AND project_key = $2 RETURNING user_id, visibility", &[&id, &key])
         .await
         .map_err(|err| db("memory delete", err))?;
-    if deleted > 0 {
+    let deleted = u64::from(gone.is_some());
+    if let Some(gone) = gone {
         client
             .execute(
                 "UPDATE llmwiki_memory_history SET old_content = NULL, new_content = NULL WHERE memory_id = $1 AND project_key = $2",
@@ -1863,7 +1882,7 @@ pub async fn delete_memory(project_path: &str, id: i64) -> Result<bool, String> 
             )
             .await
             .map_err(|err| db("memory history erase", err))?;
-        record(&client, &key, id, "DELETE", None, None, "user").await?;
+        record_gone(&client, &key, id, "DELETE", "user", gone.get(0), gone.get(1)).await?;
         crate::commands::memory_graph::unlink(&client, &[id]).await?;
         crate::commands::memory_consolidate::forget_conflicts(&client, &key, &[id]).await?;
     }
@@ -1900,6 +1919,8 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
             .execute("DELETE FROM llmwiki_memory_history WHERE project_key = $1 AND memory_id = ANY($2)", &[&key, &ids])
             .await
             .map_err(|err| db("memory history erase", err))?;
+        // One change for webhooks (memory id 0): this scope's memories went.
+        record_gone(&client, &key, 0, "DELETE_ALL", "user", user, "private").await?;
         crate::commands::memory_graph::unlink(&client, &ids).await?;
         crate::commands::memory_consolidate::forget_conflicts(&client, &key, &ids).await?;
     }

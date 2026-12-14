@@ -30,6 +30,24 @@ Streamable HTTP connection at `https://memoryx.onrender.com/mcp` and set its
 permissions. Pass `project_id` on project calls when you need a project
 other than the default.
 
+## Agents and products (API keys, webhooks)
+
+Same keys page (**Settings → API + MCP → Manage keys**):
+
+- **Service key** for a product with many end users: send each end user's id
+  as `userId` and their memories stay apart. Give it only the scopes it
+  needs (for example memory read and write) and, if you like, an expiry, its
+  own request rate and a daily quota.
+- **Webhooks**: an `https://` endpoint that receives memory changes, signed.
+  Render web services have public addresses, so a receiver hosted on Render
+  works; private and internal addresses are refused.
+- **API description** for other languages: `https://memoryx.onrender.com/api/v1/agent/openapi.json`.
+- Default limits for keys without their own: `LLM_WIKI_RATE_PER_SECOND`
+  (20) and `LLM_WIKI_RATE_BURST` (60) on the web service. They are shared by
+  every instance through Postgres.
+
+See `sdk/AGENT-INTEGRATION.md` for the details.
+
 ## Storing project files in a bucket (optional)
 
 By default the server keeps project files on its Render disk. A bucket adds

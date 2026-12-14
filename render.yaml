@@ -63,6 +63,12 @@ services:
         sync: false
       - key: AWS_SECRET_ACCESS_KEY
         sync: false
+      # Default request limits for API keys without their own (a key can
+      # carry its own rate and daily quota, set when it is made).
+      - key: LLM_WIKI_RATE_PER_SECOND
+        value: "20"
+      - key: LLM_WIKI_RATE_BURST
+        value: "60"
       # Models, as JSON (see server.example.env), e.g.
       # {"provider":"openai","apiKey":"sk-…","model":"gpt-4o-mini"}
       - key: LLM_WIKI_LLM

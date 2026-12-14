@@ -17,5 +17,9 @@ data:
   # Off unless deploying mineru.yaml (needs a GPU node pool); then:
   # LLM_WIKI_MINERU: "http://memoryx-mineru.memoryx.svc.cluster.local:8000"
   LLM_WIKI_MINERU: "off"
+  # Default request limits for API keys without their own (shared by all
+  # replicas through Postgres). Keys can carry their own rate and daily quota.
+  LLM_WIKI_RATE_PER_SECOND: "20"
+  LLM_WIKI_RATE_BURST: "60"
   # Server replicas sharing the database: each sizes its pools to its share.
   LLM_WIKI_DB_INSTANCES: "2"

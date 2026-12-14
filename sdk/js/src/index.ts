@@ -33,3 +33,5 @@ export type {
 } from "./types.js"
 export { memoryMiddleware } from "./integrations/vercel-ai.js"
 export type { MemoryMiddlewareOptions } from "./integrations/vercel-ai.js"
+export { verifyWebhook, webhookSignature, DEFAULT_TOLERANCE_SECONDS } from "./webhooks.js"
+export type { WebhookDelivery, WebhookEvent } from "./webhooks.js"

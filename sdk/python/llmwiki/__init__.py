@@ -6,6 +6,7 @@ from llmwiki.errors import LlmWikiError
 from llmwiki.loop import chat_turn, recall_memories
 from llmwiki.prompt import evidence_prompt, format_graph, format_memory_prompt, format_sources, format_wiki
 from llmwiki.tools import save_memory_text, search_memory_text
+from llmwiki.webhooks import verify_webhook, webhook_signature
 from llmwiki.types import (
     AddResult,
     ChatTurn,
@@ -52,4 +53,6 @@ __all__ = [
     "format_wiki",
     "save_memory_text",
     "search_memory_text",
+    "verify_webhook",
+    "webhook_signature",
 ]
