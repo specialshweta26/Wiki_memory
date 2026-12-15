@@ -4,6 +4,7 @@ mod cli_resolver;
 pub mod codex_cli;
 pub mod changes;
 pub mod conversation;
+pub mod guard;
 pub mod doc_versions;
 pub mod feedback;
 pub mod ebook;

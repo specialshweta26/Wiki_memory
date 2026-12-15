@@ -193,6 +193,19 @@ pub async fn set(
     ensure_schema(&client).await?;
     let key = project_key(project_path);
     let existing = find(&client, &key, scope, &label).await?;
+    // Guardrails: a block is in the agent's prompt on every turn, so new lines
+    // that instruct the AI or claim a rule change are refused (a project
+    // editor, `force`, may still write them); secrets are always redacted.
+    let (redacted, _) = crate::commands::guard::redact_secrets(&crate::commands::guard::strip_hidden(value));
+    let value = redacted.as_str();
+    if !force && crate::commands::guard::enabled() {
+        let before: std::collections::HashSet<&str> = existing.as_ref().map(|b| b.value.lines().map(str::trim).collect()).unwrap_or_default();
+        let added: Vec<&str> = value.lines().map(str::trim).filter(|l| !l.is_empty() && !before.contains(l)).collect();
+        let flags = crate::commands::guard::injection_flags(&added.join("\n"));
+        if !flags.is_empty() {
+            return Err(format!("Refused: core memory can't hold instructions to the AI or rule changes ({}); a project editor can set this block", flags.join("; ")));
+        }
+    }
     if let Some(block) = &existing {
         if block.read_only && !force {
             return Err(format!("Only a project editor can change the read-only block {label}"));

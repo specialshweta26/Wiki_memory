@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from "react"
-import { Activity as ActivityIcon, BarChart3, Copy, KeyRound, Mail, MessageSquareWarning, Users, X } from "lucide-react"
+import { Activity as ActivityIcon, BarChart3, BrainCircuit, Copy, KeyRound, Mail, MessageSquareWarning, Users, X } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
 import type { ServerProject } from "@/web/projects-home"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { serverJson } from "@/web/shims/server"
+import { OrgProposalsTab } from "@/web/org-proposals"
 
 /**
  * Organization administration for the hosted app (admins only): people,
- * invitations, activity (audit log) and usage. See server/admin.rs.
+ * invitations, activity (audit log), usage, rated answers, and organisation
+ * memory review (org-proposals.tsx). See server/admin.rs.
  */
 
 interface PersonRow {
@@ -42,7 +44,7 @@ export interface ActivityItem {
   user?: { id: string; email?: string | null; name?: string | null } | null
 }
 
-type Tab = "people" | "invites" | "activity" | "usage" | "answers"
+type Tab = "people" | "invites" | "activity" | "usage" | "answers" | "orgmemory"
 
 function errorText(err: unknown) {
   return err instanceof Error ? err.message : String(err)
@@ -112,6 +114,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
     { id: "activity", label: "Activity", icon: ActivityIcon },
     { id: "usage", label: "Usage", icon: BarChart3 },
     { id: "answers", label: "Answers", icon: MessageSquareWarning },
+    { id: "orgmemory", label: "Organisation memory", icon: BrainCircuit },
   ]
   return (
     <div className="fixed inset-0 z-[60] flex bg-background/95 text-foreground backdrop-blur-sm">
@@ -141,6 +144,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
           {tab === "activity" && <AuditTab />}
           {tab === "usage" && <UsageTab />}
           {tab === "answers" && <AnswersTab />}
+          {tab === "orgmemory" && <OrgProposalsTab />}
         </div>
       </div>
     </div>

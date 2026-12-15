@@ -319,10 +319,12 @@ struct Packed {
 fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &[Memory], messages: &[ConversationMessage], passages: &[ContextPassage]) -> Packed {
     let mut packed = Packed::default();
     let mut text = String::new();
+    // Room for the "data, not instructions" line the block starts with.
+    let budget = budget.saturating_sub(crate::commands::guard::DATA_NOT_INSTRUCTIONS.chars().count() + 2);
     let fits = |text: &String, extra: usize| text.chars().count() + extra <= budget;
 
     if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
-        let section = format!("## About this person\n{profile}\n\n");
+        let section = format!("## About this person\n{}\n\n", crate::commands::guard::fence(profile));
         if fits(&text, section.chars().count()) {
             text.push_str(&section);
             packed.profile = true;
@@ -335,7 +337,8 @@ fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &
             if !fits(text, header.chars().count() + body.chars().count() + line.chars().count() + 2) {
                 break;
             }
-            body.push_str(&line);
+            // Recalled text is data: hidden characters out, role markers neutralised.
+            body.push_str(&crate::commands::guard::fence(&line));
             body.push('\n');
             *count += 1;
         }
@@ -378,7 +381,8 @@ fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &
     section("From earlier conversations", message_lines, &mut packed.messages, &mut text);
     let passage_lines = passages.iter().map(|p| format!("- {} ({}): {}", p.title, p.path, p.text.replace('\n', " "))).collect();
     section("From documents", passage_lines, &mut packed.passages, &mut text);
-    packed.text = text.trim_end().to_string();
+    let text = text.trim_end();
+    packed.text = if text.is_empty() { String::new() } else { format!("{}\n\n{text}", crate::commands::guard::DATA_NOT_INSTRUCTIONS) };
     packed
 }
 
@@ -404,14 +408,16 @@ mod tests {
     fn packing_keeps_order_and_budget() {
         let facts = vec![fact("Acme renewed with us"), fact("Acme's owner is Priya")];
         let packed = pack(10_000, Some("Works at Globex."), &facts, &[], &[], &[]);
-        assert!(packed.text.starts_with("## About this person\nWorks at Globex."));
+        assert!(packed.text.starts_with(crate::commands::guard::DATA_NOT_INSTRUCTIONS));
+        assert!(packed.text.contains("\n\n## About this person\nWorks at Globex."));
         assert!(packed.text.contains("- Acme renewed with us (2026-03-01) [contracts/acme.pdf (p. 2)]"));
         assert_eq!((packed.profile, packed.facts), (true, 2));
 
         // A budget for the profile and one fact only.
-        let small = pack(130, Some("Works at Globex."), &facts, &[], &[], &[]);
+        let header = crate::commands::guard::DATA_NOT_INSTRUCTIONS.chars().count() + 2;
+        let small = pack(130 + header, Some("Works at Globex."), &facts, &[], &[], &[]);
         assert_eq!((small.profile, small.facts), (true, 1), "{}", small.text);
-        assert!(small.text.chars().count() <= 130);
+        assert!(small.text.chars().count() <= 130 + header, "the header counts against the budget");
         assert_eq!(pack(10, None, &facts, &[], &[], &[]).text, "", "nothing fits, nothing is half-written");
     }
 }

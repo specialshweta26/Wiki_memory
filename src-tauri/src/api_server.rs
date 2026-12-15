@@ -901,6 +901,13 @@ pub(crate) struct ProjectEntry {
 /// app (its projects and Settings) or the hosted server (the signed-in
 /// person's projects and the server's models).
 pub(crate) trait ApiHost {
+    /// Whether the caller is a person (or acts with a person's full rights),
+    /// not an agent key: only a person's editor rights override the
+    /// guardrails on core memory. Hosted: false for service keys and keys
+    /// with chosen scopes.
+    fn acts_as_person(&self) -> bool {
+        true
+    }
     fn projects(&self) -> Vec<ProjectEntry>;
     fn resolve_project(&self, project_id: &str) -> Result<ProjectEntry, String>;
     fn embedding(&self) -> Option<commands::search::SearchEmbeddingConfig>;
@@ -3459,7 +3466,7 @@ fn handle_tenant_request(
                     };
                     match tauri::async_runtime::block_on(commands::memory::update_memory(&home, id, &req.content, embedding.as_ref())) {
                         Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
-                        Err(e) => err(500, e),
+                        Err(e) => err(if e.starts_with("Refused") || e.contains("is empty") { 400 } else { 500 }, e),
                     }
                 }
                 _ => match tauri::async_runtime::block_on(commands::memory::delete_memory(&home, id)) {
@@ -4083,7 +4090,9 @@ fn handle_memory_blocks(host: &dyn ApiHost, method: &Method, project_id: &str, r
         agent_id: asked.agent_id.trim().to_string(),
         ..Default::default()
     };
-    let editor = host.check_write(&project).is_ok();
+    // Editors may change read-only blocks and write past the guardrails;
+    // agent keys never count as editors here, whoever made them.
+    let editor = host.check_write(&project).is_ok() && host.acts_as_person();
     let actor = if pinned.user_id.is_empty() { scope.agent_id.clone() } else { pinned.user_id.clone() };
     let writes = !matches!(method, &Method::Get);
     if writes && scope.user_id.is_empty() && !editor {
@@ -4637,7 +4646,7 @@ fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, body
     match tauri::async_runtime::block_on(commands::memory::update_memory(&project.path, id, &req.content, embedding.as_ref())) {
         Ok(memory) => ok(json!({ "ok": true, "memory": memory })),
         Err(e) if e.starts_with("Unknown memory") => err(404, e),
-        Err(e) => err(500, e),
+        Err(e) => err(if e.starts_with("Refused") || e.contains("is empty") { 400 } else { 500 }, e),
     }
 }
 

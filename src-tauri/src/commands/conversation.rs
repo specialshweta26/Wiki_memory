@@ -111,7 +111,9 @@ pub async fn record(
     let mut external: Vec<Option<String>> = Vec::new();
     let mut previous = String::new();
     for (i, message) in messages.iter().enumerate() {
-        let content: String = message.content.trim().chars().take(4_000).collect();
+        // Kept as written, minus hidden characters and secrets (commands/guard.rs);
+        // they are fenced again when recalled.
+        let content: String = crate::commands::guard::redact_secrets(&crate::commands::guard::strip_hidden(message.content.trim())).0.chars().take(4_000).collect();
         let line = format!("{}: {}", message.role, content.chars().take(500).collect::<String>());
         if !content.is_empty() && (keep_assistant || message.role != "assistant") && message.role != "system" {
             let said = crate::commands::memory::leading_date(&content)

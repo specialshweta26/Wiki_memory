@@ -91,6 +91,10 @@ impl ApiHost for ServerHost<'_> {
         &super::agents().cancels
     }
 
+    fn acts_as_person(&self) -> bool {
+        !self.identity.is_service_key() && !self.identity.is_scoped_key()
+    }
+
     /// A personal key's memories are always its owner's. A service key acts
     /// for its product's end users: the `user_id` sent is honoured and kept
     /// apart per owner (`eu:{owner}:{user_id}`); without one, the owner's.
@@ -158,8 +162,17 @@ impl ApiHost for ServerHost<'_> {
         if self.identity.is_service_key() && user_id.starts_with(&format!("eu:{owner}:")) {
             return crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, user_id, false);
         }
-        crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, owner, self.identity.user.role == "admin")
+        crate::commands::memory_org::OrgCaller::new(&self.identity.org.id, owner, org_admin(self.identity))
     }
+}
+
+/// Whether the caller may act as an organisation admin on organisation
+/// memory (approve, reject, write directly, manage teams). Only an admin in
+/// the web app or with a full-access personal key: a service key or a key
+/// with chosen scopes acts for agents and products, never as an admin, even
+/// when an admin made it.
+pub(crate) fn org_admin(identity: &Identity) -> bool {
+    identity.user.role == "admin" && !identity.is_service_key() && !identity.is_scoped_key()
 }
 
 /// The scope a request needs (see `tenancy::SCOPES`); `None`: any key.
@@ -392,4 +405,44 @@ fn webhooks_route(host: &ServerHost, method: &tiny_http::Method, rest: &[&str], 
         _ => return err(404, "Not found"),
     };
     result.map(ok).unwrap_or_else(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::tenancy::{KeyGrant, Org, User};
+
+    fn admin(key: Option<KeyGrant>) -> Identity {
+        Identity {
+            user: User { id: "u1".into(), org_id: "o".into(), email: "a@b.c".into(), name: "A".into(), role: "admin".into() },
+            org: Org { id: "o".into(), name: "O".into() },
+            workspaces: vec![],
+            key,
+        }
+    }
+
+    fn grant(kind: &str, scopes: Option<Vec<&str>>) -> Option<KeyGrant> {
+        Some(KeyGrant { id: "k".into(), kind: kind.into(), scopes: scopes.map(|s| s.into_iter().map(String::from).collect()), project_ids: vec![] })
+    }
+
+    #[test]
+    fn only_sessions_and_full_access_keys_act_as_org_admin() {
+        assert!(org_admin(&admin(None)), "signed-in admin");
+        assert!(org_admin(&admin(grant("personal", None))), "an admin's full-access personal key");
+        assert!(!org_admin(&admin(grant("service", Some(vec!["memory:read", "memory:write"])))), "a service key never approves");
+        assert!(!org_admin(&admin(grant("personal", Some(vec!["memory:write"])))), "a key with chosen scopes never approves");
+        let mut member = admin(None);
+        member.user.role = "member".into();
+        assert!(!org_admin(&member));
+    }
+
+    #[test]
+    fn scopes_per_route() {
+        use tiny_http::Method;
+        assert_eq!(required_scope(&Method::Post, &["org", "memories", "7", "approve"]), Some("memory:write"));
+        assert_eq!(required_scope(&Method::Get, &["org", "memories"]), Some("memory:read"));
+        assert_eq!(required_scope(&Method::Post, &["projects", "p", "memories", "search"]), Some("memory:read"));
+        assert_eq!(required_scope(&Method::Post, &["projects", "p", "sync", "sops"]), Some("knowledge:write"));
+        assert_eq!(required_scope(&Method::Get, &["projects"]), None);
+    }
 }
