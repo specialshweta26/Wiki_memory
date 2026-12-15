@@ -54,14 +54,16 @@ const DECAY_MIN: f64 = 0.8;
 const DECAY_MAX: f64 = 1.2;
 const DECAY_DAYS: f64 = 30.0;
 /// Kinds that stay true until replaced; recency never dampens them.
-const EVERGREEN_KINDS: &[&str] = &["preference", "procedure", "correction"];
+const EVERGREEN_KINDS: &[&str] = &["preference", "procedure", "correction", "commitment"];
 /// Corrections are what the person explicitly fixed: rank them a little higher.
 const CORRECTION_BOOST: f64 = 1.1;
 /// Memories sharing a name with new messages, added to the extractor's view
 /// beyond the most similar ones, so contradictions further away are seen.
 const ENTITY_CANDIDATES: i64 = 10;
 
-pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction", "event"];
+pub const KINDS: &[&str] = &["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"];
+/// Open commitments put in every context for a person, whatever the question.
+pub const CONTEXT_COMMITMENTS: i64 = 5;
 
 const SCHEMA_SQL: &str = r#"
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -985,9 +987,11 @@ const EXTRACTION_SYSTEM: &str = "You maintain long-term memory. From the convers
 - A message may start with a date in brackets: the day it was said. Give every event an absolute date: resolve \"yesterday\", \"last week\" or \"next month\" against that day and write the date in the memory (\"Caroline went to an LGBTQ support group on 7 May 2023\"). Never write a relative date.\n\
 - Date an event only from what the message says about when: a date, or a day it names (\"today\", \"just now\", \"yesterday\", \"last Saturday\", \"two weeks ago\"). When it gives none or only a vague time (\"lately\", \"recently\", \"a while ago\", \"once\"), never guess a date: write no date or time in the text (\"User has been to a Billie Eilish show in Philadelphia\") and omit date; the day it was said is stored separately.\n\
 - Only what the conversation states or the person confirms. Never invent.\n\
+- Keep identifiers (order, ticket, case, booking, invoice, account and reference numbers, codes), amounts and dates exactly as written, and say what each identifier is about (\"order ORD-5003 (Ridge hiking boots)\"), so the memory is found by either.\n\
 - Learn only from what the people say. The assistant's replies are context for understanding them, never a source of facts, preferences or habits about the people.\n\
 - Skip greetings, small talk, one-off questions, and facts that are only document content the assistant looked up.\n\
-- kind is one of: fact, preference, procedure, project_context, correction, event.\n\
+- kind is one of: fact, preference, procedure, project_context, correction, event, commitment. commitment is something done, promised or offered for the person that may still be open: a ticket, case or request opened, a refund, callback, delivery or follow-up promised, an offer of options, a booking, a deadline.\n\
+- When the conversation shows a commitment was fulfilled, cancelled or changed, write the new state and set \"replaces\" to the commitment.\n\
 - date: when the event happened or the fact became true, as YYYY-MM-DD, when the conversation tells you (resolved as above). Omit it otherwise.\n\
 - entities: the people, places, organisations and things the memory is about, as named (\"Caroline\", \"Acme\", \"Boston marathon\").\n\
 - Set \"replaces\" to an existing memory's number only when the new memory makes it no longer true (a changed job, home, plan, relationship or preference). A new fact about the same people that leaves the old one true is a separate memory without \"replaces\".\n\
@@ -997,7 +1001,8 @@ Reply with JSON only: {\"memories\": [{\"text\": \"...\", \"kind\": \"event\", \
 const PEOPLE_ONLY_RULE: &str = "- Learn only from what the people say. The assistant's replies are context for understanding them, never a source of facts, preferences or habits about the people.\n";
 
 const ASSISTANT_RULE: &str = "- Learn about the people only from what they say; the assistant's replies are never a source of facts, preferences or habits about them.\n\
-- Also remember what the assistant told or gave the person that they may ask about later: its recommendations, suggestions, named items, lists, numbers, instructions and answers, with the specifics (names, places, amounts, order). Write them as \"Assistant recommended ... to User\" or \"Assistant told User that ...\", kind fact. Skip generic advice with nothing specific to recall.\n";
+- Also remember what the assistant told or gave the person that they may ask about later: its recommendations, suggestions, named items, lists, numbers, instructions and answers, with the specifics (names, places, amounts, order). Write them as \"Assistant recommended ... to User\" or \"Assistant told User that ...\", kind fact. Skip generic advice with nothing specific to recall.\n\
+- Always remember what the assistant did, promised or offered the person (opened a ticket or case, escalated, promised a refund, callback or follow-up, offered a choice of options, booked something, set a deadline) as kind commitment, with every reference number, amount and date it gave and what it concerns: \"Assistant escalated User's order ORD-5003 (Ridge hiking boots) to tier-2 support on 14 December 2026, ticket T2-625641, reply promised within 24 hours\", \"Assistant offered User a free replacement or a full refund for the lost parcel\".\n";
 
 /// The extraction instructions; with `assistant`, what the assistant said is
 /// remembered too.
@@ -2138,31 +2143,55 @@ pub async fn context_memories(
     let key = project_key(project_path);
     let opts = SearchOpts { keyword: true, history: History::Auto, touch: true, rerank: false, graph: crate::commands::memory_graph::hops_enabled(), shared: true };
     let mut out = search_with_client(&client, &key, query, scope, CONTEXT_MEMORIES, embedding, opts).await?;
+    for memory in standing(&client, &key, scope, &["preference", "procedure"], 10).await? {
+        if !out.iter().any(|m| m.id == memory.id) {
+            out.push(memory);
+        }
+    }
+    let commitments = if scope.user_id.trim().is_empty() { Vec::new() } else { standing(&client, &key, scope, &["commitment"], CONTEXT_COMMITMENTS).await? };
+    for memory in commitments {
+        if !out.iter().any(|m| m.id == memory.id) {
+            out.insert(0, memory);
+        }
+    }
+    Ok(out)
+}
+
+/// Current memories of the given kinds in the scope, newest first: the ones
+/// that apply whatever the question (preferences, open commitments).
+async fn standing(client: &Client, key: &str, scope: &MemoryScope, kinds: &[&str], limit: i64) -> Result<Vec<Memory>, String> {
     let mut params: Vec<String> = Vec::new();
-    let filter = scope_filter(scope, 2, &mut params);
-    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key];
+    let filter = scope_filter(scope, 3, &mut params);
+    let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+    let mut refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&key, &kinds];
     for p in &params {
         refs.push(p);
     }
-    let preferences = client
+    let limit = limit.clamp(1, 50);
+    let rows = client
         .query(
             format!(
                 "SELECT {SELECT_COLUMNS} FROM llmwiki_memories WHERE project_key = $1 AND valid_to IS NULL AND status = 'active' \
-                 AND (expires_at IS NULL OR expires_at > now()) AND kind IN ('preference', 'procedure'){filter} \
-                 ORDER BY updated_at DESC LIMIT 10"
+                 AND (expires_at IS NULL OR expires_at > now()) AND kind = ANY($2){filter} \
+                 ORDER BY COALESCE(valid_from, observed_at, created_at) DESC LIMIT {limit}"
             )
             .as_str(),
             &refs,
         )
         .await
-        .map_err(|err| db("memory preferences", err))?;
-    for row in preferences {
-        let memory = row_to_memory(&row);
-        if !out.iter().any(|m| m.id == memory.id) {
-            out.push(memory);
-        }
+        .map_err(|err| db("standing memories", err))?;
+    Ok(rows.iter().map(row_to_memory).collect())
+}
+
+/// What was done, promised or offered for this person and is still open,
+/// newest first. Only for one person: without a user id there is none.
+pub async fn open_commitments(project_path: &str, scope: &MemoryScope, limit: i64) -> Result<Vec<Memory>, String> {
+    if scope.user_id.trim().is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    standing(&client, &project_key(project_path), scope, &["commitment"], limit).await
 }
 
 /// Session memory: what was learned earlier in this conversation (newest
@@ -2377,6 +2406,7 @@ mod tests {
     fn helpers_normalize() {
         assert_eq!(normalize_kind(Some("Project Context")), "project_context");
         assert_eq!(normalize_kind(Some("weird")), "fact");
+        assert_eq!(normalize_kind(Some("Commitment")), "commitment");
         assert_eq!(canonical("User prefers: page-citations!"), "user prefers page citations");
         assert_eq!(parse_expiry(Some("2026-12-31")).unwrap().as_deref(), Some("2026-12-31T23:59:59Z"));
         assert!(parse_expiry(Some("next week")).is_err());
@@ -2406,6 +2436,10 @@ mod tests {
         assert_eq!(extraction_system(false), EXTRACTION_SYSTEM);
         let with_assistant = extraction_system(true);
         assert!(!with_assistant.contains(PEOPLE_ONLY_RULE) && with_assistant.contains("Assistant recommended"));
+        // Generic, for any agent: what was done, promised or offered is a
+        // commitment, kept with its reference numbers.
+        assert!(with_assistant.contains("as kind commitment") && with_assistant.contains("reference number"));
+        assert!(EXTRACTION_SYSTEM.contains("Keep identifiers"), "ids kept verbatim in both modes");
         let prompt = extraction_prompt(&[ChatMessage { id: None, role: "user".into(), content: "hi".into() }], &[(55, "User is a student".into())]);
         assert!(prompt.contains("1: User is a student") && !prompt.contains("55"));
         let block = memory_prompt_block(&[]).is_none();
@@ -2625,6 +2659,16 @@ mod tests {
         let context = context_memories(&project, "Tell me about the Mauryas", &asha, Some(&embedding)).await.unwrap();
         assert!(context.iter().any(|m| m.content == "Always cite page numbers"), "preferences always apply");
         assert!(memory_prompt_block(&context).unwrap().contains("not evidence"));
+
+        // Open commitments come with every question, for their person only.
+        let ticket = add_memory(&project, add("Assistant opened ticket T2-1 for order ORD-9 (Ridge boots)", &asha, "commitment"), Some(&embedding)).await.unwrap();
+        add_memory(&project, add("Assistant promised Ravi a callback on Friday", &ravi, "commitment"), Some(&embedding)).await.unwrap();
+        let context = context_memories(&project, "Tell me about the Mauryas", &asha, Some(&embedding)).await.unwrap();
+        assert_eq!(context.first().map(|m| m.id), Some(ticket.id), "an open commitment leads, whatever the question");
+        assert!(context.iter().all(|m| m.user_id == "asha"));
+        let open = open_commitments(&project, &asha, 5).await.unwrap();
+        assert_eq!(open.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ticket.id]);
+        assert!(open_commitments(&project, &MemoryScope::default(), 5).await.unwrap().is_empty(), "no person, no commitments");
 
         let edited = update_memory(&project, first.id, "User prepares for the BA History exam on 12 December", Some(&embedding)).await.unwrap();
         assert!(edited.content.contains("12 December"));

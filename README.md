@@ -40,6 +40,7 @@ team web UI, an agent API, hosted MCP and SDKs, and also as a desktop app.
 - Version history, temporal validity (`valid_from` / `valid_to`), contradiction detection and consolidation between conversations.
 - Core memory blocks (always-in-prompt notes), episodes (emails, tickets, CRM events) and forgetting by message.
 - Memory per user, per agent (`agentId`) and per run (`runId`); `assistant: true` also remembers what the agent told or offered.
+- **Commitments**: what an agent did, promised or offered a person (a ticket or case opened, a refund or callback promised, a booking, a choice of options) is kept as a `commitment`, with its reference numbers, amounts and dates exactly as said. A person's open commitments head every `context` for them, whatever the question, until a later conversation closes them. Agents need no code of their own for tickets or promises.
 
 **Organisation knowledge**
 - Projects of documents compiled into a wiki by ingest workers; PDF via MinerU (GPU) with PDFium fallback, Office files, web pages, a browser clipper.

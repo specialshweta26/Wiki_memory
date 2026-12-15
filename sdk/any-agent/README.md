@@ -153,6 +153,11 @@ trigger.
   memories saved with the same one.
 - **Prompt-ready output.** `/context` returns one block of text within a token
   budget, so even a model without tool calling benefits.
+- **Commitments without code.** Capture turns with `assistant: true` and
+  Memoryx keeps what the agent did, promised or offered (a ticket, a
+  booking, a claim, a refund) as a `commitment`, with its reference
+  numbers. Open commitments head every `/context` for that person, whatever
+  the question, so any agent follows up on them.
 - **Permissions per key.** Read-only keys for untrusted agents, service keys
   for products, keys limited to some projects for partners, expiry and
   request limits per key.

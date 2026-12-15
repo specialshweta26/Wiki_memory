@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core"
 
-export const MEMORY_KINDS = ["fact", "preference", "procedure", "project_context", "correction", "event"] as const
+export const MEMORY_KINDS = ["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"] as const
 export type MemoryKind = (typeof MEMORY_KINDS)[number]
 
 /** One thing the assistant remembers (see src-tauri/src/commands/memory.rs). */

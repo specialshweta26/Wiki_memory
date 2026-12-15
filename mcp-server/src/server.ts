@@ -167,7 +167,7 @@ const tools: Tool[] = [
           },
           infer: { type: "boolean", description: "add with messages: extract with the LLM (default true); false stores each user message as is." },
           assistant: { type: "boolean", description: "add with messages: also keep the assistant's replies and remember what it recommended or told the person, so 'what did you suggest?' can be answered later (default false)." },
-          kind: { type: "string", enum: ["fact", "preference", "procedure", "project_context", "correction"], description: "add with content: the memory type. Defaults to fact." },
+          kind: { type: "string", enum: ["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"], description: "add with content: the memory type. Defaults to fact. commitment: something done, promised or offered for the person (a ticket opened, a refund promised); open commitments are in every context." },
           query: { type: "string", description: "search: what to look for. context and answer: the question." },
           max_tokens: { type: "number", description: "context: cap on the block in tokens (default 2000)." },
           memory_id: { type: "number", description: "history, update, delete: the memory id." },

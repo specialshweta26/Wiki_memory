@@ -1329,7 +1329,8 @@
       "procedure": "Procedure",
       "project_context": "Project context",
       "correction": "Correction",
-      "event": "Event"
+      "event": "Event",
+      "commitment": "Commitment"
     },
     "showReplaced": "Show replaced",
     "add": "Add",

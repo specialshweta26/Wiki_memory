@@ -65,6 +65,6 @@ const client = new MemoryClient({ projectId: "prj_..." })
 
 `LLM_WIKI_API_BASE_URL`, `LLM_WIKI_API_TOKEN`, `LLM_WIKI_API_PREFIX`, and `LLM_WIKI_PROJECT_ID` fill the constructor when you omit those arguments. A token starting with `lwk_` calls `/api/v1/agent`. Any other token calls `/api/v1`.
 
-Scopes are `user_id`, `agent_id`, and `run_id`. Empty fields are omitted. Search returns memories and past messages. Kinds are `fact`, `preference`, `procedure`, `project_context`, `correction`, and `event`.
+Scopes are `user_id`, `agent_id`, and `run_id`. Empty fields are omitted. Search returns memories and past messages. Kinds are `fact`, `preference`, `procedure`, `project_context`, `correction`, `event`, and `commitment` (something done, promised or offered for the person, such as a ticket opened or a refund promised; open commitments are put in every context for that person).
 
 `answer`, and `add` with messages, need a chat model on the project. Search and `add("one statement")` do not.

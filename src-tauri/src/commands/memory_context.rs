@@ -195,18 +195,27 @@ pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&
         }
         // Hops on unless asked otherwise: the block is packed to a token
         // budget, and bringing in linked knowledge is what it is for.
-        crate::commands::memory_org::search_with_org(
-            project_path,
-            query,
-            &req.scope,
-            limit,
-            embedding,
-            History::Auto,
-            false,
-            Some(req.graph.unwrap_or(true)),
-            req.org.as_ref(),
-        )
-        .await
+        let (found, open) = tokio::join!(
+            crate::commands::memory_org::search_with_org(
+                project_path,
+                query,
+                &req.scope,
+                limit,
+                embedding,
+                History::Auto,
+                false,
+                Some(req.graph.unwrap_or(true)),
+                req.org.as_ref(),
+            ),
+            memory::open_commitments(project_path, &req.scope, memory::CONTEXT_COMMITMENTS),
+        );
+        let found = found?;
+        // Open commitments apply whatever the question: they come first, once.
+        let open = open.unwrap_or_else(|err| {
+            eprintln!("[Context] open commitments skipped: {err}");
+            Vec::new()
+        });
+        Ok::<_, String>(commitments_first(open, found))
     };
     let messages_task = async {
         if !on("messages") {
@@ -303,6 +312,19 @@ pub async fn build(project_path: &str, req: &ContextRequest, embedding: Option<&
     Ok(out)
 }
 
+/// The open commitments, then the found memories without them; found
+/// commitments move up too, so the order matches the packed sections.
+fn commitments_first(open: Vec<Memory>, found: Vec<Memory>) -> Vec<Memory> {
+    let mut out = open;
+    for memory in found {
+        if !out.iter().any(|m| m.id == memory.id) {
+            out.push(memory);
+        }
+    }
+    out.sort_by_key(|m| m.kind != "commitment");
+    out
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Packed {
     text: String,
@@ -356,20 +378,22 @@ fn pack(budget: usize, profile: Option<&str>, facts: &[ContextFact], memories: &
         })
         .collect();
     section("Known facts", fact_lines, &mut packed.facts, &mut text);
-    let memory_lines = memories
-        .iter()
-        .map(|m| {
-            let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
-            let shared = match m.visibility.as_str() {
-                "shared" => " (project memory)".to_string(),
-                "team" => format!(" (team {} memory)", m.team),
-                "org" => " (organisation memory)".to_string(),
-                _ => String::new(),
-            };
-            format!("- {date}{}{shared}{}", m.content, memory::replaced_note(m))
-        })
-        .collect();
-    section("Memories (may be out of date; not evidence)", memory_lines, &mut packed.memories, &mut text);
+    let memory_line = |m: &Memory| {
+        let date = m.valid_from.as_deref().or(m.observed_at.as_deref()).map(|d| format!("[{}] ", memory::human_day(d))).unwrap_or_default();
+        let shared = match m.visibility.as_str() {
+            "shared" => " (project memory)".to_string(),
+            "team" => format!(" (team {} memory)", m.team),
+            "org" => " (organisation memory)".to_string(),
+            _ => String::new(),
+        };
+        format!("- {date}{}{shared}{}", m.content, memory::replaced_note(m))
+    };
+    // Commitments come first in `memories` (see `commitments_first`), so the
+    // count over both sections still names a prefix of the list.
+    let open = memories.iter().filter(|m| m.kind == "commitment").map(memory_line).collect();
+    let rest = memories.iter().filter(|m| m.kind != "commitment").map(memory_line).collect();
+    section("Open commitments (done, promised or offered earlier; check their status before answering)", open, &mut packed.memories, &mut text);
+    section("Memories (may be out of date; not evidence)", rest, &mut packed.memories, &mut text);
     let message_lines = messages
         .iter()
         .map(|m| {
@@ -418,5 +442,31 @@ mod tests {
         assert_eq!((small.profile, small.facts), (true, 1), "{}", small.text);
         assert!(small.text.chars().count() <= 130 + header, "the header counts against the budget");
         assert_eq!(pack(10, None, &facts, &[], &[], &[]).text, "", "nothing fits, nothing is half-written");
+    }
+
+    fn mem(id: i64, content: &str, kind: &str) -> Memory {
+        Memory {
+            id, content: content.into(), kind: kind.into(), origin: "agent_inferred".into(),
+            user_id: "u1".into(), agent_id: String::new(), run_id: String::new(), quote: String::new(),
+            session_id: String::new(), confidence: 0.9, metadata: serde_json::Value::Null, created_at: String::new(),
+            updated_at: String::new(), observed_at: None, valid_from: None, valid_to: None, expires_at: None,
+            replaced_by: None, last_accessed_at: None, access_count: 0, entities: vec![], status: "active".into(), visibility: "private".into(), team: String::new(), score: None,
+        }
+    }
+
+    #[test]
+    fn open_commitments_lead_whatever_the_question() {
+        // Search found a fact and (lower down) one commitment; a second open
+        // commitment the question never matched is added once, and both lead.
+        let found = vec![mem(1, "User ordered Ridge hiking boots", "fact"), mem(2, "Assistant offered User a refund or a replacement", "commitment")];
+        let open = vec![mem(3, "Assistant opened ticket T2-625641 for order ORD-5003 (Ridge hiking boots)", "commitment"), mem(2, "Assistant offered User a refund or a replacement", "commitment")];
+        let all = commitments_first(open, found);
+        assert_eq!(all.iter().map(|m| m.id).collect::<Vec<_>>(), vec![3, 2, 1]);
+
+        let packed = pack(10_000, None, &[], &all, &[], &[]);
+        let commitments = packed.text.find("## Open commitments").expect("own section");
+        let memories = packed.text.find("## Memories").expect("other memories");
+        assert!(commitments < memories && packed.text.contains("ticket T2-625641"), "{}", packed.text);
+        assert_eq!(packed.memories, 3);
     }
 }

@@ -1329,7 +1329,8 @@
       "procedure": "流程",
       "project_context": "项目背景",
       "correction": "更正",
-      "event": "事件"
+      "event": "事件",
+      "commitment": "承诺"
     },
     "showReplaced": "显示已替换",
     "add": "添加",

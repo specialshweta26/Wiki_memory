@@ -4,7 +4,7 @@ import { recallMemories } from "./loop.js"
 import { formatGraph, formatMemoryPrompt, formatSources, formatWiki } from "./prompt.js"
 import type { ChatTurn, Memory, MemoryEvent } from "./types.js"
 
-export const MEMORY_KINDS = ["fact", "preference", "procedure", "project_context", "correction", "event"] as const
+export const MEMORY_KINDS = ["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"] as const
 
 export interface JsonSchema {
   type: "object"
@@ -187,7 +187,7 @@ export class AgentMemory {
           type: "object",
           properties: {
             content: { type: "string", description: "One sentence to remember." },
-            kind: { type: "string", enum: MEMORY_KINDS, description: "preference, fact, correction, procedure, project_context, or event." },
+            kind: { type: "string", enum: MEMORY_KINDS, description: "preference, fact, correction, procedure, project_context, event, or commitment (something done, promised or offered for the user)." },
           },
           required: ["content"],
         },

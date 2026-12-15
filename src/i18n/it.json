@@ -1329,7 +1329,8 @@
       "procedure": "Procedura",
       "project_context": "Contesto del progetto",
       "correction": "Correzione",
-      "event": "Evento"
+      "event": "Evento",
+      "commitment": "Impegno"
     },
     "showReplaced": "Mostra sostituiti",
     "add": "Aggiungi",

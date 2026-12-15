@@ -50,7 +50,7 @@ SCHEMAS = {
     "Error": obj({"ok": {"type": "boolean", "const": False}, "error": S}, ["error"]),
     "Project": obj({"id": S, "name": S, "path": S, "current": B}),
     "Memory": obj({
-        "id": I, "content": S, "kind": {"type": "string", "enum": ["fact", "preference", "procedure", "project_context", "correction", "event"]},
+        "id": I, "content": S, "kind": {"type": "string", "enum": ["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"]},
         "origin": S, "userId": S, "agentId": S, "runId": S, "quote": S, "sessionId": S, "confidence": N, "metadata": ANY,
         "createdAt": S, "updatedAt": S, "validTo": {"type": ["string", "null"]}, "expiresAt": {"type": ["string", "null"]},
         "replacedBy": {"type": ["integer", "null"]}, "score": {"type": ["number", "null"]}, "observedAt": {"type": ["string", "null"]},

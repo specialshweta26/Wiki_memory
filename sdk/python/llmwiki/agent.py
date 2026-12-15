@@ -19,7 +19,7 @@ from llmwiki.loop import recall_memories
 from llmwiki.prompt import format_graph, format_memory_prompt, format_sources, format_wiki
 from llmwiki.types import ChatTurn, Memory, MemoryEvent
 
-MEMORY_KINDS = ("fact", "preference", "procedure", "project_context", "correction", "event")
+MEMORY_KINDS = ("fact", "preference", "procedure", "project_context", "correction", "event", "commitment")
 
 _QUERY = {"type": "object", "properties": {"query": {"type": "string", "description": "What to look for."}}, "required": ["query"]}
 
@@ -173,7 +173,7 @@ class AgentMemory:
                     "type": "object",
                     "properties": {
                         "content": {"type": "string", "description": "One sentence to remember."},
-                        "kind": {"type": "string", "enum": list(MEMORY_KINDS), "description": "preference, fact, correction, procedure, project_context, or event."},
+                        "kind": {"type": "string", "enum": list(MEMORY_KINDS), "description": "preference, fact, correction, procedure, project_context, event, or commitment (something done, promised or offered for the user)."},
                     },
                     "required": ["content"],
                 },
