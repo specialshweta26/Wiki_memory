@@ -4848,7 +4848,7 @@ fn handle_source_index_build(host: &dyn ApiHost, project_id: &str, body: &str) -
 
 /// `POST …/sync/{connector}` `{ table, upserts: [{id, title, content, url,
 /// updatedAt, folder, metadata}], deletes: [id] }`: idempotent record sync
-/// (see commands/source_sync.rs and plans/dlt-integration.md).
+/// (see commands/source_sync.rs).
 fn handle_source_sync(host: &dyn ApiHost, project_id: &str, connector: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,

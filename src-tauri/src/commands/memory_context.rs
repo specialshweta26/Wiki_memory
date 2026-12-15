@@ -1,5 +1,4 @@
-//! One call that returns what an agent should know before answering
-//! (plans/memory-graph-research.md, step 2).
+//! One call that returns what an agent should know before answering.
 //!
 //! `POST /projects/{id}/context {query, userId?, agentId?, runId?, maxTokens?, include?}`
 //! returns a ready-to-paste context block plus the structured items it was

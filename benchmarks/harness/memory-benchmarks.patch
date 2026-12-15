@@ -167,7 +167,7 @@ index 8e4bdb9..d0c1224 100644
 -                        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai")
 +    parser.add_argument("--backend", default="oss", choices=["oss", "cloud", "wiki", "cognee"],
 +                        help="Memory backend: 'oss' Mem0 self-hosted (default), 'cloud' api.mem0.ai, "
-+                             "'wiki' LLM Wiki web app server, 'cognee' Cognee library")
++                             "'wiki' Memoryx server, 'cognee' Cognee library")
 +    parser.add_argument("--chunk-size", type=int, default=1,
 +                        help="Messages per memory add call (same for every backend)")
 +    parser.add_argument("--context-char-budget", type=int, default=None,
@@ -431,7 +431,7 @@ index 396788d..766b912 100644
 -        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai",
 +        "--backend", default="oss", choices=["oss", "cloud", "wiki", "cognee"],
 +        help="Memory backend: 'oss' Mem0 self-hosted (default), 'cloud' api.mem0.ai, "
-+             "'wiki' LLM Wiki web app server, 'cognee' Cognee library",
++             "'wiki' Memoryx server, 'cognee' Cognee library",
 +    )
 +    parser.add_argument(
 +        "--chunk-size", type=int, default=2,

@@ -1,5 +1,4 @@
-//! Keeping the knowledge graph trustworthy (plans/reliable-knowledge-graph.md,
-//! gaps 4, 5 and 8).
+//! Keeping the knowledge graph trustworthy.
 //!
 //! - **Contradictions** (`check_conflicts`): a relation that holds one value
 //!   at a time (CEO, headquarters, price — the defaults below, plus ontology

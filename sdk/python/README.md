@@ -2,7 +2,7 @@
 
 Full setup, code, and a recorded run for each framework: [docs/integrations](../../docs/integrations/README.md).
 
-Python client for the Agilitas-Mind memory API. It follows the same loop as the Mem0 framework guides: search before the model runs, then add the turn. Wiki search, source passages, and the knowledge graph are separate calls so document evidence stays citable.
+Python client for the Memoryx memory API. It follows the same loop as the Mem0 framework guides: search before the model runs, then add the turn. Wiki search, source passages, and the knowledge graph are separate calls so document evidence stays citable.
 
 The desktop app must be running with the local HTTP API enabled, or you point the client at a hosted server.
 
@@ -83,20 +83,20 @@ Team and organisation memory: `client.add(content, visibility="shared")` writes 
 
 ## Sync any source with dlt
 
-`pip install -e "sdk/python[dlt]"`, then point any dlt source at Agilitas-Mind. Rows with `id`, `title`,
+`pip install -e "sdk/python[dlt]"`, then point any dlt source at Memoryx. Rows with `id`, `title`,
 `content`, `url` and `updated_at` become source files that are ingested into the wiki; unchanged rows are skipped,
 and rows marked deleted (dlt's `hard_delete` column) are removed with the wiki pages built from them.
 
 ```python
 import dlt
-from llmwiki.dlt import agilitas_mind
+from llmwiki.dlt import memoryx
 
 @dlt.resource(primary_key="id", write_disposition="merge", columns={"_deleted": {"data_type": "bool", "hard_delete": True}})
 def pages():
     yield {"id": "p1", "title": "Expense policy", "content": "Claims within 45 days.", "updated_at": "2026-11-05T00:00:00Z"}
     yield {"id": "p0", "_deleted": True}  # removed upstream
 
-dlt.pipeline("handbook", destination=agilitas_mind(connector="handbook")).run(pages())
+dlt.pipeline("handbook", destination=memoryx(connector="handbook")).run(pages())
 ```
 
 `mode="messages"` adds chat rows (`thread_id`, `speaker`, `text`, `sent_at`) to memory instead; a deleted message
@@ -137,7 +137,6 @@ LLM_WIKI_SERVER_URL=http://127.0.0.1:8080 LLM_WIKI_WORKER_TOKEN=... LLM_WIKI_CON
 
 A complete example
 that syncs a folder of notes is in [`examples/dlt_sync_folder.py`](examples/dlt_sync_folder.py); the design is in
-[`plans/dlt-integration.md`](../../plans/dlt-integration.md).
 
 ## LangChain
 

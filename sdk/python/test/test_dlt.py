@@ -109,7 +109,7 @@ class MappingTests(unittest.TestCase):
 @unittest.skipUnless(HAS_DLT, "dlt is not installed")
 class PipelineTests(unittest.TestCase):
     def test_three_runs_add_update_delete_then_nothing(self):
-        from llmwiki.dlt import agilitas_mind
+        from llmwiki.dlt import memoryx
 
         rounds = {
             1: [
@@ -132,7 +132,7 @@ class PipelineTests(unittest.TestCase):
                 def pages(cursor=dlt.sources.incremental("updated_at", initial_value="2020-01-01T00:00:00Z")):
                     yield from current
 
-                pipeline = dlt.pipeline("agilitas_test", destination=agilitas_mind(connector="notion", client=client), pipelines_dir=pipes)
+                pipeline = dlt.pipeline("memoryx_test", destination=memoryx(connector="notion", client=client), pipelines_dir=pipes)
                 pipeline.run(pages())
         self.assertEqual(len(client.syncs), 2, "the third run sends nothing")
         first, second = client.syncs
@@ -145,7 +145,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(changed["updatedAt"].startswith("2026-11-05T"), changed["updatedAt"])
 
     def test_messages_mode_adds_dated_threads(self):
-        from llmwiki.dlt import agilitas_mind
+        from llmwiki.dlt import memoryx
 
         client = FakeClient()
 
@@ -157,7 +157,7 @@ class PipelineTests(unittest.TestCase):
             ]
 
         with tempfile.TemporaryDirectory() as pipes:
-            dlt.pipeline("agilitas_msgs", destination=agilitas_mind(connector="slack", mode="messages", client=client), pipelines_dir=pipes).run(messages())
+            dlt.pipeline("memoryx_msgs", destination=memoryx(connector="slack", mode="messages", client=client), pipelines_dir=pipes).run(messages())
         self.assertEqual(len(client.adds), 1)
         call = client.adds[0]
         self.assertEqual((call["run_id"], call["session_id"]), ("slack", "slack:C1"))
@@ -166,7 +166,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in call["messages"]], ["1", "2"], "message ids travel so they can be forgotten")
 
     def test_messages_mode_forgets_deleted_messages(self):
-        from llmwiki.dlt import agilitas_mind
+        from llmwiki.dlt import memoryx
 
         client = FakeClient()
 
@@ -175,7 +175,7 @@ class PipelineTests(unittest.TestCase):
             yield [{"id": "m7", "_deleted": True}, {"id": "m8", "channel": "C1", "user": "Asha", "text": "New plan.", "ts": "2026-11-03T10:00:00Z", "_deleted": False}]
 
         with tempfile.TemporaryDirectory() as pipes:
-            dlt.pipeline("agilitas_forget", destination=agilitas_mind(connector="slack", mode="messages", client=client), pipelines_dir=pipes).run(messages())
+            dlt.pipeline("memoryx_forget", destination=memoryx(connector="slack", mode="messages", client=client), pipelines_dir=pipes).run(messages())
         self.assertEqual(client.forgotten, [{"ids": ["m7"], "user_id": "", "run_id": "slack"}])
         self.assertEqual([m["id"] for m in client.adds[0]["messages"]], ["m8"])
 
@@ -234,7 +234,7 @@ class RecordsTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_DLT, "dlt not installed")
     def test_records_mode_sends_tables_with_their_foreign_keys(self):
-        from llmwiki.dlt import agilitas_mind
+        from llmwiki.dlt import memoryx
 
         client = FakeClient()
 
@@ -251,7 +251,7 @@ class RecordsTests(unittest.TestCase):
         def orders():
             yield [{"id": 1, "title": "Order 1", "customer_id": "c1"}]
 
-        destination = agilitas_mind(
+        destination = memoryx(
             connector="crm",
             client=client,
             mode="records",

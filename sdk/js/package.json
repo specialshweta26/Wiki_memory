@@ -1,7 +1,7 @@
 {
   "name": "llm-wiki-client",
   "version": "0.2.0",
-  "description": "TypeScript client for Memoryx (Agilitas-Mind): agent memory, organisational knowledge, webhooks, and framework adapters.",
+  "description": "TypeScript client for Memoryx (Memoryx): agent memory, organisational knowledge, webhooks, and framework adapters.",
   "keywords": [
     "agent memory",
     "llm",

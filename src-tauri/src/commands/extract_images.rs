@@ -1,5 +1,5 @@
 //! Image extraction from PDF / PPTX / DOCX (Phase 1 of the multimodal
-//! pipeline; see plans/multimodal-images.md).
+//! pipeline).
 //!
 //! NO LLM calls happen in this module. Output is the raw extracted
 //! images as PNG-encoded base64 strings, ready for either:
@@ -26,9 +26,8 @@ use sha2::{Digest, Sha256};
 const MIN_FULL_PAGE_SKIP_RATIO: f32 = 0.5;
 const MAX_FULL_PAGE_SKIP_RATIO: f32 = 1.0;
 
-/// Filter knobs. The defaults mirror what's documented in
-/// plans/multimodal-images.md; callers (the TS layer wiring this up)
-/// will eventually surface them in Settings.
+/// Filter knobs; callers (the TS layer wiring this up) will eventually
+/// surface them in Settings.
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Skip images smaller than this on EITHER axis. 100×100 catches

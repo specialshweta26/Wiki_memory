@@ -1,13 +1,13 @@
-"""Load any dlt source into Agilitas-Mind and keep it in sync.
+"""Load any dlt source into Memoryx and keep it in sync.
 
 dlt (https://dlthub.com) handles extraction, auth, pagination and
 incremental cursors for hundreds of sources; this module is the last mile, a
-dlt destination that sends each batch to Agilitas-Mind::
+dlt destination that sends each batch to Memoryx::
 
     import dlt
-    from llmwiki.dlt import agilitas_mind
+    from llmwiki.dlt import memoryx
 
-    pipeline = dlt.pipeline("notion_handbook", destination=agilitas_mind(connector="notion"))
+    pipeline = dlt.pipeline("notion_handbook", destination=memoryx(connector="notion"))
     pipeline.run(notion_pages())
 
 Two modes:
@@ -393,7 +393,7 @@ def send_messages(client: MemoryClient, connector: str, rows: list[Mapping[str, 
     return calls
 
 
-def agilitas_mind(
+def memoryx(
     *,
     connector: str,
     project_id: str | None = None,
@@ -407,7 +407,7 @@ def agilitas_mind(
     records: Mapping[str, Mapping[str, Any]] | None = None,
     **mapping: Any,
 ) -> Any:
-    """A dlt destination that syncs every batch into Agilitas-Mind.
+    """A dlt destination that syncs every batch into Memoryx.
 
     ``connector`` names the source (lowercase, e.g. ``notion``); records land
     under ``raw/sources/<connector>/<table>/``. ``client`` defaults to a
@@ -432,14 +432,14 @@ def agilitas_mind(
 
     @dlt.destination(
         batch_size=batch_size,
-        name="agilitas_mind",
+        name="agilitas_mind",  # dlt keeps pipeline state under this name; unchanged so existing pipelines continue
         naming_convention="direct",
         max_table_nesting=0,
         skip_dlt_columns_and_tables=True,
         max_parallel_load_jobs=1,
         loader_parallelism_strategy="sequential",
     )
-    def agilitas_mind_destination(items: Any, table: Any) -> None:
+    def memoryx_destination(items: Any, table: Any) -> None:
         rows = [dict(item) for item in items]
         if on_table is not None:
             on_table(sync_table_name(table))
@@ -459,8 +459,12 @@ def agilitas_mind(
                 raise DestinationTerminalException(str(exc)) from exc
             raise
 
-    return agilitas_mind_destination
+    return memoryx_destination
 
+
+
+# The earlier name, kept so existing code keeps working.
+agilitas_mind = memoryx
 
 def sync_snapshot(
     data: Any,
@@ -488,7 +492,7 @@ def sync_snapshot(
     target = client or MemoryClient(project_id=project_id)
     run_id = f"run_{uuid.uuid4().hex}"
     tables: list[str] = []
-    destination = agilitas_mind(
+    destination = memoryx(
         connector=connector,
         client=target,
         run_id=run_id,

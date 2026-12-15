@@ -539,20 +539,20 @@ export class LlmWikiApiClient {
       })
     } catch (err) {
       const where = this.hosted ? `llm-wiki-server at ${this.baseUrl}` : "the desktop app"
-      throw new Error(`Agilitas-Mind API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
+      throw new Error(`Memoryx API request failed. Is ${where} running? ${err instanceof Error ? err.message : String(err)}`)
     }
 
     const text = await response.text()
     let json: Record<string, unknown>
     try {
-      json = text ? requireObject(JSON.parse(text), "Agilitas-Mind API response") : {}
+      json = text ? requireObject(JSON.parse(text), "Memoryx API response") : {}
     } catch (err) {
-      throw new Error(`Agilitas-Mind API returned non-JSON response (${response.status}): ${text.slice(0, 300)}${err instanceof Error ? ` (${err.message})` : ""}`)
+      throw new Error(`Memoryx API returned non-JSON response (${response.status}): ${text.slice(0, 300)}${err instanceof Error ? ` (${err.message})` : ""}`)
     }
 
     if (!response.ok || json.ok === false) {
       const message = typeof json.error === "string" ? json.error : response.statusText
-      throw new Error(`Agilitas-Mind API ${response.status}: ${message}`)
+      throw new Error(`Memoryx API ${response.status}: ${message}`)
     }
     return json
   }

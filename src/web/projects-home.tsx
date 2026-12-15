@@ -11,7 +11,6 @@ import type { WikiProject } from "@/types/wiki"
 /**
  * Projects home for the hosted web app (llm-wiki-server). People create,
  * share and open projects here; there are no folders to pick.
- * See plans/multi-user-collaboration.md.
  */
 
 type Visibility = "private" | "shared" | "org"

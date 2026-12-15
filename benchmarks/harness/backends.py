@@ -19,7 +19,7 @@ Backends
 Every backend receives exactly the harness's add calls (``--chunk-size``
 messages each); nothing is re-batched here.
 
-- ``wiki``:   LLM Wiki (Wiki_memory) web app server, agent API
+- ``wiki``:   Memoryx server, agent API
               (``/api/v1/agent/projects/{id}/memories``). Search returns
               extracted memories and the stored messages, merged by score.
 - ``cognee``: Cognee library, in process. Each add call becomes one
@@ -65,12 +65,12 @@ class _Base:
 
 
 # =============================================================================
-# LLM Wiki (web app server)
+# Memoryx (web app server)
 # =============================================================================
 
 
 class WikiMemoryClient(_Base):
-    """LLM Wiki web app server through its agent API (``lwk_`` key)."""
+    """Memoryx server through its agent API (``lwk_`` key)."""
 
     def __init__(
         self,

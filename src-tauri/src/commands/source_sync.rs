@@ -1,5 +1,5 @@
 //! Syncing records from outside sources (dlt pipelines, scripts) into a
-//! project's sources, idempotently. See plans/dlt-integration.md.
+//! project's sources, idempotently.
 //!
 //! `POST /projects/{id}/sync/{connector}` takes a batch for one table:
 //! records to add or update, and ids to forget. A ledger keyed by
@@ -420,8 +420,7 @@ pub async fn finish_snapshot(project_path: &str, connector: &str, req: &Snapshot
 
 /// `POST …/records/{connector}`: rows of one table, written to the knowledge
 /// graph directly (no LLM): each row an entity, each column a fact, each
-/// foreign key a relation to the row it names (plans/dlt-integration.md,
-/// phase 3). Rows go through the same ledger as documents, so unchanged rows
+/// foreign key a relation to the row it names. Rows go through the same ledger as documents, so unchanged rows
 /// are skipped, deletes and snapshot runs work the same, and each row is
 /// also a small source file whose passage is searchable.
 #[derive(Debug, Clone, Default, Deserialize)]

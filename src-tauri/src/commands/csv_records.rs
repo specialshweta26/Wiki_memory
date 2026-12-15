@@ -1,4 +1,4 @@
-//! CSV sources as structured records (plans/reliable-knowledge-graph.md, gap 1).
+//! CSV sources as structured records.
 //!
 //! A CSV dropped into a project's sources is a table, not prose: instead of
 //! LLM ingest, its rows go through records mode (`source_sync::sync_records`)

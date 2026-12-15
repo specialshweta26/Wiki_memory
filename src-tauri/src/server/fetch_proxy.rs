@@ -104,7 +104,7 @@ pub async fn fetch(url: &str) -> Result<Fetched, String> {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .user_agent("Mozilla/5.0 (compatible; Agilitas-Mind source import)")
+            .user_agent("Mozilla/5.0 (compatible; Memoryx source import)")
             .no_proxy();
         if host.parse::<IpAddr>().is_err() {
             builder = builder.resolve(&host, addr);

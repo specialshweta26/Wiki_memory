@@ -2617,7 +2617,7 @@ mod tests {
         let again = add_memory(&project, add("user prepares for the BA history exam in December!", &asha, "fact"), Some(&embedding)).await.unwrap();
         assert_eq!((again.event.as_str(), again.id), ("UPDATE", first.id), "same words refresh, not duplicate");
         add_memory(&project, add("Always cite page numbers", &asha, "preference"), Some(&embedding)).await.unwrap();
-        add_memory(&project, add("User works on the Agilitas MSA renewal", &ravi, "fact"), Some(&embedding)).await.unwrap();
+        add_memory(&project, add("User works on the Northwind MSA renewal", &ravi, "fact"), Some(&embedding)).await.unwrap();
 
         let found = search_memories(&project, "When is the history exam?", &asha, 5, Some(&embedding)).await.unwrap();
         assert_eq!(found.first().map(|m| m.id), Some(first.id));

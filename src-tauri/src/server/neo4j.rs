@@ -1,5 +1,5 @@
 //! Neo4j Community beside the server: the knowledge graph, queryable with
-//! Cypher (plans/memory-graph-research.md §9).
+//! Cypher.
 //!
 //! - **Starts with the server.** `LLM_WIKI_NEO4J` unset or `managed`: the
 //!   server runs Neo4j Community in Docker (container `llmwiki-neo4j`, image

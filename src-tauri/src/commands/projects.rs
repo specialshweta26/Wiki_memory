@@ -3,7 +3,6 @@
 //! a visibility: `private` (members only), `shared` (named people) or `org`
 //! (everyone in the organization can read). Storage is still one folder per
 //! project on the server; callers never see or choose it.
-//! See plans/multi-user-collaboration.md.
 
 use std::path::{Path, PathBuf};
 

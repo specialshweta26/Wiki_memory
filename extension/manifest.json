@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Agilitas-Mind Clipper",
+  "name": "Memoryx Clipper",
   "version": "0.1.0",
-  "description": "Clip web pages to your Agilitas-Mind knowledge base",
+  "description": "Clip web pages to your Memoryx knowledge base",
   "permissions": ["activeTab", "scripting", "storage"],
   "host_permissions": [
     "http://127.0.0.1:19827/*",
@@ -29,7 +29,7 @@
         "default": "Alt+Shift+L",
         "mac": "Command+Shift+L"
       },
-      "description": "Clip the current page to Agilitas-Mind"
+      "description": "Clip the current page to Memoryx"
     }
   },
   "icons": {

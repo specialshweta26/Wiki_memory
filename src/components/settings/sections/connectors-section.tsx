@@ -86,7 +86,7 @@ export async function runProbe(
  * Settings → Connectors: sources synced into this project on a schedule.
  * Every form is built from the catalog the connector runner publishes, so a
  * kind a developer adds (llmwiki.connectors.register_connector) shows up
- * here with its own fields. See plans/in-app-connectors.md.
+ * here with its own fields.
  */
 export function ConnectorsSection() {
   const { t } = useTranslation()

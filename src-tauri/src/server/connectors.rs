@@ -1,5 +1,5 @@
-//! Managed connectors (dlt integration, phase 2; see plans/dlt-integration.md
-//! and plans/in-app-connectors.md): sources configured in the web app that a
+//! Managed connectors (dlt integration, phase 2): sources configured in the
+//! web app that a
 //! connector runner (`python -m llmwiki.connector_worker`, started by the
 //! server itself when it can, see `connector_runner.rs`) syncs into a project
 //! through the same `…/sync/{connector}` API as any dlt pipeline.

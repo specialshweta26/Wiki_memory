@@ -1,4 +1,4 @@
-//! Background consolidation of memory (plans/memory-graph-research.md, step 4),
+//! Background consolidation of memory,
 //! in the spirit of "sleep-time" agents: work that keeps memory tidy runs
 //! between conversations, never while someone waits for an answer.
 //!

@@ -1,4 +1,4 @@
-//! Memories linked to the knowledge graph (plans/memory-graph-research.md, step 1).
+//! Memories linked to the knowledge graph.
 //!
 //! - Each memory is linked to the graph entities it is about
 //!   (`llmwiki_kg_memory_links`). The graph's own entities are reused: a memory

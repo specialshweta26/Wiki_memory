@@ -1,5 +1,5 @@
 /**
- * Connector forms built from the runner's catalog (plans/in-app-connectors.md).
+ * Connector forms built from the runner's catalog.
  * Nothing here knows a particular kind: fields, options, conditions and
  * probes all come from the catalog entry the connector runner published.
  */

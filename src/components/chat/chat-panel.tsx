@@ -1175,14 +1175,14 @@ export function ChatPanel() {
           .join("\n")
         const contextText = retrievedContext
           ? [
-              "You have access to the current Agilitas-Mind project context below. Use it as retrieved evidence when it is relevant.",
+              "You have access to the current Memoryx project context below. Use it as retrieved evidence when it is relevant.",
               "",
               retrievedContext,
               "",
               `User request: ${text}`,
             ].join("\n")
           : [
-              "No relevant Agilitas-Mind evidence was retrieved for this request.",
+              "No relevant Memoryx evidence was retrieved for this request.",
               "Answer the request directly with the selected CLI provider. Clearly distinguish general knowledge from project evidence.",
               "",
               `User request: ${text}`,
@@ -1200,7 +1200,7 @@ export function ChatPanel() {
         const finalMessages: LlmChatMessage[] = [
           {
             role: "system",
-            content: "Use retrieved Agilitas-Mind context when available. If none was retrieved, answer directly and do not imply that general knowledge came from the project.",
+            content: "Use retrieved Memoryx context when available. If none was retrieved, answer directly and do not imply that general knowledge came from the project.",
           },
           ...(sendOptions.historyOverride ?? chatMessagesToLLM(priorMessages)),
           { role: "user", content: userContent },

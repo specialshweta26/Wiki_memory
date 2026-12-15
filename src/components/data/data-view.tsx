@@ -67,7 +67,7 @@ function errorText(err: unknown): string {
 /**
  * Data: database schemas → business meaning → a governed ontology → the
  * knowledge graph; "what should I look at?" for a business question; and
- * lineage diagrams. plans/data-intelligence.md
+ * lineage diagrams.
  */
 export function DataView() {
   const { t } = useTranslation()

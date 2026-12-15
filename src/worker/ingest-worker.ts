@@ -2,7 +2,6 @@
  * Server-side wiki building. Claims ingest jobs from llm-wiki-server and runs
  * the same `autoIngest` the desktop app runs, acting as the user who queued
  * each job. Start with: node dist-worker/ingest-worker.js
- * See plans/multi-user-collaboration.md (phase 2).
  */
 import { autoIngest } from "@/lib/ingest"
 import { deleteSourceFiles } from "@/lib/source-lifecycle"

@@ -3,7 +3,7 @@
 # the import name stays `llmwiki`.
 name = "memoryx-sdk"
 version = "0.2.0"
-description = "Python client for Memoryx (Agilitas-Mind): agent memory, organisational knowledge, webhooks, and framework adapters."
+description = "Python client for Memoryx (Memoryx): agent memory, organisational knowledge, webhooks, and framework adapters."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "GPL-3.0-or-later" }

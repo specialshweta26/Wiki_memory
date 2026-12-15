@@ -3,7 +3,6 @@
  * (swapped in by the `server` build), but the server owns the queue and its
  * workers build the wiki, so imports keep running after the tab closes and
  * every member of the project sees the same progress.
- * See plans/multi-user-collaboration.md (phase 2).
  */
 import { listen } from "@tauri-apps/api/event"
 import { serverJson } from "@/web/shims/server"

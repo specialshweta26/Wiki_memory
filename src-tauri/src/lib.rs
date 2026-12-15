@@ -351,7 +351,7 @@ fn mcp_server_entry_path(app: tauri::AppHandle) -> Result<String, String> {
             }
         }
 
-        Err("MCP server entry was not found. Run `npm run mcp:build` from the Agilitas-Mind repository, then reopen Settings.".to_string())
+        Err("MCP server entry was not found. Run `npm run mcp:build` from the Memoryx repository, then reopen Settings.".to_string())
     })
 }
 
@@ -810,9 +810,9 @@ pub fn run() {
                             let confirmed = app
                                 .dialog()
                                 .message(
-                                    "Quit Agilitas-Mind? Choose Quit to exit. Choose Hide Window to keep background features running.",
+                                    "Quit Memoryx? Choose Quit to exit. Choose Hide Window to keep background features running.",
                                 )
-                                .title("Agilitas-Mind")
+                                .title("Memoryx")
                                 .buttons(MessageDialogButtons::OkCancelCustom(
                                     "Quit".to_string(),
                                     "Hide Window".to_string(),

@@ -66,8 +66,7 @@ export function coverageTone(pct: number): "good" | "warn" | "bad" {
 
 /**
  * Settings → Graph health: how trustworthy the knowledge graph is (sources
- * behind facts, contradictions, duplicates) and the tools to fix it
- * (plans/reliable-knowledge-graph.md, gaps 4, 5 and 8).
+ * behind facts, contradictions, duplicates) and the tools to fix it.
  */
 export function GraphHealthSection() {
   const { t } = useTranslation()

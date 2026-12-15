@@ -241,7 +241,7 @@ pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, q
 }
 
 /// Managed connectors for agents and scripts (the same operations as
-/// Settings → Connectors; see plans/in-app-connectors.md):
+/// Settings → Connectors:
 ///
 /// - `GET  connectors/catalog`: kinds on offer, their fields, runner state
 /// - `GET  projects/{id}/connectors`, `GET …/connectors/{cid}`
@@ -307,7 +307,7 @@ fn connectors_route(host: &ServerHost, method: &tiny_http::Method, parts: &[&str
     Some(result.map(ok).unwrap_or_else(fail))
 }
 
-/// Data intelligence for agents and scripts (plans/data-intelligence.md):
+/// Data intelligence for agents and scripts:
 ///
 /// - `GET  projects/{id}/data` (catalog, semantics, changes, KPIs, ontology)
 /// - `GET  …/data/lineage`, `GET …/data/ontology`

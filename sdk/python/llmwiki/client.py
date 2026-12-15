@@ -1,4 +1,4 @@
-"""HTTP client for the Agilitas-Mind project API.
+"""HTTP client for the Memoryx project API.
 
 Desktop and self-hosted servers live at ``/api/v1``. A hosted key that starts
 with ``lwk_`` uses ``/api/v1/agent``. ``LLM_WIKI_API_PREFIX`` overrides that.
@@ -862,15 +862,15 @@ class MemoryClient:
             payload = json.loads(response.body) if response.body else {}
         except json.JSONDecodeError as exc:
             raise LlmWikiError(
-                f"Agilitas-Mind API returned non-JSON response ({response.status}): {response.body[:300]}",
+                f"Memoryx API returned non-JSON response ({response.status}): {response.body[:300]}",
                 response.status,
             ) from exc
         if not isinstance(payload, dict):
-            raise LlmWikiError(f"Agilitas-Mind API returned a non-object response ({response.status})", response.status)
+            raise LlmWikiError(f"Memoryx API returned a non-object response ({response.status})", response.status)
         if response.status >= 400 or payload.get("ok") is False:
             message = payload.get("error")
             detail = message if isinstance(message, str) and message else f"HTTP {response.status}"
-            raise LlmWikiError(f"Agilitas-Mind API {response.status}: {detail}", response.status)
+            raise LlmWikiError(f"Memoryx API {response.status}: {detail}", response.status)
         return payload
 
     def _send(self, request: HttpRequest) -> HttpResponse:
@@ -884,7 +884,7 @@ class MemoryClient:
             return HttpResponse(status=exc.code, body=exc.read().decode())
         except urllib.error.URLError as exc:
             where = f"llm-wiki-server at {self.base_url}" if self.hosted else "the desktop app"
-            raise LlmWikiError(f"Agilitas-Mind API request failed. Is {where} running? {exc.reason}") from exc
+            raise LlmWikiError(f"Memoryx API request failed. Is {where} running? {exc.reason}") from exc
 
 
 def _first(*values: str | None) -> str | None:

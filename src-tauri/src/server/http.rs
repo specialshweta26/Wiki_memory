@@ -75,7 +75,7 @@ pub(super) async fn serve(config: Arc<ServerConfig>) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.bind))?;
     eprintln!(
-        "[server] Agilitas-Mind listening on http://{} (web files: {}; {} request handlers)",
+        "[server] Memoryx listening on http://{} (web files: {}; {} request handlers)",
         config.bind,
         config.web_dir.display(),
         config.workers.max(2)

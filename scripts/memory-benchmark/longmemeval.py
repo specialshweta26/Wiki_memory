@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LongMemEval-S for Agilitas-Mind's memory API (plans/memory-graph-research.md §6).
+"""LongMemEval-S for Memoryx's memory API (plans/memory-graph-research.md §6).
 
 Same pattern as locomo.py: each question's chat history (about 50 sessions
 between a user and an assistant) is fed session by session to

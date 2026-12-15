@@ -1,4 +1,4 @@
-//! Counts, sums and filters over synced records (plans/reliable-knowledge-graph.md, gap 7).
+//! Counts, sums and filters over synced records.
 //!
 //! Graph and vector search are poor at "how many open orders", "total order
 //! value per customer": they return a handful of similar passages, not every

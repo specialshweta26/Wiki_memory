@@ -42,7 +42,7 @@ async function checkConnection() {
     if (res.status === 401) throw new Error("Access token required or invalid");
     if (data.ok) {
       statusBar.className = "status connected";
-      statusBar.textContent = "✓ Connected to Agilitas-Mind";
+      statusBar.textContent = "✓ Connected to Memoryx";
       await loadProjects();
       return true;
     }
@@ -52,7 +52,7 @@ async function checkConnection() {
   statusBar.className = "status disconnected";
   statusBar.textContent = connectionError.includes("token")
     ? "✗ Access token required or invalid"
-    : "✗ Cannot connect to Agilitas-Mind"
+    : "✗ Cannot connect to Memoryx"
   statusBar.title = connectionError;
   clipBtn.disabled = true;
   projectSelect.innerHTML = '<option value="">App not running</option>';
@@ -120,7 +120,7 @@ async function sendClip() {
 
   clipBtn.disabled = true;
   statusBar.className = "status sending";
-  statusBar.textContent = "⏳ Sending to Agilitas-Mind...";
+  statusBar.textContent = "⏳ Sending to Memoryx...";
 
   try {
     const result = await clipperCore.submitClip({

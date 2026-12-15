@@ -672,7 +672,7 @@ def _first_items(values: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     endpoint = resource["endpoint"] if isinstance(resource, dict) else {"path": str(resource)}
     url = client["base_url"] + endpoint.get("path", "")
     params = "&".join(f"{quote(str(k))}={quote(str(v))}" for k, v in (endpoint.get("params") or {}).items())
-    request = urllib.request.Request(url + (f"?{params}" if params else ""), headers={"accept": "application/json", "user-agent": "agilitas-mind-connector"})
+    request = urllib.request.Request(url + (f"?{params}" if params else ""), headers={"accept": "application/json", "user-agent": "memoryx-connector"})
     auth = client.get("auth") or {}
     if auth.get("type") == "bearer":
         request.add_header("authorization", f"Bearer {auth.get('token')}")
@@ -754,7 +754,7 @@ def _github_test(values: dict[str, Any], ctx: Context) -> dict[str, Any]:
     import urllib.request
 
     config = github_config(values)
-    request = urllib.request.Request(config["client"]["base_url"].rstrip("/"), headers={"accept": "application/vnd.github+json", "user-agent": "agilitas-mind-connector"})
+    request = urllib.request.Request(config["client"]["base_url"].rstrip("/"), headers={"accept": "application/vnd.github+json", "user-agent": "memoryx-connector"})
     if values.get("token"):
         request.add_header("authorization", f"Bearer {values['token']}")
     with urllib.request.urlopen(request, timeout=20) as response:
@@ -871,7 +871,7 @@ def _mongodb_discover(values: dict[str, Any], ctx: Context) -> dict[str, Any]:
 
 
 def mapping_for(kind: ConnectorKind, values: dict[str, Any]) -> dict[str, Any]:
-    """How synced rows are mapped (``agilitas_mind`` arguments), from the form."""
+    """How synced rows are mapped (``memoryx`` arguments), from the form."""
     given = dict(values.get("mapping") or {})
     for key in ("id_column", "title_column", "url_column"):
         if values.get(key) and key not in given:

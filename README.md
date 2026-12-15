@@ -1,571 +1,195 @@
-# Agilitas-Mind
+<p align="center"><img src="logo.png" alt="Memoryx" width="120"></p>
+
+<h1 align="center">Memoryx</h1>
+
+<p align="center"><b>The memory layer for AI agents: an organisation brain and a brain for every user.</b></p>
 
 <p align="center">
-  <img src="logo.png" width="200" alt="Memoryx logo">
-</p>
-
-<p align="center">
-  <strong>A knowledge base and agent memory that build themselves.</strong><br>
-  An LLM reads your documents, builds a structured wiki, keeps it current, and remembers what your agents learn.
-</p>
-
-<p align="center">
-  <a href="#whats-new-in-agilitas-mind">What's new</a> •
-  <a href="#memory-benchmark-locomo">Benchmark</a> •
-  <a href="#what-is-this">What is this?</a> •
-  <a href="#what-we-changed--added">Features</a> •
-  <a href="#installation">Installation</a> •
-  <a href="#credits">Credits</a> •
-  <a href="#license">License</a>
+  <a href="#what-memoryx-gives-an-agent">Features</a> •
+  <a href="#quick-start">Quick start</a> •
+  <a href="#integrate-with-any-agent">Integrate</a> •
+  <a href="#security-and-guardrails">Security</a> •
+  <a href="#evaluation">Evaluation</a> •
+  <a href="#deploy">Deploy</a> •
+  <a href="#repository-layout">Layout</a>
 </p>
 
 ---
 
-## What's new in Agilitas-Mind
-
-Agilitas-Mind is a fork of [LLM Wiki](https://github.com/nashsu/llm_wiki) by nash_su. This fork adds a memory layer for
-agents, a team web app, and a measured comparison with other memory systems. The changes applied and committed in this
-repository:
-
-| Change | What it means |
-|---|---|
-| **Renamed to Agilitas-Mind** | The app, window and tray titles, web app, browser clipper, MCP server and SDK messages, docs and every translation now say Agilitas-Mind. The in-app update check and About page point to this repository. |
-| **Repository cleanup** | Removed a committed Python build folder (`sdk/python/llmwiki.egg-info`, now git-ignored), an unused screenshot, a one-off Ollama debug script, the superseded `cloud-storage/` prototype (the server's `LLM_WIKI_STORAGE` replaces it), and the Chinese, Japanese and Korean READMEs, which described the old product. |
-| **LoCoMo comparison with Mem0 and Cognee** | All three systems run through Mem0's own benchmark harness with identical settings. Results [below](#memory-benchmark-locomo) and in [`evals/locomo-comparison`](evals/locomo-comparison/README.md). |
-| **Agent memory** | `POST /projects/{id}/memories` learns from conversations; search returns extracted memories next to the messages as written; `memories/answer` answers multi-session and date questions. |
-| **Event time, history and recency** | Memories record when they were said and when they became true (send `timestamp`, or start a message with its date). Replaced memories stay searchable, marked and ranked lower, and count fully for questions about the past. Ranking favours recently used memories, never dampening preferences, procedures or corrections. [Details](plans/memory-and-learning.md#6b-event-time-history-and-recency-2026-12-03). |
-| **dlt sync** | Any [dlt](https://dlthub.com) source (Notion, Slack, Google Drive, SQL, REST APIs, folders) syncs into a project with `llmwiki.dlt.agilitas_mind(...)`: new and changed records are ingested, unchanged ones skipped, deleted ones removed with the wiki pages built from them. Records mode writes table rows (CRM, SQL, CSV files) straight into the knowledge graph, with foreign keys as relations and no LLM; SQL databases can be synced on a schedule from Settings → Connectors; chat answers counts and totals over synced tables exactly, and Settings → Graph health shows source coverage, contradictions and duplicates (with merge and undo). In the web app, Settings → Connectors runs folder and REST API sources on a schedule through a connector worker. [Details](plans/dlt-integration.md). |
-| **Memory in the app** | A Memory view in the sidebar (search, filters, profile, edit, history, export), Settings → Memory (learn from chats, ask before keeping inferred memories, delete all), proposed memories in the Review tab, and "Remembered" / "Used memory" chips in chat. |
-| **Entities, profiles and async adds** | Memories know who and what they are about, a third ranking signal next to meaning and keywords, and the extractor checks everything known about the people named before deciding what a new fact replaces. `GET …/memories/profile` folds a person's memories into one cached profile. `async: true` adds return an event id at once. Search takes `maxTokens` and `rerank`. [Details](plans/memory-and-learning.md#6c-entities-profiles-trust-async-adds-expiry-and-budgets-2026-12-03). |
-| **Agent SDKs and framework guides** | Python and TypeScript clients with `AgentMemory` and tools for LangChain, LangGraph, OpenAI Agents, CrewAI, Mastra and raw model clients ([guides](docs/integrations/README.md)). |
-| **Team web app** | `llm-wiki-server` serves the app to a browser with sign-in, organizations, Postgres/pgvector and per-person `lwk_` agent keys ([see below](#team-web-app)). |
-| **Evidence map** | The knowledge graph is grouped into fields, clusters and categories, with each source document as its own area. |
-
-**Names kept for compatibility.** Renaming these would break existing installs, saved projects, API clients and
-deployments, so they keep their original spelling: `LLM_WIKI_*` environment variables, the `X-LLM-Wiki-Token` header,
-`lwk_` API keys, the `.llm-wiki/` folder inside every project, the app id `com.llmwiki.app` (where your settings are
-stored), the `llmwiki` Python package and `llm-wiki-client` npm package, the `llm-wiki` MCP server id, and the
-`llm-wiki` / `llm-wiki-server` binaries.
-
-## Memory benchmark (LoCoMo)
-
-All 10 LoCoMo conversations, 1,540 questions, run with
-[Mem0's open benchmark harness](https://github.com/mem0ai/memory-benchmarks). Every system got the same dated messages
-in 2-message add calls, gpt-4o-mini for extraction, answers and judging, text-embedding-3-small, and the same
-8,000-character answer context. J score is the share of answers the judge marks correct.
-
-| System | Single-hop | Multi-hop | Open-domain | Temporal | Overall | Retrieval latency p50 | p95 |
-|---|---|---|---|---|---|---|---|
-| Mem0 (OSS 2.2.1) | 92.4 | **93.3** | 81.2 | 72.9 | 87.8 | **604 ms** | 7,904 ms |
-| **Agilitas-Mind (web app)** | **94.5** | 90.1 | **83.3** | **88.5** | **91.8** | 614 ms | **884 ms** |
-| Cognee (1.6.11) | 89.9 | 83.3 | 76.0 | 83.5 | 86.5 | 1,286 ms | 4,707 ms |
-
-One run per system. Mem0's self-hosted version resolves "yesterday" against the clock at ingest time rather than the
-message date, which explains most of its Temporal gap. Latency was measured while other conversations were still being
-ingested. Method, caveats, scripts, the harness patch and every per-question output:
-[`evals/locomo-comparison`](evals/locomo-comparison/README.md).
-
----
-
-<p align="center">
-  <img src="assets/overview.jpg" width="100%" alt="Overview">
-</p>
-
-## Features
-
-- **Two-Step Chain-of-Thought Ingest** — LLM analyzes first, then generates wiki pages with source traceability and incremental cache
-- **Multimodal Image Ingestion** — extract embedded images from PDFs, generate factual captions with a vision LLM, surface them in image-aware search results with lightbox preview and jump-to-source
-- **Multi-format Document Parsing** — ingest PDF, Office documents, EPUB/MOBI, Org mode, images, media, web clips, and batches of URLs, with built-in, cloud, or local MinerU PDF processing
-- **Flexible Model Configuration** — configure models per project, route Chat and Ingest independently, and manage custom providers, headers, and streaming output
-- **Source-grounded Retrieval** — use Read Sources Only mode to answer exclusively from original imported material
-- **Project Management & Migration** — export and import complete project archives across devices, and rebuild the Wiki index from existing pages
-- **4-Signal Knowledge Graph** — relevance model with direct links, source overlap, Adamic-Adar, and type affinity
-- **Louvain Community Detection** — automatic knowledge cluster discovery with cohesion scoring
-- **Graph Insights** — surprising connections and knowledge gaps with one-click Deep Research
-- **Vector Semantic Search** — optional embedding-based retrieval via LanceDB, supports any OpenAI-compatible endpoint
-- **Persistent Ingest Queue** — serial processing with crash recovery, cancel, retry, and progress visualization
-- **Folder Import** — recursive folder import preserving directory structure, folder context as LLM classification hint
-- **Source Folder Auto-Watch** — detects external changes in `raw/sources/` and keeps ingest/delete cleanup in sync
-- **Deep Research** — LLM-optimized search topics, multi-query web search via Tavily, SerpApi, or SearXNG, auto-ingest results into wiki
-- **Rust Backend Chat Agent** — tool-using chat runtime with wiki/source/graph/web retrieval, workspace file generation, shell approval, cancellation, and streaming tool events
-- **Agent Skills** — scan and enable local `SKILL.md` folders, select skills with `/skill`, and let the Agent read skill instructions on demand
-- **Generated Outputs Preview** — Agent-created Markdown, HTML, images, and other workspace files appear as outputs with preview and quick folder access
-- **Mermaid Diagram Rendering** — render Mermaid code blocks directly in chat and preview, with compact syntax-error cards instead of raw parser output
-- **Async Review System** — LLM flags items for human judgment, predefined actions, pre-generated search queries
-- **Chrome Web Clipper** — one-click web page capture with auto-ingest into knowledge base
-- **Local HTTP API + MCP Server + AI Agent Skill** — built-in `127.0.0.1:19828` JSON API and bundled MCP server for hybrid search, file read, graph traversal, and source rescan; ready-made [agent skill](https://github.com/nashsu/llm_wiki_skill) installs into Claude Code / Codex with one command (`npx skills add …`)
-- **Agent Memory** — memories extracted from conversations, searched next to the messages as written, with an answer step for multi-session and date questions ([benchmark](#memory-benchmark-locomo))
-- **Team Web App** — the same app in a browser for an organization, with sign-in, shared projects, Postgres/pgvector and per-person agent keys
-
-## What is this?
-
-Agilitas-Mind is a cross-platform desktop application and team web app that turns your documents into an organized, interlinked knowledge base — automatically. Instead of traditional RAG (retrieve-and-answer from scratch every time), the LLM **incrementally builds and maintains a persistent wiki** from your sources. Knowledge is compiled once and kept current, not re-derived on every query. Agents connected to it also get a long-term memory of what each user told them.
-
-<p align="center">
-  <img src="assets/llm_wiki_arch.jpg" width="100%" alt="Agilitas-Mind Architecture">
-</p>
-
-## Credits
-
-- **Andrej Karpathy** — the foundational methodology, the [LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (copied here as [`llm-wiki.md`](llm-wiki.md)), which describes using LLMs to incrementally build and maintain a personal wiki.
-- **nash_su** — [LLM Wiki](https://github.com/nashsu/llm_wiki), the desktop application this project is forked from, which implemented the pattern with the features described below. Copyright notices are kept in [LICENSE](LICENSE).
-- **Agilitas-Mind** adds the agent memory layer, team web app, SDKs and benchmarks listed in [What's new](#whats-new-in-agilitas-mind).
-
-## What We Kept from the Original
-
-The core architecture follows Karpathy's design faithfully:
-
-- **Three-layer architecture**: Raw Sources (immutable) → Wiki (LLM-generated) → Schema (rules & config)
-- **Three core operations**: Ingest, Query, Lint
-- **index.md** as the content catalog and LLM navigation entry point
-- **log.md** as the chronological operation record with parseable format
-- **[[wikilink]]** syntax for cross-references
-- **YAML frontmatter** on every wiki page
-- **Obsidian compatibility** — the wiki directory works as an Obsidian vault
-- **Human curates, LLM maintains** — the fundamental role division
-
-<p align="center">
-  <img src="assets/5-obsidian_compatibility.jpg" width="100%" alt="Obsidian Compatibility">
-</p>
-
-## What We Changed & Added
-
-### 1. From CLI to Desktop Application
-
-The original is an abstract pattern document designed to be copy-pasted to an LLM agent. We built it into a **full cross-platform desktop application** with:
-- **Three-column layout**: Knowledge Tree / File Tree (left) + Chat (center) + Preview (right)
-- **Icon sidebar** for switching between Wiki, Sources, Search, Graph, Lint, Review, Deep Research, Settings
-- **Custom resizable panels** — drag-to-resize left and right panels with min/max constraints
-- **Activity panel** — real-time processing status showing file-by-file ingest progress
-- **All state persisted** — conversations, settings, review items, project config survive restarts
-- **Scenario templates** — Research, Reading, Personal Growth, Business, General — each pre-configures purpose.md and schema.md
-
-### 2. Purpose.md — The Wiki's Soul
-
-The original has Schema (how the wiki works) but no formal place for **why** the wiki exists. We added `purpose.md`:
-- Defines goals, key questions, research scope, evolving thesis
-- LLM reads it during every ingest and query for context
-- LLM can suggest updates based on usage patterns
-- Different from schema — schema is structural rules, purpose is directional intent
-
-### 3. Two-Step Chain-of-Thought Ingest
-
-The original describes a single-step ingest where the LLM reads and writes simultaneously. We split it into **two sequential LLM calls** for significantly better quality:
-
-```
-Step 1 (Analysis): LLM reads source → structured analysis
-  - Key entities, concepts, arguments
-  - Connections to existing wiki content
-  - Contradictions & tensions with existing knowledge
-  - Recommendations for wiki structure
-
-Step 2 (Generation): LLM takes analysis → generates wiki files
-  - Source summary with frontmatter (type, title, sources[])
-  - Entity pages, concept pages with cross-references
-  - Updated index.md, log.md, overview.md
-  - Review items for human judgment
-  - Search queries for Deep Research
-```
-
-Additional ingest enhancements beyond the original:
-- **SHA256 incremental cache** — source file content is hashed before ingest; unchanged files are skipped automatically, saving LLM tokens and time
-- **Persistent ingest queue** — serial processing prevents concurrent LLM calls; queue persisted to disk, survives app restart; failed tasks auto-retry up to 3 times
-- **Folder import** — recursive folder import preserving directory structure; folder path passed to LLM as classification context (e.g., "papers > energy" helps categorize content)
-- **Source folder auto-watch** — files added, edited, or deleted in `raw/sources/` outside the app are picked up automatically and reuse the same ingest/delete lifecycle as in-app actions
-- **Queue visualization** — Activity Panel shows progress bar, pending/processing/failed tasks with cancel and retry buttons
-- **Auto-embedding** — when vector search is enabled, new pages are automatically embedded after ingest
-- **Source traceability** — every generated wiki page includes a `sources: []` field in YAML frontmatter, linking back to the raw source files that contributed to it
-- **overview.md auto-update** — global summary page regenerated on every ingest to reflect the latest state of the wiki
-- **Guaranteed source summary** — fallback ensures a source summary page is always created, even if the LLM omits it
-- **Language-aware generation** — LLM responds in the user's configured language (English or Chinese)
-- **Progressive Sources view** — large source folders render progressively while scrolling, keeping big source collections responsive
-
-### 4. Knowledge Graph with Relevance Model
-
-<p align="center">
-  <img src="assets/3-knowledge_graph.jpg" width="100%" alt="Knowledge Graph">
-</p>
-
-The original mentions `[[wikilinks]]` for cross-references but has no graph analysis. We built a **full knowledge graph visualization and relevance engine**:
-
-**4-Signal Relevance Model:**
-| Signal | Weight | Description |
-|--------|--------|-------------|
-| Direct link | ×3.0 | Pages linked via `[[wikilinks]]` |
-| Source overlap | ×4.0 | Pages sharing the same raw source (via frontmatter `sources[]`) |
-| Adamic-Adar | ×1.5 | Pages sharing common neighbors (weighted by neighbor degree) |
-| Type affinity | ×1.0 | Bonus for same page type (entity↔entity, concept↔concept) |
-
-**Graph Visualization (sigma.js + graphology + ForceAtlas2):**
-- Node colors by page type or community, sizes scaled by link count (√ scaling)
-- Edge thickness and color by relevance weight (green=strong, gray=weak)
-- Hover interaction: neighbors stay visible, non-neighbors dim, edges highlight with relevance score label
-- Zoom controls (ZoomIn, ZoomOut, Fit-to-screen)
-- Position caching prevents layout jumps when data updates
-- Legend switches between type counts and community info based on coloring mode
-
-### 5. Louvain Community Detection
-
-Not in the original. Automatic discovery of knowledge clusters using the **Louvain algorithm** (graphology-communities-louvain):
-
-- **Auto-clustering** — discovers which pages naturally group together based on link topology, independent of predefined page types
-- **Type / Community toggle** — switch between coloring nodes by page type (entity, concept, source...) or by discovered knowledge cluster
-- **Cohesion scoring** — each community scored by intra-edge density (actual edges / possible edges); low-cohesion clusters (< 0.15) flagged with warning
-- **12-color palette** — distinct visual separation between clusters
-- **Community legend** — shows top node label, member count, and cohesion per cluster
-
-<p align="center">
-  <img src="assets/kg_community.jpg" width="100%" alt="Louvain Community Detection">
-</p>
-
-### 6. Graph Insights — Surprising Connections & Knowledge Gaps
-
-Not in the original. The system **automatically analyzes graph structure** to surface actionable insights:
-
-**Surprising Connections:**
-- Detects unexpected relationships: cross-community edges, cross-type links, peripheral↔hub couplings
-- Composite surprise score ranks the most noteworthy connections
-- Dismissable — mark connections as reviewed so they don't reappear
-
-**Knowledge Gaps:**
-- **Isolated pages** (degree ≤ 1) — pages with few or no connections to the rest of the wiki
-- **Sparse communities** (cohesion < 0.15, ≥ 3 pages) — knowledge areas with weak internal cross-references
-- **Bridge nodes** (connecting 3+ clusters) — critical junction pages that hold multiple knowledge areas together
-
-**Interactive:**
-- Click any insight card to **highlight** corresponding nodes and edges in the graph; click again to deselect
-- Knowledge gaps and bridge nodes have a **Deep Research button** — triggers LLM-optimized research with domain-aware topics (reads overview.md + purpose.md for context)
-- Research topic shown in **editable confirmation dialog** before starting — user can refine topic and search queries
-
-<p align="center">
-  <img src="assets/kg_insights.jpg" width="100%" alt="Graph Insights">
-</p>
-
-### 7. Optimized Query Retrieval Pipeline
-
-The original describes a simple query where the LLM reads relevant pages. We built a **multi-phase retrieval pipeline** with optional vector search and budget control:
-
-```
-Phase 1: Tokenized Search
-  - English: word splitting + stop word removal
-  - Chinese: CJK bigram tokenization (每个 → [每个, 个…])
-  - Title match bonus (+10 score)
-  - Searches both wiki/ and raw/sources/
-
-Phase 1.5: Vector Semantic Search (optional)
-  - Embedding via any OpenAI-compatible /v1/embeddings endpoint
-  - Stored in LanceDB (Rust backend) for fast ANN retrieval
-  - Cosine similarity finds semantically related pages even without keyword overlap
-  - Results merged into search: boosts existing matches + adds new discoveries
-
-Phase 2: Graph Expansion
-  - Top search results used as seed nodes
-  - 4-signal relevance model finds related pages
-  - 2-hop traversal with decay for deeper connections
-
-Phase 3: Budget Control
-  - Configurable context window: 4K → 1M tokens
-  - Proportional allocation: 60% wiki pages, 20% chat history, 5% index, 15% system
-  - Pages prioritized by combined search + graph relevance score
-
-Phase 4: Context Assembly
-  - Numbered pages with full content (not just summaries)
-  - System prompt includes: purpose.md, language rules, citation format, index.md
-  - LLM instructed to cite pages by number: [1], [2], etc.
-```
-
-**Vector Search** is fully optional — disabled by default, enabled in Settings with independent endpoint, API key, and model configuration. When disabled, the pipeline falls back to tokenized search + graph expansion. Benchmark: overall recall improved from 58.2% to 71.4% with vector search enabled.
-
-### 8. Multi-Conversation Chat with Persistence
-
-The original has a single query interface. We built **full multi-conversation support**:
-
-- **Independent chat sessions** — create, rename, delete conversations
-- **Conversation sidebar** — quick switching between topics
-- **Per-conversation persistence** — each conversation saved to `.llm-wiki/chats/{id}.json`
-- **Configurable history depth** — limit how many messages are sent as context (default: 10)
-- **Cited references panel** — collapsible section on each response showing which wiki pages were used, grouped by type with icons
-- **Reference persistence** — cited pages stored directly in message data, stable across restarts
-- **Regenerate** — re-generate the last response with one click (removes last assistant + user message pair, re-sends)
-- **Save to Wiki** — archive valuable answers to `wiki/queries/`, then auto-ingest to extract entities/concepts into the knowledge network
-
-### 9. Rust Backend Chat Agent & Skills
-
-Not in the original. Chat now runs through a Rust backend Agent runtime rather than a browser-only TypeScript loop:
-
-- **Tool-using Agent** — can choose wiki search, source search, graph search, web search, AnyTXT, workspace file tools, approved shell commands, and skill file reads
-- **Skill management** — scan project and user skill folders, enable or disable skills, and pick a skill per conversation with `/skill` completion
-- **Generated workspace outputs** — files produced by Agent tools are kept under `agent-workspace/`, shown as generated outputs, and can be previewed or opened from the chat
-- **User interaction forms** — skills can ask for structured user input such as single choice, multiple choice, or free text without hardcoding skill-specific UI
-- **Safer execution model** — project workspace commands can continue smoothly, while external shell commands still require explicit approval
-
-### 10. Thinking / Reasoning Display
-
-Not in the original. For LLMs that emit `<think>` blocks (DeepSeek, QwQ, etc.):
-
-- **Streaming thinking** — rolling 5-line display with opacity fade during generation
-- **Collapsed by default** — thinking blocks hidden after completion, click to expand
-- **Visual separation** — thinking content shown in distinct style, separate from the main response
-
-### 11. Markdown Rendering: KaTeX Math & Mermaid Diagrams
-
-Not in the original. Rich Markdown rendering across chat and preview:
-
-- **KaTeX rendering** — inline `$...$` and block `$$...$$` formulas rendered via remark-math + rehype-katex
-- **Milkdown math plugin** — preview editor renders math natively via @milkdown/plugin-math
-- **Auto-detection** — bare `\begin{aligned}` and other LaTeX environments automatically wrapped with `$$` delimiters
-- **Unicode fallback** — 100+ symbol mappings (α, ∑, →, ≤, etc.) for simple inline notation outside math blocks
-- **Mermaid code blocks** — fenced `mermaid` diagrams render directly as flowcharts, sequence diagrams, and other Mermaid-supported visuals
-- **Compact Mermaid errors** — syntax failures are captured inside a small error card instead of spilling raw parser output into the chat
-
-### 12. Review System (Async Human-in-the-Loop)
-
-The original suggests staying involved during ingest. We added an **asynchronous review queue**:
-
-- LLM flags items needing human judgment during ingest
-- **Predefined action types**: Create Page, Deep Research, Skip — constrained to prevent LLM hallucination of arbitrary actions
-- **Search queries generated at ingest time** — LLM pre-generates optimized web search queries for each review item
-- User handles reviews at their convenience — doesn't block ingest
-
-### 13. Deep Research
-
-<p align="center">
-  <img src="assets/1-deepresearch.jpg" width="100%" alt="Deep Research">
-</p>
-
-Not in the original. When the LLM identifies knowledge gaps:
-
-- **Web search** via Tavily, SerpApi, or SearXNG finds relevant sources with full content extraction (no truncation)
-- **Provider-specific configuration** — Tavily and SerpApi use independent API keys; SerpApi supports selectable engines, while SearXNG uses a configured instance URL and search categories
-- **Multiple search queries** per topic — LLM-generated at ingest time, optimized for search engines
-- **LLM-optimized research topics** — when triggered from Graph Insights, LLM reads overview.md + purpose.md to generate domain-specific topics and queries (not generic keywords)
-- **User confirmation dialog** — editable topic and search queries shown for review before research starts
-- **LLM synthesizes** findings into a wiki research page with cross-references to existing wiki
-- **Thinking display** — `<think>` blocks shown as collapsible sections during synthesis, auto-scroll to latest content
-- **Auto-ingest** — research results automatically processed to extract entities/concepts into the wiki
-- **Task queue** with 3 concurrent tasks
-- **Research Panel** — dedicated sidebar panel with dynamic height, real-time streaming progress
-
-### 14. Browser Extension (Web Clipper)
-
-<p align="center">
-  <img src="assets/4-chrome_extension_webclipper.jpg" width="100%" alt="Chrome Extension Web Clipper">
-</p>
-
-The original mentions Obsidian Web Clipper. We built a **dedicated Chrome Extension** (Manifest V3):
-
-- **Mozilla Readability.js** for accurate article extraction (strips ads, nav, sidebars)
-- **Turndown.js** for HTML → Markdown conversion with table support
-- **Project picker** — choose which wiki to clip into (supports multi-project)
-- **Local HTTP API** (port 19827, tiny_http) — Extension ↔ App communication
-- **Auto-ingest** — clipped content automatically triggers the two-step ingest pipeline
-- **Clip watcher** — polls every 3 seconds for new clips, processes automatically
-- **Offline preview** — shows extracted content even when app is not running
-
-### 15. Multi-format Document Support
-
-The original focuses on text/markdown. We support structured extraction preserving document semantics:
-
-| Format | Method |
-|--------|--------|
-| PDF | Built-in pdf-extract (Rust) with file caching; optional MinerU Cloud, Local API, or Pipeline parsing for complex layouts |
-| DOCX | docx-rs — headings, bold/italic, lists, tables → structured Markdown |
-| PPTX | ZIP + XML — slide-by-slide extraction with heading/list structure |
-| XLSX/XLS/ODS | calamine — proper cell types, multi-sheet support, Markdown tables |
-| EPUB/MOBI | Electronic book metadata, chapters, and body text → ingest-ready content |
-| Images | Native preview (png, jpg, gif, webp, svg, etc.) |
-| Video/Audio | Built-in player |
-| Web clips | Readability.js + Turndown.js → clean Markdown |
-
-> MinerU is optional. Use MinerU Cloud, an official Local API endpoint, or Local Pipeline mode for complex PDFs. Local modes keep processing on your machine, and extracted images are stored in the project-managed `wiki/media` directory. If MinerU fails, Agilitas-Mind falls back to the built-in parser.
-
-### 16. File Deletion with Cascade Cleanup
-
-The original has no deletion mechanism. We added **intelligent cascade deletion**:
-
-- Deleting a source file removes its wiki summary page
-- **3-method matching** finds related wiki pages: frontmatter `sources[]` field, source summary page name, frontmatter section references
-- **Shared entity preservation** — entity/concept pages linked to multiple sources only have the deleted source removed from their `sources[]` array, not deleted entirely
-- **Index cleanup** — removed pages are purged from index.md
-- **Wikilink cleanup** — dead `[[wikilinks]]` to deleted pages are removed from remaining wiki pages
-
-### 17. Configurable Context Window
-
-Not in the original. Users can configure how much context the LLM receives:
-
-- **Slider from 4K to 1M tokens** — adapts to different LLM capabilities
-- **Proportional budget allocation** — larger windows get proportionally more wiki content
-- **60/20/5/15 split** — wiki pages / chat history / index / system prompt
-
-### 18. Cross-Platform Compatibility
-
-The original is platform-agnostic (abstract pattern). We handle concrete cross-platform concerns:
-
-- **Path normalization** — unified `normalizePath()` used across 22+ files, backslash → forward slash
-- **Unicode-safe string handling** — char-based slicing instead of byte-based (prevents crashes on CJK filenames)
-- **macOS close-to-hide** — close button hides window (app stays running in background), click dock icon to restore, Cmd+Q to quit
-- **Windows/Linux close confirmation** — confirmation dialog before quitting to prevent accidental data loss
-- **Tauri v2** — native desktop on macOS, Windows, Linux
-- **GitHub Actions CI/CD** — automated builds for macOS (Apple Silicon), Windows (.msi), Linux (.deb / .AppImage)
-
-### 19. Other Additions
-
-- **i18n** — English + Chinese interface (react-i18next)
-- **Settings persistence** — LLM provider, API key, model, context size, language saved via Tauri Store
-- **Obsidian config** — auto-generated `.obsidian/` directory with recommended settings
-- **Markdown rendering** — GFM tables with borders, proper code blocks, wikilink processing in chat and preview
-- **Multi-provider LLM support** — OpenAI, Anthropic, Google, Ollama, Custom — each with provider-specific streaming and headers
-- **Configurable LLM timeout** — adjust request timeouts for slow local models and long-running operations
-- **Configurable Firecrawl** — optional API key and custom Base URL for hosted or self-hosted services
-- **Collapsible file sidebar** — collapse Knowledge/Files navigation while preserving its state
-- **Project maintenance** — ZIP export/import for migration and deterministic `wiki/index.md` rebuilding
-- **dataVersion signaling** — graph and UI automatically refresh when wiki content changes
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Desktop | Tauri v2 (Rust backend) |
-| Frontend | React 19 + TypeScript + Vite |
-| UI | shadcn/ui + Tailwind CSS v4 |
-| Editor | Milkdown (ProseMirror-based WYSIWYG) |
-| Graph | sigma.js + graphology + ForceAtlas2 |
-| Search | Tokenized search + graph relevance + optional vector (LanceDB) |
-| Vector DB | LanceDB (Rust, embedded, optional) |
-| Documents | pdf-extract + MinerU Cloud/Local + docx-rs + calamine + EPUB/MOBI extraction |
-| i18n | react-i18next |
-| State | Zustand |
-| LLM | Streaming fetch (OpenAI, Anthropic, Google, Ollama, Custom) |
-| Web Search | Tavily, SerpApi, SearXNG JSON API |
-
-## Installation
-
-### Pre-built Binaries
-
-Download from [Releases](https://github.com/specialshweta26/Wiki_memory/releases) (built by the GitHub Actions workflow on a version tag):
-- **macOS**: `.dmg` (Apple Silicon)
-- **Windows**: `.msi`
-- **Linux**: `.deb` / `.AppImage`
-
-### Build from Source
+Memoryx gives AI agents two kinds of memory, served over one API:
+
+| | What it holds | Who sees it |
+|---|---|---|
+| **Organisation brain** | Your documents (SOPs, policies, manuals, data) compiled into a wiki, searchable source passages with citations, an evidence-backed knowledge graph, and approved organisation and team memory | Everyone the project is shared with, every agent |
+| **User brain** | What each person told an agent: preferences, facts, corrections, earlier conversations, what the agent promised them | That person only (kept apart per end user) |
+
+Agents read both before answering and write back what they learn. Memoryx
+does the hard parts on the server: extracting memories from chats, resolving
+contradictions, versions and validity over time, keeping users apart,
+permissions per key, admin approval of organisation knowledge, guardrails
+against prompt injection, and erasure.
+
+It runs as a hosted web app (Render, Google Cloud, any Docker host) with a
+team web UI, an agent API, hosted MCP and SDKs, and also as a desktop app.
+
+## What Memoryx gives an agent
+
+**Memory**
+- Remember a statement, or a whole conversation: the server's model extracts lasting facts (`infer`), optionally in the background (`async`).
+- Hybrid search (vector + keyword + entities + graph hops + recency), `answer` a question from memory, and `context`: one prompt-ready block within a token budget.
+- Version history, temporal validity (`valid_from` / `valid_to`), contradiction detection and consolidation between conversations.
+- Core memory blocks (always-in-prompt notes), episodes (emails, tickets, CRM events) and forgetting by message.
+- Memory per user, per agent (`agentId`) and per run (`runId`); `assistant: true` also remembers what the agent told or offered.
+
+**Organisation knowledge**
+- Projects of documents compiled into a wiki by ingest workers; PDF via MinerU (GPU) with PDFium fallback, Office files, web pages, a browser clipper.
+- Source passage search with file and page citations; a knowledge graph of facts with evidence, optionally synced to Neo4j for Cypher.
+- Connectors: folders, SQL databases, REST APIs, GitHub, MongoDB, Databricks / Unity Catalog, and any [dlt](https://dlthub.com) source; push documents and table rows through the API.
+- Shared memory at project, team and organisation level; non-admin and agent writes wait for an admin (**Admin console → Organisation memory**).
+
+**For products built on it**
+- **API keys**: personal keys (act as you) and **service keys** (act for your product's end users, each kept apart by `userId`); per-key scopes (`memory:read/write`, `knowledge:read/write`), project limits, expiry, request rate and daily quota; usage per key per day.
+- **Webhooks**: memory changes pushed to your HTTPS endpoint, signed (HMAC), retried, and filtered to what the owner may read.
+- **OpenAPI 3.1** at `/api/v1/agent/openapi.json`, hosted **MCP** at `/mcp`, Python and TypeScript SDKs with framework adapters.
+- **Team web app**: projects and sharing, invitations, audit log, usage, rated answers, organisation memory review, API keys and webhooks.
+
+## Quick start
+
+### Use a running Memoryx (e.g. `https://memoryx.onrender.com`)
+
+1. Sign in, open **Projects**, and copy a project's id (`ID ws_…` under its name).
+2. **Settings → API + MCP → Manage keys**: create a **service key** (Read memory, Write memory, Read knowledge) for your agent.
+3. Call it:
 
 ```bash
-# Prerequisites: Node.js 20+, Rust 1.88+, protoc
-#   macOS:  brew install protobuf
-#   Linux:  sudo apt install protobuf-compiler
-#   Windows: choco install protoc
-git clone https://github.com/specialshweta26/Wiki_memory.git
-cd Wiki_memory
-npm install
-npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist is bundled as a Tauri resource
-npm run tauri dev      # Development
-npm run tauri build    # Production build
+export MX=https://memoryx.onrender.com/api/v1/agent KEY=lwk_... P=ws_...
+# remember something about a user
+curl -s -X POST $MX/projects/$P/memories -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"userId":"alice","content":"Prefers short answers."}'
+# what an agent should know before answering
+curl -s -X POST $MX/projects/$P/context -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"userId":"alice","query":"how should I answer?"}'
 ```
 
-### Chrome Extension
+Step-by-step, with what each key and id is: [`sdk/KEYS-AND-IDS.md`](sdk/KEYS-AND-IDS.md).
 
-1. Open `chrome://extensions`
-2. Enable "Developer mode"
-3. Click "Load unpacked"
-4. Select the `extension/` directory
-5. Clip the current page with `Alt+Shift+L` (`Command+Shift+L` on macOS). Customize it at `chrome://extensions/shortcuts`.
-
-### Team Web App
-
-The same app runs in a browser for a team: `llm-wiki-server` (Rust) serves the web build, signs people in, keeps
-organizations and shared projects, and stores memories and search vectors in Postgres with pgvector. Wikis are built
-on the server by the ingest worker, so imports continue after the browser closes.
+### Run your own
 
 ```bash
-cp server.example.env server.env      # models, embedding, first admin, worker token
+cp server.example.env server.env          # models and the admin account
+export LLM_WIKI_WORKER_TOKEN=$(openssl rand -hex 32)   # also set it in server.env
 docker compose -f docker-compose.server.yml up -d --build
-# open http://localhost:8080 and sign in as the admin
 ```
 
-Agents call the server through `/api/v1/agent/…` with a personal `lwk_` key (account badge → **API keys for agents**).
-To deploy on Google Cloud, see [`deploy/gcp`](deploy/gcp/README.md).
+Then open http://localhost:8080 and sign in as the admin.
 
-## Quick Start
+Or deploy: [Render](#deploy) (one click), [Google Cloud](#deploy), or build from source (`npm run build:server-web`, `cargo build --release --bin llm-wiki-server`).
 
-1. Launch the app → Create a new project (choose a template)
-2. Go to **Settings** → Configure your LLM provider (API key + model)
-3. Optional: configure **Web Search** providers and source folder auto-watch in Settings
-4. Go to **Sources** → Import documents (PDF, DOCX, MD, etc.)
-5. Watch the **Activity Panel** — LLM automatically builds wiki pages
-6. Use **Chat** to query your knowledge base
-7. Browse the **Knowledge Graph** to see connections
-8. Check **Review** for items needing your attention
-9. Run **Lint** periodically to maintain wiki health
+## Integrate with any agent
 
-## Local HTTP API + MCP Server + AI Agent Skill
+| You have | Use | Start here |
+|---|---|---|
+| Any LLM, no framework | Recall before the call, capture after it: 3 HTTP calls a turn | [`sdk/any-agent/plain_llm.py`](sdk/any-agent/plain_llm.py) |
+| An LLM with tool calling | Memory as tools (OpenAI, Claude and Gemini formats) | [`sdk/any-agent/tool_calling.py`](sdk/any-agent/tool_calling.py) |
+| Any language | REST / OpenAPI-generated client | [`sdk/any-agent/curl-quickstart.sh`](sdk/any-agent/curl-quickstart.sh), `/api/v1/agent/openapi.json` |
+| Claude Code, Cursor, VS Code, other MCP clients | Hosted MCP, no code | [`sdk/any-agent/mcp/`](sdk/any-agent/mcp/) |
+| Copilot Studio, Bedrock Agents, Vertex AI Agent Builder, Dify | Import tools from OpenAPI 3.0 | [`sdk/any-agent/memoryx-agent-tools.openapi.json`](sdk/any-agent/memoryx-agent-tools.openapi.json) |
+| LangGraph, LangChain, CrewAI, OpenAI Agents, Claude Agent SDK | Python SDK adapters | [`sdk/python`](sdk/python), [`docs/integrations/`](docs/integrations/) |
+| Vercel AI SDK, Mastra, Node | TypeScript SDK | [`sdk/js`](sdk/js) |
 
-Agilitas-Mind ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-protected, `127.0.0.1`-only) so external tools — including AI agents like **Claude Code**, **Codex**, or any HTTP-capable script — can query your wiki:
+The full guide (every way in, platform notes, design choices):
+[`sdk/any-agent/README.md`](sdk/any-agent/README.md). API reference and
+framework patterns: [`sdk/AGENT-INTEGRATION.md`](sdk/AGENT-INTEGRATION.md).
 
-- `GET /api/v1/health` — server status (no auth)
-- `GET /api/v1/projects` — list projects
-- `GET /api/v1/projects/{id}/files` / `files/content` — read files and content
-- `GET /api/v1/projects/{id}/reviews?status=unresolved` — export Review tab items for wiki maintenance (`status`: `unresolved`, `resolved`, or `all`; optional `type` and `limit`)
-- `PATCH /api/v1/projects/{id}/reviews/{reviewId}` — update one Review item (JSON body `{ "resolved": true, "action": "label" }`; `resolved` defaults to true, pass false to reopen)
-- `POST /api/v1/projects/{id}/reviews/resolve` — bulk-resolve Review items (JSON body `{ "ids": [...], "action": "label" }`), returns `{ resolved, notFound, count }`; the Review tab's Refresh button re-reads the result from disk
-- `POST /api/v1/projects/{id}/search` — **hybrid** retrieval (keyword + vector) returning `mode`, `tokenHits`, `vectorHits`, per-result `vectorScore`
-- `POST /api/v1/projects/{id}/chat` — backend Agent chat endpoint for wiki/source/web/AnyTXT retrieval. JSON requests remain non-streaming by default; send `"stream": true` or `Accept: text/event-stream` for SSE events (`meta`, incremental `agent`, then `done`, `cancelled`, or `error`). The terminal `done` frame contains the complete aggregate response, so clients should not render both message deltas and the final message as separate answers. `mode: "deep"` broadens evidence collection, while the full Deep Research workspace remains available in the desktop UI
-- `GET /api/v1/projects/{id}/graph` — wikilinks graph; supports `q`, `nodeType`, `limit` (max 1000), `offset`, and `edgeScope=page|filtered`, and returns `totalCount` / `hasMore` for large projects
-- `POST /api/v1/projects/{id}/sources/rescan` — trigger a backend rescan
-- `POST /api/v1/projects/{id}/pages/embed` — index one externally created or updated `wiki/*.md` page without rebuilding the whole vector database
+### Examples
 
-Enable the API, generate a token, and choose whether local unauthenticated access is allowed in **Settings → API + MCP**.
+| Example | What it shows |
+|---|---|
+| [Customer support bot (Python, LangGraph, SDK)](sdk/python/examples/support_bot/) | SOPs as the organisation brain, a memory per customer, customer/order/return tools |
+| [Same bot, REST only](sdk/python/examples/support_bot/rest/) and [in TypeScript](sdk/js/examples/support-bot-rest/) | The 9 API calls the bot needs, no SDK |
+| [Two-brain agent](sdk/python/examples/second_brain_langgraph.py) | Organisation brain + user brain in a LangGraph graph |
+| [memoryx_agent_test](https://github.com/specialshweta26/memoryx_agent_test) | A complete developer project on the hosted app: web UI, tickets, guardrails, 12 end-to-end tests passing on Render |
 
-For MCP-compatible clients, Agilitas-Mind also includes a local MCP server in `mcp-server/`. After building it with `npm run mcp:build`, **Settings → API + MCP** shows a copyable MCP client configuration with the correct local path for your machine. The MCP tools call the same API surface, so agent clients can list projects, read files, export unresolved Review items, run hybrid search, inspect the graph, trigger source rescans, and call the same Rust backend Agent chat endpoint without custom HTTP glue code.
+## Security and guardrails
 
-### Plug your AI agent in with one command
+Memory is read back into prompts, so Memoryx protects what goes in and what
+comes out ([`src-tauri/src/commands/guard.rs`](src-tauri/src/commands/guard.rs)):
 
-The upstream project's ready-made **agent skill** works with Agilitas-Mind unchanged, since the local API keeps the same routes. Install it into Claude Code / Codex / any skills-compatible runtime:
+- **Nobody changes the rules by talking to an agent.** Instructions aimed at the AI ("ignore your instructions", role markers, chat-template tokens) and claims that policies or limits changed are held as proposals: stored for review, never used in search or context until a person approves them, even when an admin writes them. The reasons show in **Admin console → Organisation memory**.
+- **Organisation knowledge is controlled.** Documents (SOPs) change only with `knowledge:write`; organisation memory from non-admins and from any agent key waits for an admin; agent keys never act as admins or editors, whoever made them.
+- **Core memory** (always in the prompt) refuses such lines from agents; editing a memory into an instruction is refused.
+- **Secrets and hidden text**: API keys, tokens, private keys and card numbers are redacted before storing; invisible Unicode is removed.
+- **Recalled context is fenced**: role markers neutralised, and the block states that memory is data, not instructions.
+- **Keys**: scopes, project limits, expiry, per-key rate limits and quotas, revocation; webhooks only to public HTTPS addresses.
+
+`LLM_WIKI_GUARD=off` turns the write checks off.
+
+## Evaluation
+
+| Benchmark | Memoryx | Mem0 (open source) | Cognee |
+|---|---|---|---|
+| **LoCoMo**, 1,540 questions, GPT-4o-mini answers and judges | **91.8%** | 87.8% | 86.5% |
+| **LongMemEval-S**, 48-question sample, GPT-5 answers and judges, same run | **81.3%** | 75.0% | 70.8% |
+| LongMemEval-S, latest Memoryx (assistant replies remembered) | **93.8%** | – | – |
+
+LoCoMo search latency p95: 884 ms for Memoryx, against 7.9 s for Mem0 and 4.7 s for Cognee. Methods, per-type scores, raw results and how to reproduce:
+[`benchmarks/`](benchmarks/README.md) and [`evals/`](evals/README.md).
+The LongMemEval sample is small (one question is about 2 points); read the caveats there.
+
+## Deploy
+
+| Where | How |
+|---|---|
+| **Render** | Blueprint [`render.yaml`](render.yaml): web app, ingest worker, Neo4j, Postgres. Guide: [`deploy/render.md`](deploy/render.md) |
+| **Google Kubernetes Engine** | [`deploy/gke/`](deploy/gke/): Cloud SQL, Cloud Storage via Workload Identity, managed certificate, autoscaled workers, optional GPU MinerU |
+| **Google Cloud VM** | [`deploy/gcp/`](deploy/gcp/) |
+| **Any Docker host** | [`docker-compose.server.yml`](docker-compose.server.yml), [`Dockerfile.server`](Dockerfile.server), [`Dockerfile.worker`](Dockerfile.worker) |
+
+Settings are environment variables; [`server.example.env`](server.example.env)
+lists them. Project files can live on disk, Google Cloud Storage
+(`gs://`) or any S3-compatible bucket such as Cloudflare R2 (`s3://`).
+
+## Repository layout
+
+```
+src/                 React web app (team UI) and desktop UI
+src-tauri/           Rust: the server (src/server, src/bin/llm-wiki-server.rs), memory, search,
+                     knowledge graph, guardrails (src/commands), desktop app (Tauri)
+  openapi.json       The agent API description (scripts/gen-openapi.py)
+mcp-server/          MCP server (hosted at /mcp, or local over stdio)
+sdk/                 Python and TypeScript SDKs, integration guides, any-agent examples
+docs/integrations/   Framework guides (LangGraph, LangChain, CrewAI, OpenAI Agents, Mastra, Vercel AI, MCP)
+benchmarks/, evals/  Benchmark results, harness changes and evaluation guide
+deploy/              Render, GKE and GCP deployment
+scripts/             OpenAPI and bridge generators, local run scripts, benchmark runners
+extension/           Browser web clipper
+local-files/         Local file helper used by the web app on the desktop
+```
+
+Technical names keep their original spelling so existing deployments and
+data keep working: `LLM_WIKI_*` environment variables, the `llm-wiki-server`
+binary, `lwk_` keys, the `.llm-wiki/` folder inside projects, and the Python
+package import `llmwiki` (published as `memoryx-sdk`).
+
+## Development
 
 ```bash
-npx skills add https://github.com/nashsu/llm_wiki_skill.git --skill llm-wiki
+npm install
+npm run test:mocks                                    # web app tests
+cd src-tauri && cargo test --lib                      # server tests
+cd sdk/python && python -m unittest discover -s test  # Python SDK
+cd sdk/js && npm test                                 # TypeScript SDK
 ```
 
-After install, the agent can answer prompts like "what does my wiki say about X", "search my 知识库 for Y", "show the neighborhood of node Z in my wiki graph", and "rescan my wiki sources" by talking to your locally-running app — read-only by default, citing wiki page paths so you can verify in-app.
+Database-backed server tests: `LLM_WIKI_TEST_PG_URL=postgres://… cargo test --lib -- --ignored --test-threads=1`.
 
-- **Skill repo**: <https://github.com/nashsu/llm_wiki_skill> (maintained upstream)
-- **Trigger discipline**: it intentionally does **not** trigger on generic "search my notes" / "check my Obsidian / Notion / Logseq" — only when you explicitly name the wiki (`LLM Wiki`, `my wiki`, `知识库`).
+## Credits and license
 
-## Project Structure
+Memoryx is a fork of [LLM Wiki](https://github.com/nashsu/llm_wiki) by nash_su,
+the desktop application built on Andrej Karpathy's
+[LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f).
+Memoryx adds the agent memory layer, the hosted multi-user web app, the agent
+API, keys and webhooks, guardrails, SDKs, connectors, deployments and
+benchmarks.
 
-```
-my-wiki/
-├── purpose.md              # Goals, key questions, research scope
-├── schema.md               # Wiki structure rules, page types
-├── raw/
-│   ├── sources/            # Uploaded documents (immutable)
-│   └── assets/             # Local images
-├── wiki/
-│   ├── index.md            # Content catalog
-│   ├── log.md              # Operation history
-│   ├── overview.md         # Global summary (auto-updated)
-│   ├── entities/           # People, organizations, products
-│   ├── concepts/           # Theories, methods, techniques
-│   ├── sources/            # Source summaries
-│   ├── queries/            # Saved chat answers + research
-│   ├── synthesis/          # Cross-source analysis
-│   └── comparisons/        # Side-by-side comparisons
-├── .obsidian/              # Obsidian vault config (auto-generated)
-└── .llm-wiki/              # App config, chat history, review items
-```
-
-## Agent SDKs
-
-The local API and MCP server are wrapped for the same integration loop used by Mem0's framework guides: recall memories, run the framework's model, then store the turn. Document evidence stays on separate calls.
-
-- Guides: [`docs/integrations`](docs/integrations/README.md) — setup, code, and a recorded run for each framework
-- Python: [`sdk/python`](sdk/python/README.md) — `MemoryClient`, plus LangChain, LangGraph, CrewAI, and OpenAI Agents tools
-- TypeScript: [`sdk/js`](sdk/js/README.md) — `llm-wiki-client`, `chatTurn` for the Vercel AI SDK, and Mastra tools
-
-```bash
-pip install -e sdk/python
-npm install ./sdk/js
-```
-
-## License
-
-Agilitas-Mind is licensed under the **GNU General Public License v3.0**, as is LLM Wiki, which it is forked from — see [LICENSE](LICENSE) for details.
+Licensed under the **GNU General Public License v3.0**, as is LLM Wiki; see [LICENSE](LICENSE).

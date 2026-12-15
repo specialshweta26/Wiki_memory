@@ -1,7 +1,7 @@
 //! Server-side wiki building: ingest jobs in Postgres. The server is the only
 //! writer; browsers enqueue and watch, and `ingest-worker` processes (Node,
 //! running the app's own `autoIngest`) claim jobs and act as the user who
-//! queued them. See plans/multi-user-collaboration.md (phase 2).
+//! queued them.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

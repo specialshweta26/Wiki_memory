@@ -1,4 +1,4 @@
-"""Ready-made dlt sources for Agilitas-Mind connectors."""
+"""Ready-made dlt sources for Memoryx connectors."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 /**
- * Mermaid diagrams for the Data view (plans/data-intelligence.md): the
+ * Mermaid diagrams for the Data view: the
  * schema as an ER diagram, the business ontology, lineage from source to
  * graph, and the slice of the schema a recommendation uses.
  */

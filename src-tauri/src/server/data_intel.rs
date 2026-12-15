@@ -1,4 +1,4 @@
-//! Data intelligence (plans/data-intelligence.md): database schemas →
+//! Data intelligence: database schemas →
 //! business meaning → a governed ontology → the knowledge graph, plus
 //! "what data should I look at?" for a business question, and lineage.
 //!

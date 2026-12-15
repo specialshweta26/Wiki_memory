@@ -1,4 +1,4 @@
-"""The connector runner: runs the connectors set up in the Agilitas-Mind web
+"""The connector runner: runs the connectors set up in the Memoryx web
 app (Settings → Connectors). The server starts one itself when it finds a
 Python with this package and dlt; run more by hand, anywhere:
 
@@ -83,7 +83,7 @@ def run_connector(
     """Run one connector as its owner; returns totals of the sync results."""
     import dlt
 
-    from llmwiki.dlt import agilitas_mind
+    from llmwiki.dlt import memoryx
 
     target = client or MemoryClient(
         base_url=server,
@@ -109,7 +109,7 @@ def run_connector(
     snapshot = kind.snapshot and mode != "messages"
     run_id = f"run_{uuid.uuid4().hex}" if snapshot else None
     tables: list[str] = []
-    destination = agilitas_mind(
+    destination = memoryx(
         connector=connector["connector"],
         client=target,
         mode=mode,

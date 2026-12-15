@@ -1,4 +1,4 @@
-# Render Blueprint: Memoryx (Agilitas-Mind) server, ingest worker, Neo4j and
+# Render Blueprint: Memoryx (Memoryx) server, ingest worker, Neo4j and
 # Postgres with pgvector. Render → New → Blueprint → pick this repository.
 # You are asked for the values marked `sync: false` (admin account, models).
 # All services are paid plans (the server and Neo4j need disks); see

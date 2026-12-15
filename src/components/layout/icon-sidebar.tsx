@@ -80,7 +80,7 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
         <div className="mb-2 flex items-center justify-center">
           <img
             src={logoImg}
-            alt="Agilitas-Mind"
+            alt="Memoryx"
             className="h-8 w-8 rounded-[22%]"
           />
         </div>

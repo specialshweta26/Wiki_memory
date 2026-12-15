@@ -48,7 +48,7 @@ def memory_mcp_server(
     command: str = "npx",
     args: list[str] | None = None,
 ) -> dict[str, Any]:
-    """A stdio MCP server entry for the Agilitas-Mind MCP server, pointed at
+    """A stdio MCP server entry for the Memoryx MCP server, pointed at
     the same server and token as ``client``. Its ``llm_wiki_memory`` tool lets
     the agent search, save and read context itself."""
     env = {"LLM_WIKI_API_BASE_URL": client.base_url}

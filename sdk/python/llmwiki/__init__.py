@@ -1,4 +1,4 @@
-"""Client for the Agilitas-Mind memory and evidence API."""
+"""Client for the Memoryx memory and evidence API."""
 
 from llmwiki.agent import MEMORY_KINDS, AgentMemory, ToolSpec
 from llmwiki.client import MemoryClient

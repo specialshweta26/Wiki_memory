@@ -1,5 +1,4 @@
 //! `llm-wiki-server`: the web app's backend without the desktop app.
-//! See plans/standalone-server.md.
 //!
 //! Routes (all JSON unless noted):
 //! - `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`,
@@ -1318,7 +1317,7 @@ fn status_for(e: &str) -> u16 {
     }
 }
 
-/// `/api/v1/projects…` (see plans/multi-user-collaboration.md).
+/// `/api/v1/projects…`
 fn projects_route(ctx: &Ctx, identity: &Identity, rest: &str, body: &[u8]) -> Reply {
     use crate::commands::projects;
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
