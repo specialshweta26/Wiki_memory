@@ -43,6 +43,7 @@ SCOPE_FIELDS = {
     "userId": {"type": "string", "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."},
     "agentId": {"type": "string", "description": "Separates memories per agent."},
     "runId": {"type": "string", "description": "Separates memories per run or conversation."},
+    "conversationId": {"type": "string", "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."},
 }
 SCOPES_FIELD = {"type": "array", "items": {"type": "string", "enum": ["user", "project", "team", "org"]}, "description": "What to read from (default all)."}
 
@@ -212,6 +213,15 @@ WH_DESC = (
     "Deliveries are `POST`s of a WebhookDelivery with header `X-Memoryx-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, \"<t>.<body>\")>`. "
     "Answer 2xx; anything else is retried with backoff and the webhook is turned off after 15 failures in a row."
 )
+op("get", "/activity", "listActivity", "What agents did with memory (observability)", "Activity", "memory:read",
+   description="Every memory call (capture, remember, context, search, answer, update, forget, organisation memory) with the key, end user, "
+               "agent, run, session and conversation ids, the memories written or served, status and latency. Organisation admins see the "
+               "whole organisation; anyone else, what their own keys did. Newest first; page with `before`.",
+   params=[{"name": n, "in": "query", "schema": S} for n in ("userId", "agentId", "runId", "sessionId", "conversationId", "action", "keyId")]
+          + [{"name": "before", "in": "query", "schema": I}, {"name": "limit", "in": "query", "schema": I}],
+   response=obj({"ok": B, "scope": S, "next": {"type": ["integer", "null"]}, "activity": {"type": "array", "items": obj({
+       "id": I, "at": S, "ownerId": S, "keyId": S, "keyKind": S, "projectId": S, "action": S, "userId": S, "agentId": S, "runId": S,
+       "sessionId": S, "conversationId": S, "query": S, "status": I, "latencyMs": I, "eventId": S, "memoryIds": {"type": "array", "items": I}, "detail": ANY})}}))
 op("get", "/webhooks", "listWebhooks", "Your webhooks", "Webhooks", "memory:read", response=obj({"ok": B, "webhooks": {"type": "array", "items": ref("Webhook")}, "eventTypes": STRS}))
 op("post", "/webhooks", "createWebhook", "Get memory changes pushed to a URL", "Webhooks", "memory:read", body=ref("NewWebhook"),
    response=obj({"ok": B, "webhook": ref("Webhook"), "secret": {"type": "string", "description": "Signing secret; shown once."}}), description=WH_DESC)
@@ -247,7 +257,7 @@ spec = {
     },
     "servers": [{"url": "/api/v1/agent", "description": "This server"}, {"url": "https://{host}/api/v1/agent", "variables": {"host": {"default": "memoryx.example.com"}}}],
     "security": [{"apiKey": []}],
-    "tags": [{"name": t} for t in ["Projects", "Memory", "Core memory", "Organisation memory", "Knowledge", "Webhooks", "Meta"]],
+    "tags": [{"name": t} for t in ["Projects", "Memory", "Core memory", "Organisation memory", "Knowledge", "Webhooks", "Activity", "Meta"]],
     "paths": paths,
     "components": {
         "securitySchemes": {"apiKey": {"type": "http", "scheme": "bearer", "bearerFormat": "lwk_…", "description": "An API key from Settings → API + MCP."}},

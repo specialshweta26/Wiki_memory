@@ -1,0 +1,350 @@
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { ChevronDown, ChevronRight, RefreshCw, X } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { serverJson } from "@/web/shims/server"
+import { proposer } from "@/web/org-proposals"
+
+/**
+ * Agent activity (Admin console → Agent activity): every memory call agents
+ * made through API keys or the web app, with the end user, agent, run,
+ * session and conversation ids, what was written or served, status and
+ * latency. Click an id to filter by it. API: `GET /api/v1/agent/activity`.
+ */
+
+export interface ActivityMemory {
+  id: number
+  text: string
+  event?: string
+  kind?: string
+  status?: string
+}
+
+export interface ActivityItem {
+  id: number
+  at: string
+  ownerId: string
+  keyId: string
+  keyKind: string
+  projectId: string
+  action: string
+  userId: string
+  agentId: string
+  runId: string
+  sessionId: string
+  conversationId: string
+  query: string
+  status: number
+  latencyMs: number
+  eventId: string
+  memoryIds: number[]
+  detail: {
+    written?: ActivityMemory[]
+    served?: ActivityMemory[]
+    said?: string
+    reply?: string
+    answer?: string
+    error?: string
+    extraction?: string
+    messages?: number
+    tokens?: number
+    counts?: Record<string, number>
+    assistant?: boolean
+    async?: boolean
+  } & Record<string, unknown>
+}
+
+interface Person {
+  id: string
+  email: string
+  name: string
+}
+
+export type ActivityFilter = Partial<Record<"userId" | "agentId" | "sessionId" | "conversationId" | "action", string>>
+
+const FILTER_FIELDS: Array<{ key: keyof ActivityFilter; label: string }> = [
+  { key: "userId", label: "User" },
+  { key: "agentId", label: "Agent" },
+  { key: "conversationId", label: "Conversation" },
+  { key: "sessionId", label: "Session" },
+]
+
+export const ACTIONS = ["capture", "remember", "context", "search", "answer", "list", "update", "delete", "forget", "episode", "org_propose", "org_search", "org_approve", "org_reject"]
+
+/** The query string for a filter (empty values left out). */
+export function activityQuery(filter: ActivityFilter, before?: number, limit = 100): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(filter)) if (value) params.set(key, value)
+  if (before) params.set("before", String(before))
+  params.set("limit", String(limit))
+  return params.toString()
+}
+
+/** One line on what the call did. */
+export function summary(item: ActivityItem): string {
+  const d = item.detail ?? {}
+  if (d.error) return d.error
+  const n = (list?: unknown[]) => list?.length ?? 0
+  switch (item.action) {
+    case "capture": {
+      const kept = d.extraction === "PENDING" ? "extracting…" : `${n(d.written)} memor${n(d.written) === 1 ? "y" : "ies"} written`
+      return `${d.messages ?? 0} message(s)${d.assistant ? " incl. the agent's reply" : ""} → ${kept}`
+    }
+    case "remember":
+    case "episode":
+    case "org_propose":
+      return `${n(d.written)} memor${n(d.written) === 1 ? "y" : "ies"} written`
+    case "context": {
+      const c = d.counts ?? {}
+      const parts = [`${c.memories ?? 0} memories`, `${c.messages ?? 0} messages`, `${c.facts ?? 0} facts`]
+      if (c.commitments) parts.unshift(`${c.commitments} open commitment(s)`)
+      return `served ${parts.join(", ")}${d.tokens ? ` · ${d.tokens} tokens` : ""}`
+    }
+    case "search":
+    case "org_search":
+    case "list":
+      return `${n(d.served)} memor${n(d.served) === 1 ? "y" : "ies"} found`
+    case "answer":
+      return d.answer ? `answered: ${d.answer}` : "answered"
+    default:
+      return item.memoryIds.length ? `memory ${item.memoryIds.join(", ")}` : ""
+  }
+}
+
+/** Conversations in the list, in order of their latest call, with counts. */
+export interface ConversationSummary {
+  id: string
+  key: "conversationId" | "sessionId"
+  userId: string
+  agentId: string
+  calls: number
+  last: string
+}
+
+export function conversations(items: ActivityItem[]): ConversationSummary[] {
+  const out = new Map<string, ConversationSummary>()
+  for (const item of items) {
+    const key = item.conversationId ? "conversationId" : "sessionId"
+    const id = item.conversationId || item.sessionId
+    if (!id) continue
+    const seen = out.get(`${key}:${id}`)
+    if (seen) seen.calls += 1
+    else out.set(`${key}:${id}`, { id, key, userId: item.userId, agentId: item.agentId, calls: 1, last: item.at })
+  }
+  return [...out.values()]
+}
+
+function when(iso: string) {
+  const d = new Date(iso.replace(" ", "T").replace(/\+00$/, "Z"))
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
+}
+
+function errorText(err: unknown) {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function Chip({ label, value, onPick }: { label: string; value: string; onPick: () => void }) {
+  if (!value) return null
+  return (
+    <button type="button" onClick={onPick} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] hover:bg-accent" title={`Show only ${label} ${value}`}>
+      {label} {value}
+    </button>
+  )
+}
+
+function MemoryList({ title, items }: { title: string; items?: ActivityMemory[] }) {
+  if (!items?.length) return null
+  return (
+    <div>
+      <div className="mb-1 text-xs font-medium text-muted-foreground">{title}</div>
+      <ul className="space-y-1">
+        {items.map((m) => (
+          <li key={`${title}-${m.id}`} className="text-xs">
+            <span className="font-mono text-muted-foreground">#{m.id}</span>
+            {m.event && <span className="ml-1 rounded bg-muted px-1">{m.event}</span>}
+            {m.kind && <span className={`ml-1 rounded px-1 ${m.kind === "commitment" ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" : "bg-muted"}`}>{m.kind}</span>}
+            <span className="ml-1">{m.text}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+export function AgentActivityTab() {
+  const [filter, setFilter] = useState<ActivityFilter>({})
+  const [draft, setDraft] = useState<ActivityFilter>({})
+  const [items, setItems] = useState<ActivityItem[] | null>(null)
+  const [next, setNext] = useState<number | null>(null)
+  const [scope, setScope] = useState("")
+  const [open, setOpen] = useState<Record<number, boolean>>({})
+  const [people, setPeople] = useState<Person[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(
+    async (before?: number) => {
+      setBusy(true)
+      setError(null)
+      try {
+        const body = await serverJson<{ activity: ActivityItem[]; next: number | null; scope: string }>(`/api/v1/agent/activity?${activityQuery(filter, before)}`)
+        setItems((prev) => (before && prev ? [...prev, ...body.activity] : body.activity))
+        setNext(body.next ?? null)
+        setScope(body.scope)
+      } catch (err) {
+        setError(errorText(err))
+        if (!before) setItems([])
+      } finally {
+        setBusy(false)
+      }
+    },
+    [filter],
+  )
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  useEffect(() => {
+    serverJson<{ people: Person[] }>("/api/v1/admin/people")
+      .then((body) => setPeople(body.people))
+      .catch(() => undefined)
+  }, [])
+
+  const pick = (key: keyof ActivityFilter, value: string) => {
+    const nextFilter = { ...filter, [key]: value }
+    setDraft(nextFilter)
+    setFilter(nextFilter)
+  }
+  const active = Object.entries(filter).filter(([, v]) => v)
+  const convs = useMemo(() => conversations(items ?? []), [items])
+
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-muted-foreground">
+        What agents did with memory: every remember, capture, context, search and answer call, with the end user, agent, conversation and session, and the
+        memories written or served. {scope === "organisation" ? "You see your whole organisation." : scope ? "You see what your own keys did." : ""} Agents send
+        <code className="mx-1">sessionId</code>and<code className="mx-1">conversationId</code>with their calls to group them here.
+      </p>
+      <form
+        className="flex flex-wrap items-end gap-2 text-sm"
+        onSubmit={(e) => {
+          e.preventDefault()
+          setFilter(draft)
+        }}
+      >
+        {FILTER_FIELDS.map((f) => (
+          <label key={f.key} className="flex flex-col gap-0.5">
+            <span className="text-xs text-muted-foreground">{f.label}</span>
+            <Input className="h-8 w-40" value={draft[f.key] ?? ""} onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })} placeholder="any" />
+          </label>
+        ))}
+        <label className="flex flex-col gap-0.5">
+          <span className="text-xs text-muted-foreground">Action</span>
+          <select className="h-8 rounded-md border bg-background px-2" value={draft.action ?? ""} onChange={(e) => setDraft({ ...draft, action: e.target.value })}>
+            <option value="">any</option>
+            {ACTIONS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button size="sm" type="submit">
+          Apply
+        </Button>
+        <Button size="sm" variant="ghost" type="button" onClick={() => void load()} aria-label="Refresh" disabled={busy}>
+          <RefreshCw className="mr-1 h-3.5 w-3.5" />
+          Refresh
+        </Button>
+      </form>
+      {active.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 text-xs">
+          {active.map(([k, v]) => (
+            <button
+              key={k}
+              type="button"
+              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 hover:bg-accent"
+              onClick={() => {
+                const { [k as keyof ActivityFilter]: _, ...rest } = filter
+                setDraft(rest)
+                setFilter(rest)
+              }}
+            >
+              {k} = {v} <X className="h-3 w-3" />
+            </button>
+          ))}
+        </div>
+      )}
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {convs.length > 0 && !filter.conversationId && (
+        <div className="rounded-md border p-2 text-xs">
+          <div className="mb-1 font-medium">Conversations in view</div>
+          <div className="flex flex-wrap gap-1">
+            {convs.slice(0, 12).map((c) => (
+              <button key={`${c.key}:${c.id}`} type="button" className="rounded border px-2 py-0.5 hover:bg-accent" onClick={() => pick(c.key, c.id)}>
+                {c.userId || "?"} · {c.agentId || "agent"} · {c.calls} call(s)
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {items && items.length === 0 && !error && <p className="text-sm text-muted-foreground">No agent activity yet{active.length ? " for this filter" : ""}.</p>}
+      <ul className="divide-y rounded-md border">
+        {(items ?? []).map((item) => {
+          const expanded = !!open[item.id]
+          const failed = item.status >= 400
+          return (
+            <li key={item.id} className="p-2 text-sm">
+              <button type="button" className="flex w-full items-start gap-2 text-left" onClick={() => setOpen({ ...open, [item.id]: !expanded })}>
+                {expanded ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0" />}
+                <span className="w-36 shrink-0 text-xs text-muted-foreground">{when(item.at)}</span>
+                <span className={`shrink-0 rounded px-1.5 text-xs font-medium ${failed ? "bg-destructive/15 text-destructive" : "bg-primary/10"}`}>{item.action}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {item.query && <span className="text-muted-foreground">“{item.query}” </span>}
+                  {summary(item)}
+                </span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {item.status} · {item.latencyMs} ms
+                </span>
+              </button>
+              <div className="ml-6 mt-1 flex flex-wrap gap-1">
+                <Chip label="user" value={item.userId} onPick={() => pick("userId", item.userId)} />
+                <Chip label="agent" value={item.agentId} onPick={() => pick("agentId", item.agentId)} />
+                <Chip label="conversation" value={item.conversationId} onPick={() => pick("conversationId", item.conversationId)} />
+                <Chip label="session" value={item.sessionId} onPick={() => pick("sessionId", item.sessionId)} />
+                {item.runId && <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">run {item.runId}</span>}
+              </div>
+              {expanded && (
+                <div className="ml-6 mt-2 space-y-2 rounded-md bg-muted/40 p-2">
+                  {item.detail.said && (
+                    <p className="text-xs">
+                      <span className="font-medium">User:</span> {item.detail.said}
+                    </p>
+                  )}
+                  {item.detail.reply && (
+                    <p className="text-xs">
+                      <span className="font-medium">Agent:</span> {item.detail.reply}
+                    </p>
+                  )}
+                  {item.detail.answer && <p className="text-xs">{item.detail.answer}</p>}
+                  <MemoryList title={item.detail.extraction ? `Extracted (${item.detail.extraction})` : "Written"} items={item.detail.written} />
+                  <MemoryList title="Served to the agent" items={item.detail.served} />
+                  <p className="text-[11px] text-muted-foreground">
+                    Key {item.keyId || "web session"} ({item.keyKind}) of {proposer(item.ownerId, people)} · project {item.projectId || "–"}
+                    {item.eventId && ` · event ${item.eventId}`} · activity #{item.id}
+                  </p>
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+      {next && (
+        <Button size="sm" variant="outline" onClick={() => void load(next)} disabled={busy}>
+          Load more
+        </Button>
+      )}
+    </div>
+  )
+}

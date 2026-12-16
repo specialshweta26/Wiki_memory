@@ -52,7 +52,8 @@ team web UI, an agent API, hosted MCP and SDKs, and also as a desktop app.
 - **API keys**: personal keys (act as you) and **service keys** (act for your product's end users, each kept apart by `userId`); per-key scopes (`memory:read/write`, `knowledge:read/write`), project limits, expiry, request rate and daily quota; usage per key per day.
 - **Webhooks**: memory changes pushed to your HTTPS endpoint, signed (HMAC), retried, and filtered to what the owner may read.
 - **OpenAPI 3.1** at `/api/v1/agent/openapi.json`, hosted **MCP** at `/mcp`, Python and TypeScript SDKs with framework adapters.
-- **Team web app**: projects and sharing, invitations, audit log, usage, rated answers, organisation memory review, API keys and webhooks.
+- **Observability**: every memory call an agent makes (capture, remember, context, search, answer, update, forget, organisation memory) is logged with the API key and its owner, the end user, `agentId`, `runId`, `sessionId` and `conversationId`, the memories written or served (open commitments included), status and latency. **Admin console → Agent activity** filters by user, agent, conversation or session; `GET /api/v1/agent/activity` gives the same to scripts. Admins see the organisation, others their own keys. Kept 90 days (`LLM_WIKI_ACTIVITY_DAYS`); `LLM_WIKI_ACTIVITY=off` turns it off.
+- **Team web app**: projects and sharing, invitations, audit log, usage, rated answers, organisation memory review, agent activity, API keys and webhooks.
 
 ## Quick start
 

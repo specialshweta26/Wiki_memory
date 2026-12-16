@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react"
-import { Activity as ActivityIcon, BarChart3, BrainCircuit, Copy, KeyRound, Mail, MessageSquareWarning, Users, X } from "lucide-react"
+import { Activity as ActivityIcon, BarChart3, Bot, BrainCircuit, Copy, KeyRound, Mail, MessageSquareWarning, Users, X } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
 import type { ServerProject } from "@/web/projects-home"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { serverJson } from "@/web/shims/server"
 import { OrgProposalsTab } from "@/web/org-proposals"
+import { AgentActivityTab } from "@/web/agent-activity"
 
 /**
  * Organization administration for the hosted app (admins only): people,
@@ -44,7 +45,7 @@ export interface ActivityItem {
   user?: { id: string; email?: string | null; name?: string | null } | null
 }
 
-type Tab = "people" | "invites" | "activity" | "usage" | "answers" | "orgmemory"
+type Tab = "people" | "invites" | "activity" | "usage" | "answers" | "orgmemory" | "agents"
 
 function errorText(err: unknown) {
   return err instanceof Error ? err.message : String(err)
@@ -115,6 +116,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
     { id: "usage", label: "Usage", icon: BarChart3 },
     { id: "answers", label: "Answers", icon: MessageSquareWarning },
     { id: "orgmemory", label: "Organisation memory", icon: BrainCircuit },
+    { id: "agents", label: "Agent activity", icon: Bot },
   ]
   return (
     <div className="fixed inset-0 z-[60] flex bg-background/95 text-foreground backdrop-blur-sm">
@@ -145,6 +147,7 @@ export function AdminConsole({ onClose, selfId }: { onClose: () => void; selfId:
           {tab === "usage" && <UsageTab />}
           {tab === "answers" && <AnswersTab />}
           {tab === "orgmemory" && <OrgProposalsTab />}
+          {tab === "agents" && <AgentActivityTab />}
         </div>
       </div>
     </div>

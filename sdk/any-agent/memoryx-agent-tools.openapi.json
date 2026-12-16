@@ -665,6 +665,10 @@
             "type": "string",
             "description": "Separates memories per run or conversation."
           },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+          },
           "content": {
             "type": "string",
             "description": "A statement stored as written."
@@ -759,6 +763,10 @@
           "runId": {
             "type": "string",
             "description": "Separates memories per run or conversation."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
           },
           "query": {
             "type": "string"
@@ -1119,6 +1127,10 @@
           "runId": {
             "type": "string",
             "description": "Separates memories per run or conversation."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
           },
           "query": {
             "type": "string"

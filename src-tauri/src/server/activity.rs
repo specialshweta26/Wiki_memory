@@ -1,0 +1,557 @@
+//! Agent activity: what each agent did with memory, for observability.
+//!
+//! Every agent API call that reads or writes memory (remember, capture,
+//! context, search, answer, update, forget, organisation memory) is logged
+//! with who made it (key, key owner, organisation), for whom (`userId`, the
+//! end user as the caller names them), from which agent, run, session and
+//! conversation (`agentId`, `runId`, `sessionId`, `conversationId`, from the
+//! body or the query), what was written or served (memory ids and text),
+//! the status and how long it took.
+//!
+//! `GET /api/v1/agent/activity` lists it: organisation admins see their whole
+//! organisation, anyone else the activity of their own keys. Filters:
+//! `userId`, `agentId`, `runId`, `sessionId`, `conversationId`, `action`,
+//! `keyId`, `before` (an id, for paging) and `limit` (default 100, at most 500).
+//! A background capture's extraction results are joined in when they finish.
+//!
+//! Rows older than `LLM_WIKI_ACTIVITY_DAYS` (default 90) are removed;
+//! `LLM_WIKI_ACTIVITY=off` turns logging off.
+
+use serde_json::{json, Map, Value};
+
+use crate::api_server::ApiResponse;
+use crate::commands::source_index::active_client;
+use crate::commands::tenancy::Identity;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llmwiki_agent_activity (
+    id              bigserial   PRIMARY KEY,
+    at              timestamptz NOT NULL DEFAULT now(),
+    org_id          text        NOT NULL DEFAULT '',
+    owner_id        text        NOT NULL DEFAULT '',
+    key_id          text        NOT NULL DEFAULT '',
+    key_kind        text        NOT NULL DEFAULT '',
+    project_id      text        NOT NULL DEFAULT '',
+    action          text        NOT NULL,
+    user_id         text        NOT NULL DEFAULT '',
+    agent_id        text        NOT NULL DEFAULT '',
+    run_id          text        NOT NULL DEFAULT '',
+    session_id      text        NOT NULL DEFAULT '',
+    conversation_id text        NOT NULL DEFAULT '',
+    query           text        NOT NULL DEFAULT '',
+    status          integer     NOT NULL DEFAULT 200,
+    latency_ms      integer     NOT NULL DEFAULT 0,
+    event_id        text        NOT NULL DEFAULT '',
+    memory_ids      bigint[]    NOT NULL DEFAULT '{}',
+    detail          jsonb       NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS llmwiki_agent_activity_org ON llmwiki_agent_activity (org_id, id DESC);
+CREATE INDEX IF NOT EXISTS llmwiki_agent_activity_owner ON llmwiki_agent_activity (owner_id, id DESC);
+CREATE INDEX IF NOT EXISTS llmwiki_agent_activity_user ON llmwiki_agent_activity (org_id, user_id, id DESC);
+CREATE INDEX IF NOT EXISTS llmwiki_agent_activity_conversation ON llmwiki_agent_activity (org_id, conversation_id) WHERE conversation_id <> '';
+CREATE INDEX IF NOT EXISTS llmwiki_agent_activity_session ON llmwiki_agent_activity (org_id, session_id) WHERE session_id <> '';
+"#;
+
+/// Text kept per memory or query, so the log stays small.
+const TEXT_CHARS: usize = 300;
+/// Memories listed per row (ids are all kept).
+const DETAIL_MEMORIES: usize = 20;
+
+fn enabled() -> bool {
+    !std::env::var("LLM_WIKI_ACTIVITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
+fn keep_days() -> i32 {
+    std::env::var("LLM_WIKI_ACTIVITY_DAYS").ok().and_then(|v| v.trim().parse().ok()).filter(|d| *d > 0).unwrap_or(90)
+}
+
+/// One logged call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Activity {
+    pub org_id: String,
+    pub owner_id: String,
+    pub key_id: String,
+    pub key_kind: String,
+    pub project_id: String,
+    pub action: String,
+    pub user_id: String,
+    pub agent_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub query: String,
+    pub status: i32,
+    pub latency_ms: i32,
+    pub event_id: String,
+    pub memory_ids: Vec<i64>,
+    pub detail: Value,
+}
+
+/// What a request does with memory; `None` for calls that are not logged
+/// (knowledge, polling an event, reading one memory's history).
+pub(crate) fn action(method: &tiny_http::Method, parts: &[&str], body: &Value) -> Option<&'static str> {
+    use tiny_http::Method;
+    let get = matches!(method, Method::Get | Method::Head);
+    let delete = matches!(method, Method::Delete);
+    let post = matches!(method, Method::Post);
+    let write = matches!(method, Method::Put | Method::Patch);
+    Some(match parts {
+        ["projects", _, "memories"] if post => {
+            if body.get("messages").and_then(Value::as_array).is_some_and(|m| !m.is_empty()) { "capture" } else { "remember" }
+        }
+        ["projects", _, "memories"] if get => "list",
+        ["projects", _, "memories"] if delete => "forget",
+        ["projects", _, "memories", "search"] => "search",
+        ["projects", _, "memories", "answer"] => "answer",
+        ["projects", _, "memories", "events", ..] => return None,
+        ["projects", _, "memories", "blocks", ..] if !get => "blocks",
+        ["projects", _, "memories", _, "history"] => return None,
+        ["projects", _, "memories", _] if write => "update",
+        ["projects", _, "memories", _] if delete => "delete",
+        ["projects", _, "context"] => "context",
+        ["projects", _, "episodes"] if post => "episode",
+        ["org", "memories"] if post => "org_propose",
+        ["org", "memories", "search"] => "org_search",
+        ["org", "memories", _, "approve"] => "org_approve",
+        ["org", "memories", _, "reject"] => "org_reject",
+        _ => return None,
+    })
+}
+
+fn clip(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= TEXT_CHARS {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(TEXT_CHARS).collect::<String>())
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| super::percent_decode(&v.replace('+', " ")))
+    })
+}
+
+/// An id from the body (top level, or in `metadata`) or the query string.
+fn id_field(body: &Value, query: &str, name: &str) -> String {
+    let from_body = body.get(name).or_else(|| body.get("metadata").and_then(|m| m.get(name)));
+    match from_body {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => query_param(query, name).unwrap_or_default().trim().to_string(),
+    }
+}
+
+fn memory_line(m: &Value) -> Option<(i64, Value)> {
+    let id = m.get("id").and_then(Value::as_i64)?;
+    let text = m.get("memory").or_else(|| m.get("content")).and_then(Value::as_str).unwrap_or_default();
+    let mut line = Map::new();
+    line.insert("id".into(), json!(id));
+    line.insert("text".into(), json!(clip(text)));
+    for key in ["event", "kind", "status"] {
+        if let Some(v) = m.get(key).filter(|v| !v.is_null()) {
+            line.insert(key.into(), v.clone());
+        }
+    }
+    Some((id, Value::Object(line)))
+}
+
+/// Memory ids and short lines from a list of memories or write results.
+fn memories_of(list: Option<&Value>) -> (Vec<i64>, Vec<Value>) {
+    let mut ids = Vec::new();
+    let mut lines = Vec::new();
+    for m in list.and_then(Value::as_array).into_iter().flatten() {
+        if let Some((id, line)) = memory_line(m) {
+            ids.push(id);
+            if lines.len() < DETAIL_MEMORIES {
+                lines.push(line);
+            }
+        }
+    }
+    (ids, lines)
+}
+
+/// The log row for a finished call.
+pub(crate) fn build(identity: &Identity, action: &str, parts: &[&str], query: &str, body: &Value, response: &ApiResponse, latency_ms: u128) -> Activity {
+    let out = &response.body;
+    let mut detail = Map::new();
+    let mut memory_ids = Vec::new();
+    let mut put_memories = |key: &str, list: Option<&Value>, detail: &mut Map<String, Value>| {
+        let (ids, lines) = memories_of(list);
+        if !lines.is_empty() {
+            detail.insert(key.into(), Value::Array(lines));
+        }
+        memory_ids.extend(ids);
+    };
+    match action {
+        "remember" | "capture" | "episode" | "org_propose" | "blocks" => {
+            put_memories("written", out.get("results"), &mut detail);
+            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+                detail.insert("messages".into(), json!(messages.len()));
+                let said = messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+                if let Some(text) = said.and_then(|m| m.get("content")).and_then(Value::as_str) {
+                    detail.insert("said".into(), json!(clip(text)));
+                }
+                if let Some(reply) = messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+                    if let Some(text) = reply.get("content").and_then(Value::as_str) {
+                        detail.insert("reply".into(), json!(clip(text)));
+                    }
+                }
+            } else if let Some(text) = body.get("content").and_then(Value::as_str) {
+                detail.insert("said".into(), json!(clip(text)));
+            }
+            for flag in ["assistant", "async", "infer"] {
+                if let Some(v) = body.get(flag).filter(|v| v.is_boolean()) {
+                    detail.insert(flag.into(), v.clone());
+                }
+            }
+        }
+        "context" => {
+            let result = out.get("result").unwrap_or(&Value::Null);
+            put_memories("served", result.get("memories"), &mut detail);
+            let count = |key: &str| result.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+            let commitments = result
+                .get("memories")
+                .and_then(Value::as_array)
+                .map_or(0, |m| m.iter().filter(|m| m.get("kind").and_then(Value::as_str) == Some("commitment")).count());
+            detail.insert(
+                "counts".into(),
+                json!({ "memories": count("memories"), "commitments": commitments, "messages": count("messages"), "facts": count("facts"), "passages": count("passages"), "blocks": count("blocks") }),
+            );
+            if let Some(tokens) = result.get("tokens") {
+                detail.insert("tokens".into(), tokens.clone());
+            }
+        }
+        "search" | "org_search" | "list" => {
+            put_memories("served", out.get("memories").or_else(|| out.get("results")), &mut detail);
+            if let Some(messages) = out.get("messages").and_then(Value::as_array) {
+                detail.insert("messages".into(), json!(messages.len()));
+            }
+        }
+        "answer" => {
+            let result = out.get("result").unwrap_or(out);
+            if let Some(answer) = result.get("answer").and_then(Value::as_str) {
+                detail.insert("answer".into(), json!(clip(answer)));
+            }
+            put_memories("served", result.get("memories"), &mut detail);
+        }
+        _ => {
+            for key in ["deleted", "id"] {
+                if let Some(v) = out.get(key) {
+                    detail.insert(key.into(), v.clone());
+                }
+            }
+            // The memory in the path (`memories/{id}`, `org/memories/{id}/approve`).
+            if let Some(id) = parts.iter().rev().take(2).find_map(|p| p.parse::<i64>().ok()) {
+                memory_ids.push(id);
+            }
+        }
+    }
+    if let Some(error) = out.get("error").and_then(Value::as_str) {
+        detail.insert("error".into(), json!(clip(error)));
+    }
+    memory_ids.sort_unstable();
+    memory_ids.dedup();
+    let project_id = match parts {
+        ["projects", id, ..] => super::percent_decode(id),
+        _ => String::new(),
+    };
+    let key = identity.key.as_ref();
+    Activity {
+        org_id: identity.org.id.clone(),
+        owner_id: identity.user.id.clone(),
+        key_id: key.map(|k| k.id.clone()).unwrap_or_default(),
+        key_kind: key.map(|k| k.kind.clone()).unwrap_or_else(|| "session".into()),
+        project_id,
+        action: action.to_string(),
+        user_id: id_field(body, query, "userId"),
+        agent_id: id_field(body, query, "agentId"),
+        run_id: id_field(body, query, "runId"),
+        session_id: id_field(body, query, "sessionId"),
+        conversation_id: id_field(body, query, "conversationId"),
+        query: body.get("query").and_then(Value::as_str).map(clip).or_else(|| query_param(query, "q").map(|q| clip(&q))).unwrap_or_default(),
+        status: response.status as i32,
+        latency_ms: latency_ms.min(i32::MAX as u128) as i32,
+        event_id: out.get("eventId").and_then(Value::as_str).unwrap_or_default().to_string(),
+        memory_ids,
+        detail: Value::Object(detail),
+    }
+}
+
+/// Log a finished agent API call, in the background (never slows or fails it).
+pub(crate) fn record(identity: &Identity, method: &tiny_http::Method, parts: &[&str], query: &str, body: &[u8], response: &ApiResponse, latency_ms: u128) {
+    if !enabled() {
+        return;
+    }
+    let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let Some(action) = action(method, parts, &body) else { return };
+    let row = build(identity, action, parts, query, &body, response, latency_ms);
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = insert(&row).await {
+            eprintln!("[Activity] not recorded: {err}");
+        }
+    });
+}
+
+async fn ensure_schema(client: &tokio_postgres::Client) -> Result<(), String> {
+    crate::commands::source_index::ensure_once(client, "agent_activity", SCHEMA_SQL).await.map_err(|err| format!("activity schema: {err}"))
+}
+
+async fn insert(row: &Activity) -> Result<(), String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let id: i64 = client
+        .query_one(
+            "INSERT INTO llmwiki_agent_activity (org_id, owner_id, key_id, key_kind, project_id, action, user_id, agent_id, run_id, session_id, \
+             conversation_id, query, status, latency_ms, event_id, memory_ids, detail) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::text::jsonb) RETURNING id",
+            &[
+                &row.org_id, &row.owner_id, &row.key_id, &row.key_kind, &row.project_id, &row.action, &row.user_id, &row.agent_id, &row.run_id,
+                &row.session_id, &row.conversation_id, &row.query, &row.status, &row.latency_ms, &row.event_id, &row.memory_ids,
+                &row.detail.to_string(),
+            ],
+        )
+        .await
+        .map_err(|err| format!("activity insert: {err}"))?
+        .get(0);
+    // Now and then, drop rows past the retention period.
+    if id % 500 == 0 {
+        let days = keep_days();
+        let _ = client.execute("DELETE FROM llmwiki_agent_activity WHERE at < now() - make_interval(days => $1)", &[&days]).await;
+    }
+    Ok(())
+}
+
+/// Filters for [`list`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Filter {
+    pub user_id: String,
+    pub agent_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub conversation_id: String,
+    pub action: String,
+    pub key_id: String,
+    pub before: Option<i64>,
+    pub limit: i64,
+}
+
+impl Filter {
+    pub fn from_query(query: &str) -> Filter {
+        let get = |name: &str| query_param(query, name).unwrap_or_default().trim().to_string();
+        Filter {
+            user_id: get("userId"),
+            agent_id: get("agentId"),
+            run_id: get("runId"),
+            session_id: get("sessionId"),
+            conversation_id: get("conversationId"),
+            action: get("action"),
+            key_id: get("keyId"),
+            before: get("before").parse().ok(),
+            limit: get("limit").parse().unwrap_or(100).clamp(1, 500),
+        }
+    }
+}
+
+/// Activity the caller may see, newest first: an organisation admin sees the
+/// whole organisation, anyone else what their own keys did.
+pub(crate) async fn list(identity: &Identity, admin: bool, filter: &Filter) -> Result<Vec<Value>, String> {
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
+    let mut sql = String::from(
+        "SELECT a.id, a.at::text, a.owner_id, a.key_id, a.key_kind, a.project_id, a.action, a.user_id, a.agent_id, a.run_id, a.session_id, \
+         a.conversation_id, a.query, a.status, a.latency_ms, a.event_id, a.memory_ids, a.detail::text, e.status, e.results::text \
+         FROM llmwiki_agent_activity a LEFT JOIN llmwiki_memory_events e ON a.event_id <> '' AND e.id = a.event_id WHERE ",
+    );
+    if admin {
+        params.push(Box::new(identity.org.id.clone()));
+        sql.push_str("a.org_id = $1");
+    } else {
+        params.push(Box::new(identity.user.id.clone()));
+        sql.push_str("a.owner_id = $1");
+    }
+    for (column, value) in [
+        ("user_id", &filter.user_id),
+        ("agent_id", &filter.agent_id),
+        ("run_id", &filter.run_id),
+        ("session_id", &filter.session_id),
+        ("conversation_id", &filter.conversation_id),
+        ("action", &filter.action),
+        ("key_id", &filter.key_id),
+    ] {
+        if !value.is_empty() {
+            params.push(Box::new(value.clone()));
+            sql.push_str(&format!(" AND a.{column} = ${}", params.len()));
+        }
+    }
+    if let Some(before) = filter.before {
+        params.push(Box::new(before));
+        sql.push_str(&format!(" AND a.id < ${}", params.len()));
+    }
+    sql.push_str(&format!(" ORDER BY a.id DESC LIMIT {}", filter.limit.clamp(1, 500)));
+    // The events table exists once any async capture ran; join only then.
+    let events = client
+        .query_one("SELECT to_regclass('llmwiki_memory_events') IS NOT NULL", &[])
+        .await
+        .map(|r| r.get::<_, bool>(0))
+        .unwrap_or(false);
+    if !events {
+        sql = sql
+            .replace("e.status, e.results::text", "NULL::text, NULL::text")
+            .replace(" LEFT JOIN llmwiki_memory_events e ON a.event_id <> '' AND e.id = a.event_id", "");
+    }
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.iter().map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+    let rows = client.query(sql.as_str(), &refs).await.map_err(|err| format!("activity list: {err}"))?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let mut detail: Value = serde_json::from_str(&r.get::<_, String>(17)).unwrap_or_else(|_| json!({}));
+            // A background capture: what it extracted, once finished.
+            if let Some(status) = r.get::<_, Option<String>>(18) {
+                let results: Value = r.get::<_, Option<String>>(19).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+                let (_, lines) = memories_of(Some(&results));
+                if let Some(map) = detail.as_object_mut() {
+                    map.insert("extraction".into(), json!(status));
+                    if !lines.is_empty() {
+                        map.insert("written".into(), Value::Array(lines));
+                    }
+                }
+            }
+            json!({
+                "id": r.get::<_, i64>(0),
+                "at": r.get::<_, String>(1),
+                "ownerId": r.get::<_, String>(2),
+                "keyId": r.get::<_, String>(3),
+                "keyKind": r.get::<_, String>(4),
+                "projectId": r.get::<_, String>(5),
+                "action": r.get::<_, String>(6),
+                "userId": r.get::<_, String>(7),
+                "agentId": r.get::<_, String>(8),
+                "runId": r.get::<_, String>(9),
+                "sessionId": r.get::<_, String>(10),
+                "conversationId": r.get::<_, String>(11),
+                "query": r.get::<_, String>(12),
+                "status": r.get::<_, i32>(13),
+                "latencyMs": r.get::<_, i32>(14),
+                "eventId": r.get::<_, String>(15),
+                "memoryIds": r.get::<_, Vec<i64>>(16),
+                "detail": detail,
+            })
+        })
+        .collect())
+}
+
+/// `GET activity`: see the module docs.
+pub(crate) fn route(identity: &Identity, method: &tiny_http::Method, query: &str) -> ApiResponse {
+    if !matches!(method, tiny_http::Method::Get) {
+        return crate::api_server::err(405, "Use GET");
+    }
+    let admin = super::agent_api::org_admin(identity);
+    let filter = Filter::from_query(query);
+    match tauri::async_runtime::block_on(list(identity, admin, &filter)) {
+        Ok(items) => {
+            let next = (items.len() as i64 == filter.limit).then(|| items.last().and_then(|i| i.get("id").cloned())).flatten();
+            crate::api_server::ok(json!({ "ok": true, "scope": if admin { "organisation" } else { "own keys" }, "activity": items, "next": next }))
+        }
+        Err(e) => crate::api_server::err(500, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_http::Method;
+
+    #[test]
+    fn actions_by_route() {
+        let none = Value::Null;
+        let msgs = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(action(&Method::Post, &["projects", "p", "memories"], &msgs), Some("capture"));
+        assert_eq!(action(&Method::Post, &["projects", "p", "memories"], &json!({ "content": "x" })), Some("remember"));
+        assert_eq!(action(&Method::Post, &["projects", "p", "context"], &none), Some("context"));
+        assert_eq!(action(&Method::Post, &["projects", "p", "memories", "search"], &none), Some("search"));
+        assert_eq!(action(&Method::Patch, &["projects", "p", "memories", "7"], &none), Some("update"));
+        assert_eq!(action(&Method::Delete, &["projects", "p", "memories"], &none), Some("forget"));
+        assert_eq!(action(&Method::Post, &["org", "memories", "9", "approve"], &none), Some("org_approve"));
+        assert_eq!(action(&Method::Get, &["projects", "p", "memories", "events", "evt_1"], &none), None, "polling is not logged");
+        assert_eq!(action(&Method::Post, &["projects", "p", "sources", "search"], &none), None, "knowledge is not memory");
+    }
+
+    fn identity() -> Identity {
+        use crate::commands::tenancy::{KeyGrant, Org, User};
+        Identity {
+            user: User { id: "u_owner".into(), org_id: "org_1".into(), email: "o@x".into(), name: "Owner".into(), role: "admin".into() },
+            org: Org { id: "org_1".into(), name: "Acme".into() },
+            workspaces: vec![],
+            key: Some(KeyGrant { id: "key_1".into(), kind: "service".into(), scopes: Some(vec!["memory:read".into()]), project_ids: vec![] }),
+        }
+    }
+
+    #[test]
+    fn rows_carry_ids_and_what_was_written_or_served() {
+        let id = identity();
+        let body = json!({ "userId": "cus_1002", "agentId": "support-agent", "sessionId": "s1", "metadata": { "conversationId": "c9" },
+            "messages": [{ "role": "user", "content": "Escalate please" }, { "role": "assistant", "content": "Ticket T2-1 opened." }], "assistant": true });
+        let response = ApiResponse { status: 200, body: json!({ "ok": true, "results": [{ "id": 5, "event": "ADD", "memory": "Assistant opened ticket T2-1" }] }) };
+        let row = build(&id, "capture", &["projects", "prj_1", "memories"], "", &body, &response, 42);
+        assert_eq!((row.org_id.as_str(), row.owner_id.as_str(), row.key_id.as_str(), row.key_kind.as_str()), ("org_1", "u_owner", "key_1", "service"));
+        assert_eq!((row.user_id.as_str(), row.agent_id.as_str(), row.session_id.as_str(), row.conversation_id.as_str()), ("cus_1002", "support-agent", "s1", "c9"));
+        assert_eq!((row.project_id.as_str(), row.memory_ids.clone(), row.latency_ms), ("prj_1", vec![5], 42));
+        assert_eq!(row.detail["written"][0]["text"], "Assistant opened ticket T2-1");
+        assert_eq!((row.detail["said"].as_str(), row.detail["reply"].as_str()), (Some("Escalate please"), Some("Ticket T2-1 opened.")));
+
+        let served = ApiResponse { status: 200, body: json!({ "ok": true, "result": { "tokens": 120, "memories": [
+            { "id": 5, "kind": "commitment", "content": "Assistant opened ticket T2-1" }, { "id": 6, "kind": "fact", "content": "User ordered boots" }] } }) };
+        let row = build(&id, "context", &["projects", "prj_1", "context"], "", &json!({ "userId": "cus_1002", "query": "status for boots" }), &served, 9);
+        assert_eq!((row.query.as_str(), row.memory_ids.clone()), ("status for boots", vec![5, 6]));
+        assert_eq!(row.detail["counts"]["commitments"], 1);
+
+        let listed = build(&id, "list", &["projects", "prj_1", "memories"], "userId=cus%201&conversationId=c2", &Value::Null,
+            &ApiResponse { status: 403, body: json!({ "ok": false, "error": "nope" }) }, 1);
+        assert_eq!((listed.user_id.as_str(), listed.conversation_id.as_str(), listed.status), ("cus 1", "c2", 403));
+        assert_eq!(listed.detail["error"], "nope");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn activity_is_logged_and_listed_against_postgres() {
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let mut owner = identity();
+        let org = format!("org_test_{}", uuid::Uuid::new_v4().simple());
+        owner.org.id = org.clone();
+        let conversation = format!("conv_{}", uuid::Uuid::new_v4().simple());
+        let ok = |body: Value| ApiResponse { status: 200, body };
+        let body = json!({ "userId": "cus_1", "agentId": "bot", "conversationId": conversation, "content": "Prefers email" });
+        insert(&build(&owner, "remember", &["projects", "p", "memories"], "", &body, &ok(json!({ "results": [{ "id": 1, "event": "ADD", "memory": "Prefers email" }] })), 3)).await.unwrap();
+        let body = json!({ "userId": "cus_2", "agentId": "bot", "query": "status" });
+        insert(&build(&owner, "context", &["projects", "p", "context"], "", &body, &ok(json!({ "result": { "memories": [] } })), 5)).await.unwrap();
+        // Someone else in the organisation, with their own key.
+        let mut other = owner.clone();
+        other.user.id = "u_other".into();
+        other.user.role = "member".into();
+        insert(&build(&other, "search", &["projects", "p", "memories", "search"], "", &json!({ "userId": "x" }), &ok(json!({ "memories": [] })), 1)).await.unwrap();
+
+        let all = list(&owner, true, &Filter { limit: 50, ..Default::default() }).await.unwrap();
+        assert_eq!(all.iter().map(|a| a["action"].as_str().unwrap()).collect::<Vec<_>>(), vec!["search", "context", "remember"], "admin: the organisation, newest first");
+        let mine = list(&other, false, &Filter { limit: 50, ..Default::default() }).await.unwrap();
+        assert_eq!(mine.len(), 1, "a member sees only their own keys' activity");
+        let one = list(&owner, true, &Filter { conversation_id: conversation.clone(), limit: 50, ..Default::default() }).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0]["userId"].as_str(), one[0]["agentId"].as_str(), one[0]["memoryIds"][0].as_i64()), (Some("cus_1"), Some("bot"), Some(1)));
+        assert_eq!(one[0]["detail"]["written"][0]["text"], "Prefers email");
+        let client = active_client().await.unwrap();
+        client.execute("DELETE FROM llmwiki_agent_activity WHERE org_id = $1", &[&org]).await.unwrap();
+    }
+
+    #[test]
+    fn filters_and_text_are_bounded() {
+        let f = Filter::from_query("userId=cus_1&limit=9999&before=40&action=context");
+        assert_eq!((f.user_id.as_str(), f.limit, f.before, f.action.as_str()), ("cus_1", 500, Some(40), "context"));
+        assert_eq!(Filter::from_query("").limit, 100);
+        assert_eq!(clip(&"x".repeat(400)).chars().count(), TEXT_CHARS + 1);
+    }
+}

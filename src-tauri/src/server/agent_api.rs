@@ -193,6 +193,8 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
     };
     match parts {
         [] | ["projects"] | ["openapi.json"] => None,
+        // What the caller's keys did with memory (all of it for an org admin).
+        ["activity"] => Some("memory:read"),
         // Receiving changes reads memories; managing one's webhooks is part of that.
         ["webhooks", ..] => Some("memory:read"),
         ["connectors", "catalog"] => Some("knowledge:read"),
@@ -211,8 +213,17 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
     }
 }
 
-/// Route `/api/v1/agent/<rest>`; `None` when nothing matches.
+/// Route `/api/v1/agent/<rest>`; `None` when nothing matches. Calls that
+/// read or write memory are logged for observability (`activity`).
 pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
+    let started = std::time::Instant::now();
+    let response = route_call(host, method, rest, query, body)?;
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    super::activity::record(host.identity, method, &parts, query, body, &response, started.elapsed().as_millis());
+    Some(response)
+}
+
+fn route_call(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     if let Some(scope) = required_scope(method, &parts) {
         if !host.identity.allows(scope) {
@@ -221,6 +232,9 @@ pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, q
     }
     if let (tiny_http::Method::Get, ["openapi.json"]) = (method, parts.as_slice()) {
         return Some(crate::api_server::ok(super::openapi::spec()));
+    }
+    if let ["activity"] = parts.as_slice() {
+        return Some(super::activity::route(host.identity, method, query));
     }
     if let ["webhooks", rest @ ..] = parts.as_slice() {
         return Some(webhooks_route(host, method, rest, body));
@@ -444,5 +458,6 @@ mod tests {
         assert_eq!(required_scope(&Method::Post, &["projects", "p", "memories", "search"]), Some("memory:read"));
         assert_eq!(required_scope(&Method::Post, &["projects", "p", "sync", "sops"]), Some("knowledge:write"));
         assert_eq!(required_scope(&Method::Get, &["projects"]), None);
+        assert_eq!(required_scope(&Method::Get, &["activity"]), Some("memory:read"));
     }
 }

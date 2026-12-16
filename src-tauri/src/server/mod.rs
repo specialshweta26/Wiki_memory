@@ -36,6 +36,7 @@ mod mcp;
 pub(crate) mod rate_limit;
 pub(crate) mod storage;
 pub(crate) mod webhooks;
+pub(crate) mod activity;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

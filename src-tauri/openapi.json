@@ -47,6 +47,9 @@
       "name": "Webhooks"
     },
     {
+      "name": "Activity"
+    },
+    {
       "name": "Meta"
     }
   ],
@@ -1457,6 +1460,10 @@
                     "type": "string",
                     "description": "Separates memories per run or conversation."
                   },
+                  "conversationId": {
+                    "type": "string",
+                    "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+                  },
                   "ids": {
                     "type": "array",
                     "items": {
@@ -1995,6 +2002,10 @@
                     "type": "string",
                     "description": "Separates memories per run or conversation."
                   },
+                  "conversationId": {
+                    "type": "string",
+                    "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+                  },
                   "text": {
                     "type": "string"
                   },
@@ -2113,6 +2124,10 @@
                   "runId": {
                     "type": "string",
                     "description": "Separates memories per run or conversation."
+                  },
+                  "conversationId": {
+                    "type": "string",
+                    "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
                   },
                   "old": {
                     "type": "string"
@@ -3413,6 +3428,217 @@
         "description": "Requires the `knowledge:write` scope."
       }
     },
+    "/activity": {
+      "get": {
+        "operationId": "listActivity",
+        "summary": "What agents did with memory (observability)",
+        "tags": [
+          "Activity"
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agentId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "runId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sessionId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "conversationId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "keyId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "scope": {
+                      "type": "string"
+                    },
+                    "next": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "activity": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "ownerId": {
+                            "type": "string"
+                          },
+                          "keyId": {
+                            "type": "string"
+                          },
+                          "keyKind": {
+                            "type": "string"
+                          },
+                          "projectId": {
+                            "type": "string"
+                          },
+                          "action": {
+                            "type": "string"
+                          },
+                          "userId": {
+                            "type": "string"
+                          },
+                          "agentId": {
+                            "type": "string"
+                          },
+                          "runId": {
+                            "type": "string"
+                          },
+                          "sessionId": {
+                            "type": "string"
+                          },
+                          "conversationId": {
+                            "type": "string"
+                          },
+                          "query": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "integer"
+                          },
+                          "latencyMs": {
+                            "type": "integer"
+                          },
+                          "eventId": {
+                            "type": "string"
+                          },
+                          "memoryIds": {
+                            "type": "array",
+                            "items": {
+                              "type": "integer"
+                            }
+                          },
+                          "detail": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "The key lacks the scope, the project, or the right to write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, memory or webhook",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or daily quota reached; see Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "description": "Every memory call (capture, remember, context, search, answer, update, forget, organisation memory) with the key, end user, agent, run, session and conversation ids, the memories written or served, status and latency. Organisation admins see the whole organisation; anyone else, what their own keys did. Newest first; page with `before`.\n\nRequires the `memory:read` scope.",
+        "x-required-scope": "memory:read"
+      }
+    },
     "/webhooks": {
       "get": {
         "operationId": "listWebhooks",
@@ -4243,6 +4469,10 @@
             "type": "string",
             "description": "Separates memories per run or conversation."
           },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+          },
           "content": {
             "type": "string",
             "description": "A statement stored as written."
@@ -4334,6 +4564,10 @@
             "type": "string",
             "description": "Separates memories per run or conversation."
           },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+          },
           "query": {
             "type": "string"
           },
@@ -4404,6 +4638,10 @@
           "runId": {
             "type": "string",
             "description": "Separates memories per run or conversation."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
           },
           "question": {
             "type": "string"
@@ -4483,6 +4721,10 @@
           "runId": {
             "type": "string",
             "description": "Separates memories per run or conversation."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
           },
           "query": {
             "type": "string"
@@ -4609,6 +4851,10 @@
             "type": "string",
             "description": "Separates memories per run or conversation."
           },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
+          },
           "type": {
             "type": "string",
             "enum": [
@@ -4684,6 +4930,10 @@
           "runId": {
             "type": "string",
             "description": "Separates memories per run or conversation."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."
           },
           "value": {
             "type": "string"
