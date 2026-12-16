@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, RefreshCw, Trash2, X } from "lucide-react"
+import { BookPlus, ChevronDown, ChevronRight, Download, RefreshCw, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { serverJson } from "@/web/shims/server"
@@ -278,6 +278,127 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
   )
 }
 
+/** One exported conversation (`GET /api/v1/agent/activity/conversation`). */
+export interface ConversationExport {
+  id: string
+  userIds: string[]
+  agentIds: string[]
+  turns: Array<{ role: string; content: string; at: string; agentId: string }>
+  source: "messages" | "activity"
+  markdown: string
+}
+
+/** A sync table name from an agent id: lowercase letters, digits, _ and -. */
+export function syncTable(agentId: string | undefined): string {
+  const slug = (agentId ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+  return slug || "agents"
+}
+
+/** The sync body that saves a conversation to a project as one source document (re-saving updates it). */
+export function saveRequest(conv: ConversationExport) {
+  const agent = conv.agentIds[0]
+  const who = conv.userIds.length ? ` with ${conv.userIds.join(", ")}` : ""
+  return {
+    table: syncTable(agent),
+    upserts: [
+      {
+        id: conv.id,
+        title: `Conversation${agent ? ` (${agent})` : ""}${who} · ${conv.turns[0]?.at.slice(0, 10) ?? ""}`.trim(),
+        content: conv.markdown,
+        updatedAt: conv.turns[conv.turns.length - 1]?.at,
+        metadata: { conversationId: conv.id, agentIds: conv.agentIds, userIds: conv.userIds, messages: conv.turns.length },
+      },
+    ],
+  }
+}
+
+interface ProjectOption {
+  id: string
+  name: string
+  current?: boolean
+}
+
+function ConversationActions({ id }: { id: string }) {
+  const [projects, setProjects] = useState<ProjectOption[]>([])
+  const [project, setProject] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    serverJson<{ projects: ProjectOption[] }>("/api/v1/agent/projects")
+      .then((body) => {
+        setProjects(body.projects)
+        setProject((p) => p || body.projects.find((x) => x.current)?.id || body.projects[0]?.id || "")
+      })
+      .catch(() => undefined)
+  }, [])
+  const fetchConversation = () => serverJson<ConversationExport>(`/api/v1/agent/activity/conversation?id=${encodeURIComponent(id)}`)
+  const run = async (what: "export" | "save") => {
+    setBusy(true)
+    setError(null)
+    setMessage(null)
+    try {
+      const conv = await fetchConversation()
+      if (what === "export") {
+        const url = URL.createObjectURL(new Blob([conv.markdown], { type: "text/markdown" }))
+        const a = document.createElement("a")
+        a.href = url
+        a.download = `conversation-${syncTable(id)}.md`
+        a.click()
+        URL.revokeObjectURL(url)
+        setMessage(`Exported ${conv.turns.length} messages.`)
+      } else {
+        const out = await serverJson<{ summary: Record<string, number> }>(`/api/v1/agent/projects/${encodeURIComponent(project)}/sync/conversations`, {
+          method: "POST",
+          body: JSON.stringify(saveRequest(conv)),
+        })
+        const name = projects.find((p) => p.id === project)?.name ?? project
+        const s = out.summary ?? {}
+        setMessage(
+          s.unchanged
+            ? `Already saved in ${name}, unchanged.`
+            : `Saved ${conv.turns.length} messages to ${name} as a source; the wiki is being updated so chat can answer from it.`,
+        )
+      }
+      if (conv.source === "activity") setMessage((m) => `${m ?? ""} Only the activity log's shortened text was available.`)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="rounded-md border p-2 text-sm">
+      <div className="mb-1 font-medium">
+        Conversation <span className="font-mono text-xs">{id}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" type="button" disabled={busy} onClick={() => void run("export")}>
+          <Download className="mr-1 h-3.5 w-3.5" />
+          Export
+        </Button>
+        <select aria-label="Project to save to" className="h-8 rounded-md border bg-background px-2" value={project} onChange={(e) => setProject(e.target.value)}>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <Button size="sm" variant="outline" type="button" disabled={busy || !project} onClick={() => void run("save")}>
+          <BookPlus className="mr-1 h-3.5 w-3.5" />
+          Save to wiki
+        </Button>
+      </div>
+      {message && <p className="mt-1 text-xs text-muted-foreground">{message}</p>}
+      {error && <p className="mt-1 text-xs text-destructive">{error}</p>}
+    </div>
+  )
+}
+
 /** Conversations in the list, in order of their latest call, with counts. */
 export interface ConversationSummary {
   id: string
@@ -456,6 +577,7 @@ export function AgentActivityTab() {
         />
       )}
       {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
+      {(filter.conversationId || filter.sessionId) && <ConversationActions key={filter.conversationId || filter.sessionId} id={(filter.conversationId || filter.sessionId)!} />}
       {convs.length > 0 && !filter.conversationId && (
         <div className="rounded-md border p-2 text-xs">
           <div className="mb-1 font-medium">Conversations in view</div>

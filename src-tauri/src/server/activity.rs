@@ -21,6 +21,11 @@
 //! conversation messages, profiles and blocks. People's own memory is never
 //! touched. The clear itself is logged; the activity log is kept.
 //!
+//! `GET /api/v1/agent/activity/conversation?id=…` (`memory:read`) exports one
+//! conversation (by conversation or session id) the caller may see: the
+//! messages kept from its captures, oldest first, as turns and as Markdown
+//! ready to save to a wiki. Without kept messages, the logged text is used.
+//!
 //! Rows older than `LLM_WIKI_ACTIVITY_DAYS` (default 90) are removed;
 //! `LLM_WIKI_ACTIVITY=off` turns logging off.
 
@@ -591,6 +596,156 @@ pub(crate) fn clear_route(identity: &Identity, method: &tiny_http::Method, body:
     }
 }
 
+/// One message of an exported conversation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct Turn {
+    pub role: String,
+    pub content: String,
+    pub at: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+}
+
+/// Where a logged call's messages were kept: the stored user id (end users of
+/// a service key are `eu:{owner}:{userId}`, anyone else is the key's owner).
+fn stored_user(owner: &str, key_kind: &str, user: &str) -> String {
+    let user = user.trim();
+    if key_kind != "service" || user.is_empty() || user == owner {
+        owner.to_string()
+    } else if user.starts_with(&crate::commands::tenancy::end_user_id(owner, "")) {
+        user.to_string()
+    } else {
+        crate::commands::tenancy::end_user_id(owner, user)
+    }
+}
+
+/// A conversation as Markdown: what it is, then each message in order.
+pub(crate) fn conversation_markdown(id: &str, users: &[String], agents: &[String], turns: &[Turn], clipped: bool) -> String {
+    let mut out = format!("# Conversation {id}\n\n");
+    if !agents.is_empty() {
+        out.push_str(&format!("- Agent: {}\n", agents.join(", ")));
+    }
+    if !users.is_empty() {
+        out.push_str(&format!("- User: {}\n", users.join(", ")));
+    }
+    if let (Some(first), Some(last)) = (turns.first(), turns.last()) {
+        out.push_str(&format!("- From {} to {}\n", first.at, last.at));
+    }
+    out.push_str(&format!("- Messages: {}\n", turns.len()));
+    if clipped {
+        out.push_str("- Note: rebuilt from the activity log; long messages are shortened.\n");
+    }
+    for turn in turns {
+        let who = match turn.role.as_str() {
+            "user" => "User".to_string(),
+            "assistant" if turn.agent_id.is_empty() => "Agent".to_string(),
+            "assistant" => format!("Agent ({})", turn.agent_id),
+            other => other.to_string(),
+        };
+        out.push_str(&format!("\n## {who} · {}\n\n{}\n", turn.at, turn.content.trim()));
+    }
+    out
+}
+
+/// Export one conversation the caller may see; `None` when there is none.
+pub(crate) async fn conversation(identity: &Identity, admin: bool, id: &str) -> Result<Option<Value>, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let client = active_client().await?;
+    ensure_schema(&client).await?;
+    let (column, who) = if admin { ("org_id", identity.org.id.clone()) } else { ("owner_id", identity.user.id.clone()) };
+    let rows = client
+        .query(
+            format!(
+                "SELECT owner_id, key_kind, user_id, agent_id, session_id, action, at::text, detail::text FROM llmwiki_agent_activity \
+                 WHERE {column} = $1 AND (conversation_id = $2 OR session_id = $2) ORDER BY id LIMIT 5000"
+            )
+            .as_str(),
+            &[&who, &id],
+        )
+        .await
+        .map_err(|err| format!("conversation: {err}"))?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut users: Vec<String> = Vec::new();
+    let mut agents: Vec<String> = Vec::new();
+    let mut scopes: Vec<(String, String, String)> = Vec::new();
+    for r in &rows {
+        let (owner, kind, user, agent, session): (String, String, String, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+        for (list, value) in [(&mut users, &user), (&mut agents, &agent)] {
+            if !value.is_empty() && !list.contains(value) {
+                list.push(value.clone());
+            }
+        }
+        let scope = (stored_user(&owner, &kind, &user), agent, session);
+        if !scope.2.is_empty() && !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    let mut kept: Vec<(String, i32, i64, Turn)> = Vec::new();
+    let table: bool = client.query_one("SELECT to_regclass('llmwiki_conversation_messages') IS NOT NULL", &[]).await.map(|r| r.get(0)).unwrap_or(false);
+    if table {
+        for (user, agent, session) in &scopes {
+            let messages = client
+                .query(
+                    "SELECT speaker, content, to_char(COALESCE(observed_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC', \
+                     position, id, created_at::text FROM llmwiki_conversation_messages WHERE user_id = $1 AND agent_id = $2 AND session_id = $3",
+                    &[user, agent, session],
+                )
+                .await
+                .map_err(|err| format!("conversation messages: {err}"))?;
+            for m in messages {
+                let turn = Turn { role: m.get(0), content: m.get(1), at: m.get(2), agent_id: agent.clone() };
+                kept.push((m.get(5), m.get(3), m.get(4), turn));
+            }
+        }
+    }
+    kept.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+    let mut turns: Vec<Turn> = kept.into_iter().map(|(_, _, _, t)| t).collect();
+    // Nothing kept (an older capture, or the messages were erased): the log's text.
+    let clipped = turns.is_empty();
+    if clipped {
+        for r in &rows {
+            let detail: Value = serde_json::from_str(&r.get::<_, String>(7)).unwrap_or(Value::Null);
+            let (agent, at): (String, String) = (r.get(3), r.get(6));
+            let at = at.chars().take(19).collect::<String>() + " UTC";
+            for (role, key) in [("user", "said"), ("assistant", "reply")] {
+                if let Some(text) = detail.get(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                    turns.push(Turn { role: role.into(), content: text.to_string(), at: at.clone(), agent_id: agent.clone() });
+                }
+            }
+        }
+    }
+    let markdown = conversation_markdown(id, &users, &agents, &turns, clipped);
+    Ok(Some(json!({
+        "id": id, "userIds": users, "agentIds": agents, "turns": turns,
+        "source": if clipped { "activity" } else { "messages" }, "markdown": markdown,
+    })))
+}
+
+/// `GET activity/conversation?id=…`.
+pub(crate) fn conversation_route(identity: &Identity, method: &tiny_http::Method, query: &str) -> ApiResponse {
+    if !matches!(method, tiny_http::Method::Get) {
+        return crate::api_server::err(405, "Use GET");
+    }
+    let id = query_param(query, "id").or_else(|| query_param(query, "conversationId")).or_else(|| query_param(query, "sessionId")).unwrap_or_default();
+    if id.trim().is_empty() {
+        return crate::api_server::err(400, "Pass id (a conversation or session id)");
+    }
+    let admin = super::agent_api::org_admin(identity);
+    match tauri::async_runtime::block_on(conversation(identity, admin, &id)) {
+        Ok(Some(mut out)) => {
+            out["ok"] = json!(true);
+            crate::api_server::ok(out)
+        }
+        Ok(None) => crate::api_server::err(404, format!("No conversation {id} you can see")),
+        Err(e) => crate::api_server::err(500, e),
+    }
+}
+
 /// `GET activity`: see the module docs.
 pub(crate) fn route(identity: &Identity, method: &tiny_http::Method, query: &str) -> ApiResponse {
     if !matches!(method, tiny_http::Method::Get) {
@@ -770,6 +925,59 @@ mod tests {
         assert_eq!((out["activity"].as_u64(), count(owner.clone(), "").await), (Some(1), 0), "{out}");
         crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
         client.execute("DELETE FROM llmwiki_orgs WHERE id = $1", &[&org]).await.unwrap();
+    }
+
+    #[test]
+    fn conversations_export_as_markdown() {
+        assert_eq!(stored_user("usr_a", "service", "cus_1"), "eu:usr_a:cus_1");
+        assert_eq!(stored_user("usr_a", "service", "eu:usr_a:cus_1"), "eu:usr_a:cus_1");
+        assert_eq!(stored_user("usr_a", "personal", "cus_1"), "usr_a", "a personal key's messages are its owner's");
+        assert_eq!(stored_user("usr_a", "service", ""), "usr_a");
+        let turn = |role: &str, content: &str| Turn { role: role.into(), content: content.into(), at: "2026-12-16 12:00:00 UTC".into(), agent_id: "claude-code".into() };
+        let md = conversation_markdown("c1", &["cus_1".into()], &["claude-code".into()], &[turn("user", "What changed?"), turn("assistant", " The clear panel. ")], false);
+        assert!(md.starts_with("# Conversation c1\n"), "{md}");
+        assert!(md.contains("- Agent: claude-code\n- User: cus_1\n"));
+        assert!(md.contains("## User · 2026-12-16 12:00:00 UTC\n\nWhat changed?\n"));
+        assert!(md.contains("## Agent (claude-code) · 2026-12-16 12:00:00 UTC\n\nThe clear panel.\n"));
+        assert!(!md.contains("shortened"));
+        assert!(conversation_markdown("c1", &[], &[], &[], true).contains("shortened"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn conversation_exports_kept_messages_against_postgres() {
+        use crate::commands::memory::{ChatMessage, MemoryScope};
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let mut owner = identity();
+        owner.org.id = format!("org_{tag}");
+        owner.user.id = format!("usr_{tag}");
+        let conv = format!("conv_{tag}");
+        let project = format!("/tmp/export-{tag}");
+        let scope = MemoryScope { user_id: stored_user(&owner.user.id, "service", "cus_9"), agent_id: "bot".into(), run_id: String::new() };
+        let said = |role: &str, content: &str| ChatMessage { role: role.into(), content: content.into(), id: None };
+        crate::commands::conversation::record(&project, &[said("user", "Where is my order?"), said("assistant", "It ships Friday.")], &scope, &conv, None, true, None)
+            .await
+            .unwrap();
+        crate::commands::conversation::record(&project, &[said("user", "Thanks!"), said("assistant", "You're welcome.")], &scope, &conv, None, true, None).await.unwrap();
+        let body = json!({ "userId": "cus_9", "agentId": "bot", "sessionId": conv, "conversationId": conv, "messages": [{ "role": "user", "content": "x" }] });
+        insert(&build(&owner, "capture", &["projects", "p", "memories"], "", &body, &ApiResponse { status: 200, body: json!({}) }, 1)).await.unwrap();
+
+        let out = conversation(&owner, true, &conv).await.unwrap().expect("found");
+        let roles: Vec<&str> = out["turns"].as_array().unwrap().iter().map(|t| t["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"], "{out}");
+        assert_eq!(out["source"], "messages");
+        let md = out["markdown"].as_str().unwrap();
+        assert!(md.find("Where is my order?").unwrap() < md.find("You're welcome.").unwrap(), "{md}");
+        let mut stranger = owner.clone();
+        stranger.user.id = "usr_other".into();
+        assert!(conversation(&stranger, false, &conv).await.unwrap().is_none(), "not someone else's");
+
+        let client = active_client().await.unwrap();
+        client.execute("DELETE FROM llmwiki_agent_activity WHERE org_id = $1", &[&owner.org.id]).await.unwrap();
+        crate::commands::conversation::delete_all(&project, &MemoryScope::default()).await.unwrap();
     }
 
     #[test]

@@ -222,6 +222,13 @@ op("get", "/activity", "listActivity", "What agents did with memory (observabili
    response=obj({"ok": B, "scope": S, "next": {"type": ["integer", "null"]}, "activity": {"type": "array", "items": obj({
        "id": I, "at": S, "ownerId": S, "keyId": S, "keyKind": S, "projectId": S, "action": S, "userId": S, "agentId": S, "runId": S,
        "sessionId": S, "conversationId": S, "query": S, "status": I, "latencyMs": I, "eventId": S, "memoryIds": {"type": "array", "items": I}, "detail": ANY})}}))
+op("get", "/activity/conversation", "exportConversation", "Export one agent conversation as messages and Markdown", "Activity", "memory:read",
+   description="One conversation (by conversation or session id) the caller may see, as organisation admin or through their own keys: the "
+               "messages kept from its captures, oldest first, and the same as Markdown. To keep it in a wiki, send the Markdown to "
+               "`POST /projects/{projectId}/sync/conversations` as one record whose id is the conversation id.",
+   params=[{"name": "id", "in": "query", "required": True, "schema": S}],
+   response=obj({"ok": B, "id": S, "userIds": STRS, "agentIds": STRS, "source": S, "markdown": S,
+                 "turns": {"type": "array", "items": obj({"role": S, "content": S, "at": S, "agentId": S})}}))
 op("post", "/activity/clear", "clearAgentMemory", "Erase what agents remember about end users (admins)", "Activity", "memory:write",
    description="Organisation admins only. Deletes end users' memory across the organisation (memories, kept messages, profiles and blocks "
                "written through service keys): one user (`userId`, as agents send it), one agent (`agentId`), both, or every end user "

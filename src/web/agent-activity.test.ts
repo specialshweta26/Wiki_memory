@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 vi.mock("@/web/shims/server", () => ({ serverJson: vi.fn() }))
 
-import { activityQuery, clearDescription, clearRequest, conversations, summary, type ActivityItem } from "./agent-activity"
+import { activityQuery, clearDescription, clearRequest, conversations, saveRequest, summary, syncTable, type ActivityItem } from "./agent-activity"
 
 const item = (over: Partial<ActivityItem>): ActivityItem => ({
   id: 1, at: "2026-12-16 10:00:00+00", ownerId: "usr_owner", keyId: "key_1", keyKind: "service", projectId: "prj_1", action: "context",
@@ -37,6 +37,25 @@ describe("agent activity", () => {
     )
     expect(summary(item({ action: "clear", userId: "", agentId: "bot", detail: { deleted: 4 } }))).toBe("cleared agent bot: 4 memories deleted")
     expect(summary(item({ action: "clear", userId: "", agentId: "", detail: { deleted: 0 } }))).toBe("cleared all end users: 0 memories deleted")
+  })
+
+  it("saves a conversation as one source document per conversation id", () => {
+    expect(syncTable("Claude Code!")).toBe("claude-code")
+    expect(syncTable("")).toBe("agents")
+    const conv = {
+      id: "a991",
+      userIds: [],
+      agentIds: ["claude-code"],
+      turns: [
+        { role: "user", content: "hi", at: "2026-12-16 12:00:00 UTC", agentId: "claude-code" },
+        { role: "assistant", content: "hello", at: "2026-12-16 12:01:00 UTC", agentId: "claude-code" },
+      ],
+      source: "messages" as const,
+      markdown: "# Conversation a991",
+    }
+    const body = saveRequest(conv)
+    expect(body.table).toBe("claude-code")
+    expect(body.upserts[0]).toMatchObject({ id: "a991", title: "Conversation (claude-code) · 2026-12-16", content: "# Conversation a991", updatedAt: "2026-12-16 12:01:00 UTC" })
   })
 
   it("groups calls into conversations, by conversation id or else session id", () => {

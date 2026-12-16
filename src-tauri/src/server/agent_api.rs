@@ -197,6 +197,7 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
         ["activity"] => Some("memory:read"),
         // An admin erasing agent memory about end users.
         ["activity", "clear"] => Some("memory:write"),
+        ["activity", "conversation"] => Some("memory:read"),
         // Receiving changes reads memories; managing one's webhooks is part of that.
         ["webhooks", ..] => Some("memory:read"),
         ["connectors", "catalog"] => Some("knowledge:read"),
@@ -237,6 +238,9 @@ fn route_call(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: 
     }
     if let ["activity"] = parts.as_slice() {
         return Some(super::activity::route(host.identity, method, query));
+    }
+    if let ["activity", "conversation"] = parts.as_slice() {
+        return Some(super::activity::conversation_route(host.identity, method, query));
     }
     if let ["activity", "clear"] = parts.as_slice() {
         return Some(super::activity::clear_route(host.identity, method, body));
