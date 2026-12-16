@@ -1911,7 +1911,9 @@ pub async fn delete_all(project_path: &str, scope: &MemoryScope) -> Result<u64, 
     ensure_schema(&client).await?;
     let key = project_key(project_path);
     let user = scope.user_id.trim();
-    if !user.is_empty() {
+    // Erasing a person gives up their support of shared memories; erasing one
+    // of their agents or runs leaves it.
+    if !user.is_empty() && scope.agent_id.trim().is_empty() && scope.run_id.trim().is_empty() {
         release_shared(&client, &key, user).await?;
     }
     crate::commands::memory_blocks::forget(&client, &key, scope).await?;

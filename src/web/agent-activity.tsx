@@ -118,19 +118,39 @@ export function summary(item: ActivityItem): string {
 /** What the admin clears: every end user, one agent's memory, or one user's. */
 export type ClearMode = "all" | "agent" | "user"
 
+/** Beyond end users' memory: the people's own memory, the activity log. */
+export interface ClearExtras {
+  people?: boolean
+  activity?: boolean
+}
+
+export type ClearBody = ({ all: true } | { agentId: string } | { userId: string }) & ClearExtras
+
 /** The `POST /api/v1/agent/activity/clear` body, or null when nothing is named. */
-export function clearRequest(mode: ClearMode, value: string): { all: true } | { agentId: string } | { userId: string } | null {
+export function clearRequest(mode: ClearMode, value: string, extras: ClearExtras = {}): ClearBody | null {
   const v = value.trim()
-  if (mode === "all") return { all: true }
+  const more: ClearExtras = {}
+  if (extras.people) more.people = true
+  if (extras.activity) more.activity = true
+  if (mode === "all") return { all: true, ...more }
   if (!v) return null
-  return mode === "agent" ? { agentId: v } : { userId: v }
+  return mode === "agent" ? { agentId: v, ...more } : { userId: v, ...more }
 }
 
 /** The confirmation line for a clear. */
-export function clearDescription(mode: ClearMode, value: string): string {
+export function clearDescription(mode: ClearMode, value: string, extras: ClearExtras = {}): string {
   const v = value.trim()
-  if (mode === "all") return "every end user's memory, for every agent in your organisation"
-  return mode === "agent" ? `everything agent “${v}” remembers about end users` : `everything agents remember about user “${v}”`
+  const whom = extras.people ? "end users and people" : "end users"
+  let what =
+    mode === "all"
+      ? extras.people
+        ? "all memory and conversation history in your organisation: every end user's and every person's, yours included"
+        : "every end user's memory and conversation history, for every agent in your organisation"
+      : mode === "agent"
+        ? `everything agent “${v}” remembers about ${whom}`
+        : `everything remembered about user “${v}”`
+  if (extras.activity) what += ", and the matching agent activity log"
+  return what
 }
 
 function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filter: ActivityFilter; onCleared: (message: string) => void }) {
@@ -139,20 +159,28 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [people, setPeople] = useState(false)
+  const [activity, setActivity] = useState(false)
   useEffect(() => {
     if (mode === "user" && filter.userId) setValue(filter.userId)
     if (mode === "agent" && filter.agentId) setValue(filter.agentId)
   }, [mode, filter.userId, filter.agentId])
   const known = useMemo(() => [...new Set(items.map((i) => (mode === "agent" ? i.agentId : i.userId)).filter(Boolean))].slice(0, 50), [items, mode])
-  const request = clearRequest(mode, value)
+  const extras = { people, activity }
+  const request = clearRequest(mode, value, extras)
   const run = async () => {
     if (!request) return
     setBusy(true)
     setError(null)
     try {
-      const out = await serverJson<{ deleted: number; endUsers: number }>("/api/v1/agent/activity/clear", { method: "POST", body: JSON.stringify(request) })
+      const out = await serverJson<{ deleted: number; endUsers: number; people?: number; activity?: number }>("/api/v1/agent/activity/clear", {
+        method: "POST",
+        body: JSON.stringify(request),
+      })
       setConfirming(false)
-      onCleared(`Deleted ${out.deleted} memories for ${out.endUsers} end user(s).`)
+      const parts = [`${out.endUsers} end user(s)`]
+      if (out.people) parts.push(`${out.people} person(s)`)
+      onCleared(`Deleted ${out.deleted} memories for ${parts.join(" and ")}${out.activity ? `, and ${out.activity} activity rows` : ""}.`)
     } catch (err) {
       setError(errorText(err))
     } finally {
@@ -163,8 +191,8 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
     <div className="rounded-md border border-destructive/30 p-2 text-sm">
       <div className="mb-1 font-medium">Clear agent memory</div>
       <p className="mb-2 text-xs text-muted-foreground">
-        Deletes what agents remember about end users (memories, kept messages and profiles written through service keys). People's own memory and this
-        activity log are kept.
+        Deletes what agents remember about end users: memories, conversation history (kept messages) and profiles written through service keys. Tick the
+        boxes to also delete people's own memory and the activity log.
       </p>
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex flex-col gap-0.5">
@@ -181,7 +209,7 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
           >
             <option value="user">one user</option>
             <option value="agent">one agent</option>
-            <option value="all">all end users</option>
+            <option value="all">everyone</option>
           </select>
         </label>
         {mode !== "all" && (
@@ -204,6 +232,28 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
             </datalist>
           </label>
         )}
+        <label className="flex items-center gap-1 text-xs">
+          <input
+            type="checkbox"
+            checked={people}
+            onChange={(e) => {
+              setPeople(e.target.checked)
+              setConfirming(false)
+            }}
+          />
+          Also people's own memory
+        </label>
+        <label className="flex items-center gap-1 text-xs">
+          <input
+            type="checkbox"
+            checked={activity}
+            onChange={(e) => {
+              setActivity(e.target.checked)
+              setConfirming(false)
+            }}
+          />
+          Also the activity log
+        </label>
         {!confirming ? (
           <Button size="sm" variant="outline" type="button" disabled={!request || busy} onClick={() => setConfirming(true)}>
             <Trash2 className="mr-1 h-3.5 w-3.5" />
@@ -212,7 +262,7 @@ function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filt
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs">
-              Permanently delete {clearDescription(mode, value)}? This cannot be undone.
+              Permanently delete {clearDescription(mode, value, extras)}? This cannot be undone.
             </span>
             <Button size="sm" variant="destructive" type="button" disabled={busy} onClick={() => void run()}>
               Delete

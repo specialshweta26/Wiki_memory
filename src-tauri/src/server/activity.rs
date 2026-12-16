@@ -16,9 +16,9 @@
 //!
 //! `POST /api/v1/agent/activity/clear` (organisation admins, `memory:write`)
 //! erases the memory agents keep about end users, across the organisation:
-//! `{"all": true}`, `{"agentId": …}`, `{"userId": …}` or both. Only end users'
-//! memory goes (what service keys wrote, `eu:{owner}:{userId}`): memories,
-//! kept conversation messages and profiles. People's own memory is never
+//! `{"all": true}`, `{"agentId": …}`, `{"userId": …}` or both: end users'
+//! memory (what service keys wrote, `eu:{owner}:{userId}`): memories, kept
+//! conversation messages, profiles and blocks. People's own memory is never
 //! touched. The clear itself is logged; the activity log is kept.
 //!
 //! Rows older than `LLM_WIKI_ACTIVITY_DAYS` (default 90) are removed;
@@ -257,7 +257,7 @@ pub(crate) fn build(identity: &Identity, action: &str, parts: &[&str], query: &s
         }
     }
     // An admin's clear: how much went.
-    for key in ["deleted", "endUsers", "projects"] {
+    for key in ["deleted", "endUsers", "people", "projects", "activity"] {
         if let Some(n) = out.get(key).filter(|_| action == "clear") {
             detail.insert(key.into(), n.clone());
         }
@@ -464,6 +464,10 @@ pub(crate) struct Clear {
     pub user_id: String,
     pub agent_id: String,
     pub all: bool,
+    /// Also the people's own memory (not only end users').
+    pub people: bool,
+    /// Also the matching rows of this activity log.
+    pub activity: bool,
 }
 
 impl Clear {
@@ -498,6 +502,17 @@ fn end_user_targets(clear: &Clear, owners: &[String]) -> (Vec<String>, Vec<Strin
     (exact, vec![])
 }
 
+/// The people's own user ids a clear reaches, when asked for (`people`).
+fn people_targets(clear: &Clear, owners: &[String]) -> Vec<String> {
+    if !clear.people {
+        return vec![];
+    }
+    match clear.user() {
+        "" => owners.to_vec(),
+        user => owners.iter().filter(|o| o.as_str() == user).cloned().collect(),
+    }
+}
+
 /// Erase agent memory about end users across the organisation; see the module docs.
 pub(crate) async fn clear(org_id: &str, clear: &Clear) -> Result<Value, String> {
     if clear.is_empty() {
@@ -507,9 +522,10 @@ pub(crate) async fn clear(org_id: &str, clear: &Clear) -> Result<Value, String> 
     let owners: Vec<String> =
         client.query("SELECT id FROM llmwiki_users WHERE org_id = $1", &[&org_id]).await.map_err(|err| format!("clear: {err}"))?.iter().map(|r| r.get(0)).collect();
     if owners.is_empty() {
-        return Ok(json!({ "deleted": 0, "endUsers": 0, "projects": 0 }));
+        return Ok(json!({ "deleted": 0, "endUsers": 0, "people": 0, "projects": 0, "activity": 0 }));
     }
-    let (exact, patterns) = end_user_targets(clear, &owners);
+    let (mut exact, patterns) = end_user_targets(clear, &owners);
+    exact.extend(people_targets(clear, &owners));
     let agent = clear.agent().to_string();
     let mut tables = Vec::new();
     for table in ["llmwiki_memories", "llmwiki_conversation_messages", "llmwiki_memory_profiles", "llmwiki_memory_blocks"] {
@@ -518,9 +534,7 @@ pub(crate) async fn clear(org_id: &str, clear: &Clear) -> Result<Value, String> 
             tables.push(format!("SELECT project_key, user_id, agent_id FROM {table}"));
         }
     }
-    if tables.is_empty() {
-        return Ok(json!({ "deleted": 0, "endUsers": 0, "projects": 0 }));
-    }
+    tables.push("SELECT ''::text, ''::text, ''::text WHERE false".into());
     let sql = format!(
         "SELECT DISTINCT project_key, user_id FROM ({}) t \
          WHERE (user_id = ANY($1) OR user_id LIKE ANY($2)) AND ($3 = '' OR agent_id = $3) ORDER BY project_key, user_id",
@@ -537,7 +551,20 @@ pub(crate) async fn clear(org_id: &str, clear: &Clear) -> Result<Value, String> 
         users.insert(user_id.clone());
         projects.insert(project.clone());
     }
-    Ok(json!({ "deleted": deleted, "endUsers": users.len(), "projects": projects.len() }))
+    let people = users.iter().filter(|u| owners.contains(*u)).count();
+    let mut activity = 0u64;
+    if clear.activity {
+        ensure_schema(&client).await?;
+        let user = clear.user().to_string();
+        activity = client
+            .execute(
+                "DELETE FROM llmwiki_agent_activity WHERE org_id = $1 AND ($2 = '' OR user_id = $2) AND ($3 = '' OR agent_id = $3)",
+                &[&org_id, &user, &agent],
+            )
+            .await
+            .map_err(|err| format!("clear activity: {err}"))?;
+    }
+    Ok(json!({ "deleted": deleted, "endUsers": users.len() - people, "people": people, "projects": projects.len(), "activity": activity }))
 }
 
 /// `POST activity/clear`: organisation admins only.
@@ -677,6 +704,13 @@ mod tests {
         assert!(end_user_targets(&stored, &owners).0.contains(&"eu:usr_a:cus_1".to_string()), "a stored id works too");
         let all = Clear { all: true, ..Default::default() };
         assert_eq!(end_user_targets(&all, &owners), (vec![], vec!["eu:usr\\_a:%".into(), "eu:usr\\_b:%".into()]), "never the people themselves");
+        assert!(people_targets(&all, &owners).is_empty(), "people only when asked");
+        let everyone = Clear { all: true, people: true, ..Default::default() };
+        assert_eq!(people_targets(&everyone, &owners), owners);
+        let person = Clear { user_id: "usr_b".into(), people: true, ..Default::default() };
+        assert_eq!(people_targets(&person, &owners), vec!["usr_b".to_string()]);
+        let not_a_person = Clear { user_id: "cus_1".into(), people: true, ..Default::default() };
+        assert!(people_targets(&not_a_person, &owners).is_empty());
         assert!(Clear::default().is_empty() && Clear { agent_id: "  ".into(), ..Default::default() }.is_empty(), "nothing named: refused");
         assert!(!Clear { agent_id: "bot".into(), ..Default::default() }.is_empty());
         let body = |v: Value| serde_json::to_vec(&v).unwrap();
@@ -725,6 +759,15 @@ mod tests {
         add(project.clone(), scope(&eu("c3"), "x"), "c3".into()).await.unwrap();
         assert_eq!(clear(&org, &Clear { all: true, ..Default::default() }).await.unwrap()["endUsers"], 1);
         assert_eq!(count(owner.clone(), "").await, 1, "all: still never the person");
+        // Asked for: the person's memory of one agent, then everything and the log.
+        add(project.clone(), scope(&owner, "notes"), "owner notes".into()).await.unwrap();
+        let mut row = build(&identity(), "remember", &["projects", "p", "memories"], "", &json!({ "userId": "c9", "agentId": "support" }), &ApiResponse { status: 200, body: json!({}) }, 1);
+        row.org_id = org.clone();
+        insert(&row).await.unwrap();
+        let out = clear(&org, &Clear { agent_id: "notes".into(), people: true, ..Default::default() }).await.unwrap();
+        assert_eq!((out["people"].as_u64(), count(owner.clone(), "").await), (Some(1), 1), "{out}: only that agent's");
+        let out = clear(&org, &Clear { all: true, people: true, activity: true, ..Default::default() }).await.unwrap();
+        assert_eq!((out["activity"].as_u64(), count(owner.clone(), "").await), (Some(1), 0), "{out}");
         crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
         client.execute("DELETE FROM llmwiki_orgs WHERE id = $1", &[&org]).await.unwrap();
     }

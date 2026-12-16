@@ -3664,7 +3664,13 @@
                     "endUsers": {
                       "type": "integer"
                     },
+                    "people": {
+                      "type": "integer"
+                    },
                     "projects": {
+                      "type": "integer"
+                    },
+                    "activity": {
                       "type": "integer"
                     }
                   }
@@ -3716,7 +3722,7 @@
             }
           }
         },
-        "description": "Organisation admins only. Deletes end users' memory across the organisation (memories, kept messages, profiles and blocks written through service keys): one user (`userId`, as agents send it), one agent (`agentId`), both, or every end user (`all: true`). People's own memory and the activity log are kept; the clear is logged. Cannot be undone.\n\nRequires the `memory:write` scope.",
+        "description": "Organisation admins only. Deletes end users' memory across the organisation (memories, kept messages, profiles and blocks written through service keys): one user (`userId`, as agents send it), one agent (`agentId`), both, or every end user (`all: true`). `people: true` also deletes the organisation's people's own memory in that scope (a person by their user id, an agent's memory of them, or everyone's); `activity: true` also deletes the matching activity rows. The clear itself is logged. Cannot be undone.\n\nRequires the `memory:write` scope.",
         "x-required-scope": "memory:write",
         "requestBody": {
           "required": true,
@@ -3732,6 +3738,12 @@
                     "type": "string"
                   },
                   "all": {
+                    "type": "boolean"
+                  },
+                  "people": {
+                    "type": "boolean"
+                  },
+                  "activity": {
                     "type": "boolean"
                   }
                 }

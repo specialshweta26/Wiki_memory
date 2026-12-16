@@ -30,6 +30,11 @@ describe("agent activity", () => {
     expect(clearRequest("user", "cus_1001")).toEqual({ userId: "cus_1001" })
     expect(clearRequest("user", "  ")).toBeNull()
     expect(clearDescription("agent", "bot")).toContain("agent “bot”")
+    expect(clearRequest("all", "", { people: true, activity: true })).toEqual({ all: true, people: true, activity: true })
+    expect(clearRequest("user", "usr_1", { people: false, activity: true })).toEqual({ userId: "usr_1", activity: true })
+    expect(clearDescription("all", "", { people: true, activity: true })).toBe(
+      "all memory and conversation history in your organisation: every end user's and every person's, yours included, and the matching agent activity log",
+    )
     expect(summary(item({ action: "clear", userId: "", agentId: "bot", detail: { deleted: 4 } }))).toBe("cleared agent bot: 4 memories deleted")
     expect(summary(item({ action: "clear", userId: "", agentId: "", detail: { deleted: 0 } }))).toBe("cleared all end users: 0 memories deleted")
   })
