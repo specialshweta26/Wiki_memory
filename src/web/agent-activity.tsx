@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, RefreshCw, X } from "lucide-react"
+import { ChevronDown, ChevronRight, RefreshCw, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { serverJson } from "@/web/shims/server"
@@ -69,7 +69,7 @@ const FILTER_FIELDS: Array<{ key: keyof ActivityFilter; label: string }> = [
   { key: "sessionId", label: "Session" },
 ]
 
-export const ACTIONS = ["capture", "remember", "context", "search", "answer", "list", "update", "delete", "forget", "episode", "org_propose", "org_search", "org_approve", "org_reject"]
+export const ACTIONS = ["clear", "capture", "remember", "context", "search", "answer", "list", "update", "delete", "forget", "episode", "org_propose", "org_search", "org_approve", "org_reject"]
 
 /** The query string for a filter (empty values left out). */
 export function activityQuery(filter: ActivityFilter, before?: number, limit = 100): string {
@@ -106,9 +106,126 @@ export function summary(item: ActivityItem): string {
       return `${n(d.served)} memor${n(d.served) === 1 ? "y" : "ies"} found`
     case "answer":
       return d.answer ? `answered: ${d.answer}` : "answered"
+    case "clear": {
+      const what = [item.userId && `user ${item.userId}`, item.agentId && `agent ${item.agentId}`].filter(Boolean).join(", ") || "all end users"
+      return `cleared ${what}: ${Number(d.deleted ?? 0)} memories deleted`
+    }
     default:
       return item.memoryIds.length ? `memory ${item.memoryIds.join(", ")}` : ""
   }
+}
+
+/** What the admin clears: every end user, one agent's memory, or one user's. */
+export type ClearMode = "all" | "agent" | "user"
+
+/** The `POST /api/v1/agent/activity/clear` body, or null when nothing is named. */
+export function clearRequest(mode: ClearMode, value: string): { all: true } | { agentId: string } | { userId: string } | null {
+  const v = value.trim()
+  if (mode === "all") return { all: true }
+  if (!v) return null
+  return mode === "agent" ? { agentId: v } : { userId: v }
+}
+
+/** The confirmation line for a clear. */
+export function clearDescription(mode: ClearMode, value: string): string {
+  const v = value.trim()
+  if (mode === "all") return "every end user's memory, for every agent in your organisation"
+  return mode === "agent" ? `everything agent “${v}” remembers about end users` : `everything agents remember about user “${v}”`
+}
+
+function ClearMemory({ items, filter, onCleared }: { items: ActivityItem[]; filter: ActivityFilter; onCleared: (message: string) => void }) {
+  const [mode, setMode] = useState<ClearMode>("user")
+  const [value, setValue] = useState("")
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    if (mode === "user" && filter.userId) setValue(filter.userId)
+    if (mode === "agent" && filter.agentId) setValue(filter.agentId)
+  }, [mode, filter.userId, filter.agentId])
+  const known = useMemo(() => [...new Set(items.map((i) => (mode === "agent" ? i.agentId : i.userId)).filter(Boolean))].slice(0, 50), [items, mode])
+  const request = clearRequest(mode, value)
+  const run = async () => {
+    if (!request) return
+    setBusy(true)
+    setError(null)
+    try {
+      const out = await serverJson<{ deleted: number; endUsers: number }>("/api/v1/agent/activity/clear", { method: "POST", body: JSON.stringify(request) })
+      setConfirming(false)
+      onCleared(`Deleted ${out.deleted} memories for ${out.endUsers} end user(s).`)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="rounded-md border border-destructive/30 p-2 text-sm">
+      <div className="mb-1 font-medium">Clear agent memory</div>
+      <p className="mb-2 text-xs text-muted-foreground">
+        Deletes what agents remember about end users (memories, kept messages and profiles written through service keys). People's own memory and this
+        activity log are kept.
+      </p>
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col gap-0.5">
+          <span className="text-xs text-muted-foreground">Clear</span>
+          <select
+            aria-label="Clear what"
+            className="h-8 rounded-md border bg-background px-2"
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value as ClearMode)
+              setValue("")
+              setConfirming(false)
+            }}
+          >
+            <option value="user">one user</option>
+            <option value="agent">one agent</option>
+            <option value="all">all end users</option>
+          </select>
+        </label>
+        {mode !== "all" && (
+          <label className="flex flex-col gap-0.5">
+            <span className="text-xs text-muted-foreground">{mode === "agent" ? "Agent id" : "User id"}</span>
+            <Input
+              className="h-8 w-48"
+              list="clear-memory-ids"
+              value={value}
+              onChange={(e) => {
+                setValue(e.target.value)
+                setConfirming(false)
+              }}
+              placeholder={mode === "agent" ? "support-agent" : "cus_1001"}
+            />
+            <datalist id="clear-memory-ids">
+              {known.map((k) => (
+                <option key={k} value={k} />
+              ))}
+            </datalist>
+          </label>
+        )}
+        {!confirming ? (
+          <Button size="sm" variant="outline" type="button" disabled={!request || busy} onClick={() => setConfirming(true)}>
+            <Trash2 className="mr-1 h-3.5 w-3.5" />
+            Clear…
+          </Button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs">
+              Permanently delete {clearDescription(mode, value)}? This cannot be undone.
+            </span>
+            <Button size="sm" variant="destructive" type="button" disabled={busy} onClick={() => void run()}>
+              Delete
+            </Button>
+            <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+          </div>
+        )}
+      </div>
+      {error && <p className="mt-1 text-xs text-destructive">{error}</p>}
+    </div>
+  )
 }
 
 /** Conversations in the list, in order of their latest call, with counts. */
@@ -181,6 +298,7 @@ export function AgentActivityTab() {
   const [people, setPeople] = useState<Person[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const load = useCallback(
     async (before?: number) => {
@@ -277,6 +395,17 @@ export function AgentActivityTab() {
         </div>
       )}
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {scope === "organisation" && (
+        <ClearMemory
+          items={items ?? []}
+          filter={filter}
+          onCleared={(message) => {
+            setNotice(message)
+            void load()
+          }}
+        />
+      )}
+      {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
       {convs.length > 0 && !filter.conversationId && (
         <div className="rounded-md border p-2 text-xs">
           <div className="mb-1 font-medium">Conversations in view</div>

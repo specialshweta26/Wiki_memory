@@ -195,6 +195,8 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
         [] | ["projects"] | ["openapi.json"] => None,
         // What the caller's keys did with memory (all of it for an org admin).
         ["activity"] => Some("memory:read"),
+        // An admin erasing agent memory about end users.
+        ["activity", "clear"] => Some("memory:write"),
         // Receiving changes reads memories; managing one's webhooks is part of that.
         ["webhooks", ..] => Some("memory:read"),
         ["connectors", "catalog"] => Some("knowledge:read"),
@@ -235,6 +237,9 @@ fn route_call(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: 
     }
     if let ["activity"] = parts.as_slice() {
         return Some(super::activity::route(host.identity, method, query));
+    }
+    if let ["activity", "clear"] = parts.as_slice() {
+        return Some(super::activity::clear_route(host.identity, method, body));
     }
     if let ["webhooks", rest @ ..] = parts.as_slice() {
         return Some(webhooks_route(host, method, rest, body));
@@ -459,5 +464,6 @@ mod tests {
         assert_eq!(required_scope(&Method::Post, &["projects", "p", "sync", "sops"]), Some("knowledge:write"));
         assert_eq!(required_scope(&Method::Get, &["projects"]), None);
         assert_eq!(required_scope(&Method::Get, &["activity"]), Some("memory:read"));
+        assert_eq!(required_scope(&Method::Post, &["activity", "clear"]), Some("memory:write"));
     }
 }

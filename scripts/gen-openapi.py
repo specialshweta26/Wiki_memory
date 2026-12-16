@@ -222,6 +222,12 @@ op("get", "/activity", "listActivity", "What agents did with memory (observabili
    response=obj({"ok": B, "scope": S, "next": {"type": ["integer", "null"]}, "activity": {"type": "array", "items": obj({
        "id": I, "at": S, "ownerId": S, "keyId": S, "keyKind": S, "projectId": S, "action": S, "userId": S, "agentId": S, "runId": S,
        "sessionId": S, "conversationId": S, "query": S, "status": I, "latencyMs": I, "eventId": S, "memoryIds": {"type": "array", "items": I}, "detail": ANY})}}))
+op("post", "/activity/clear", "clearAgentMemory", "Erase what agents remember about end users (admins)", "Activity", "memory:write",
+   description="Organisation admins only. Deletes end users' memory across the organisation (memories, kept messages, profiles and blocks "
+               "written through service keys): one user (`userId`, as agents send it), one agent (`agentId`), both, or every end user "
+               "(`all: true`). People's own memory and the activity log are kept; the clear is logged. Cannot be undone.",
+   body=obj({"userId": S, "agentId": S, "all": B}),
+   response=obj({"ok": B, "deleted": I, "endUsers": I, "projects": I}))
 op("get", "/webhooks", "listWebhooks", "Your webhooks", "Webhooks", "memory:read", response=obj({"ok": B, "webhooks": {"type": "array", "items": ref("Webhook")}, "eventTypes": STRS}))
 op("post", "/webhooks", "createWebhook", "Get memory changes pushed to a URL", "Webhooks", "memory:read", body=ref("NewWebhook"),
    response=obj({"ok": B, "webhook": ref("Webhook"), "secret": {"type": "string", "description": "Signing secret; shown once."}}), description=WH_DESC)

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 vi.mock("@/web/shims/server", () => ({ serverJson: vi.fn() }))
 
-import { activityQuery, conversations, summary, type ActivityItem } from "./agent-activity"
+import { activityQuery, clearDescription, clearRequest, conversations, summary, type ActivityItem } from "./agent-activity"
 
 const item = (over: Partial<ActivityItem>): ActivityItem => ({
   id: 1, at: "2026-12-16 10:00:00+00", ownerId: "usr_owner", keyId: "key_1", keyKind: "service", projectId: "prj_1", action: "context",
@@ -22,6 +22,16 @@ describe("agent activity", () => {
     expect(summary(item({ action: "capture", detail: { messages: 2, assistant: true, extraction: "PENDING" } }))).toBe("2 message(s) incl. the agent's reply → extracting…")
     expect(summary(item({ action: "capture", detail: { messages: 2, written: [{ id: 5, text: "x" }] } }))).toBe("2 message(s) → 1 memory written")
     expect(summary(item({ action: "search", status: 403, detail: { error: "This API key lacks the 'memory:read' scope" } }))).toContain("lacks")
+  })
+
+  it("clears everything, one agent or one user, never with nothing named", () => {
+    expect(clearRequest("all", "")).toEqual({ all: true })
+    expect(clearRequest("agent", " support-agent ")).toEqual({ agentId: "support-agent" })
+    expect(clearRequest("user", "cus_1001")).toEqual({ userId: "cus_1001" })
+    expect(clearRequest("user", "  ")).toBeNull()
+    expect(clearDescription("agent", "bot")).toContain("agent “bot”")
+    expect(summary(item({ action: "clear", userId: "", agentId: "bot", detail: { deleted: 4 } }))).toBe("cleared agent bot: 4 memories deleted")
+    expect(summary(item({ action: "clear", userId: "", agentId: "", detail: { deleted: 0 } }))).toBe("cleared all end users: 0 memories deleted")
   })
 
   it("groups calls into conversations, by conversation id or else session id", () => {

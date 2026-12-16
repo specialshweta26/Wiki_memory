@@ -14,6 +14,13 @@
 //! `keyId`, `before` (an id, for paging) and `limit` (default 100, at most 500).
 //! A background capture's extraction results are joined in when they finish.
 //!
+//! `POST /api/v1/agent/activity/clear` (organisation admins, `memory:write`)
+//! erases the memory agents keep about end users, across the organisation:
+//! `{"all": true}`, `{"agentId": …}`, `{"userId": …}` or both. Only end users'
+//! memory goes (what service keys wrote, `eu:{owner}:{userId}`): memories,
+//! kept conversation messages and profiles. People's own memory is never
+//! touched. The clear itself is logged; the activity log is kept.
+//!
 //! Rows older than `LLM_WIKI_ACTIVITY_DAYS` (default 90) are removed;
 //! `LLM_WIKI_ACTIVITY=off` turns logging off.
 
@@ -114,6 +121,7 @@ pub(crate) fn action(method: &tiny_http::Method, parts: &[&str], body: &Value) -
         ["org", "memories", "search"] => "org_search",
         ["org", "memories", _, "approve"] => "org_approve",
         ["org", "memories", _, "reject"] => "org_reject",
+        ["activity", "clear"] if post => "clear",
         _ => return None,
     })
 }
@@ -246,6 +254,12 @@ pub(crate) fn build(identity: &Identity, action: &str, parts: &[&str], query: &s
             if let Some(id) = parts.iter().rev().take(2).find_map(|p| p.parse::<i64>().ok()) {
                 memory_ids.push(id);
             }
+        }
+    }
+    // An admin's clear: how much went.
+    for key in ["deleted", "endUsers", "projects"] {
+        if let Some(n) = out.get(key).filter(|_| action == "clear") {
+            detail.insert(key.into(), n.clone());
         }
     }
     if let Some(error) = out.get("error").and_then(Value::as_str) {
@@ -443,6 +457,113 @@ pub(crate) async fn list(identity: &Identity, admin: bool, filter: &Filter) -> R
         .collect())
 }
 
+/// What an admin clears (see the module docs).
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Clear {
+    pub user_id: String,
+    pub agent_id: String,
+    pub all: bool,
+}
+
+impl Clear {
+    fn user(&self) -> &str {
+        self.user_id.trim()
+    }
+    fn agent(&self) -> &str {
+        self.agent_id.trim()
+    }
+    /// Nothing named and not `all`: refused, so a slip never erases everything.
+    fn is_empty(&self) -> bool {
+        self.user().is_empty() && self.agent().is_empty() && !self.all
+    }
+}
+
+fn like_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// The end-user ids a clear reaches, as stored, for the organisation's people
+/// (`owners`): one user by the id agents send (or already stored), or every
+/// end user of every owner. Returns (exact ids, LIKE patterns).
+fn end_user_targets(clear: &Clear, owners: &[String]) -> (Vec<String>, Vec<String>) {
+    let user = clear.user();
+    if user.is_empty() {
+        return (vec![], owners.iter().map(|o| format!("{}%", like_escape(&crate::commands::tenancy::end_user_id(o, "")))).collect());
+    }
+    let mut exact: Vec<String> = owners.iter().map(|o| crate::commands::tenancy::end_user_id(o, user)).collect();
+    if owners.iter().any(|o| user.starts_with(&crate::commands::tenancy::end_user_id(o, ""))) {
+        exact.push(user.to_string());
+    }
+    (exact, vec![])
+}
+
+/// Erase agent memory about end users across the organisation; see the module docs.
+pub(crate) async fn clear(org_id: &str, clear: &Clear) -> Result<Value, String> {
+    if clear.is_empty() {
+        return Err("Pass userId, agentId or all=true".into());
+    }
+    let client = active_client().await?;
+    let owners: Vec<String> =
+        client.query("SELECT id FROM llmwiki_users WHERE org_id = $1", &[&org_id]).await.map_err(|err| format!("clear: {err}"))?.iter().map(|r| r.get(0)).collect();
+    if owners.is_empty() {
+        return Ok(json!({ "deleted": 0, "endUsers": 0, "projects": 0 }));
+    }
+    let (exact, patterns) = end_user_targets(clear, &owners);
+    let agent = clear.agent().to_string();
+    let mut tables = Vec::new();
+    for table in ["llmwiki_memories", "llmwiki_conversation_messages", "llmwiki_memory_profiles", "llmwiki_memory_blocks"] {
+        let exists: bool = client.query_one("SELECT to_regclass($1) IS NOT NULL", &[&table]).await.map(|r| r.get(0)).unwrap_or(false);
+        if exists {
+            tables.push(format!("SELECT project_key, user_id, agent_id FROM {table}"));
+        }
+    }
+    if tables.is_empty() {
+        return Ok(json!({ "deleted": 0, "endUsers": 0, "projects": 0 }));
+    }
+    let sql = format!(
+        "SELECT DISTINCT project_key, user_id FROM ({}) t \
+         WHERE (user_id = ANY($1) OR user_id LIKE ANY($2)) AND ($3 = '' OR agent_id = $3) ORDER BY project_key, user_id",
+        tables.join(" UNION ALL ")
+    );
+    let targets: Vec<(String, String)> =
+        client.query(sql.as_str(), &[&exact, &patterns, &agent]).await.map_err(|err| format!("clear: {err}"))?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let mut deleted = 0u64;
+    let mut users = std::collections::BTreeSet::new();
+    let mut projects = std::collections::BTreeSet::new();
+    for (project, user_id) in &targets {
+        let scope = crate::commands::memory::MemoryScope { user_id: user_id.clone(), agent_id: agent.clone(), run_id: String::new() };
+        deleted += crate::commands::memory::delete_all(project, &scope).await?;
+        users.insert(user_id.clone());
+        projects.insert(project.clone());
+    }
+    Ok(json!({ "deleted": deleted, "endUsers": users.len(), "projects": projects.len() }))
+}
+
+/// `POST activity/clear`: organisation admins only.
+pub(crate) fn clear_route(identity: &Identity, method: &tiny_http::Method, body: &[u8]) -> ApiResponse {
+    if !matches!(method, tiny_http::Method::Post) {
+        return crate::api_server::err(405, "Use POST");
+    }
+    if !super::agent_api::org_admin(identity) {
+        return crate::api_server::err(403, "Only organisation admins can clear agent memory");
+    }
+    let request: Clear = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(e) => return crate::api_server::err(400, format!("Invalid body: {e}")),
+    };
+    if request.is_empty() {
+        return crate::api_server::err(400, "Pass userId, agentId or all=true");
+    }
+    match tauri::async_runtime::block_on(clear(&identity.org.id, &request)) {
+        Ok(mut out) => {
+            out["ok"] = json!(true);
+            crate::api_server::ok(out)
+        }
+        Err(e) => crate::api_server::err(500, e),
+    }
+}
+
 /// `GET activity`: see the module docs.
 pub(crate) fn route(identity: &Identity, method: &tiny_http::Method, query: &str) -> ApiResponse {
     if !matches!(method, tiny_http::Method::Get) {
@@ -545,6 +666,67 @@ mod tests {
         assert_eq!(one[0]["detail"]["written"][0]["text"], "Prefers email");
         let client = active_client().await.unwrap();
         client.execute("DELETE FROM llmwiki_agent_activity WHERE org_id = $1", &[&org]).await.unwrap();
+    }
+
+    #[test]
+    fn clear_reaches_only_end_users() {
+        let owners = vec!["usr_a".to_string(), "usr_b".to_string()];
+        let one = Clear { user_id: " cus_1 ".into(), ..Default::default() };
+        assert_eq!(end_user_targets(&one, &owners), (vec!["eu:usr_a:cus_1".into(), "eu:usr_b:cus_1".into()], vec![]));
+        let stored = Clear { user_id: "eu:usr_a:cus_1".into(), ..Default::default() };
+        assert!(end_user_targets(&stored, &owners).0.contains(&"eu:usr_a:cus_1".to_string()), "a stored id works too");
+        let all = Clear { all: true, ..Default::default() };
+        assert_eq!(end_user_targets(&all, &owners), (vec![], vec!["eu:usr\\_a:%".into(), "eu:usr\\_b:%".into()]), "never the people themselves");
+        assert!(Clear::default().is_empty() && Clear { agent_id: "  ".into(), ..Default::default() }.is_empty(), "nothing named: refused");
+        assert!(!Clear { agent_id: "bot".into(), ..Default::default() }.is_empty());
+        let body = |v: Value| serde_json::to_vec(&v).unwrap();
+        let mut member = identity();
+        member.key = None;
+        member.user.role = "member".into();
+        assert_eq!(clear_route(&member, &Method::Post, &body(json!({ "all": true }))).status, 403);
+        let mut admin = identity();
+        admin.key = None;
+        assert_eq!(clear_route(&admin, &Method::Post, &body(json!({}))).status, 400);
+        assert_eq!(clear_route(&identity(), &Method::Post, &body(json!({ "all": true }))).status, 403, "a service key is never an admin");
+        assert_eq!(action(&Method::Post, &["activity", "clear"], &Value::Null), Some("clear"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn clear_erases_end_users_by_agent_and_user_against_postgres() {
+        use crate::commands::memory::{add_memory, list_memories, MemoryScope, NewMemory};
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let client = active_client().await.unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (org, owner) = (format!("org_{tag}"), format!("usr_{tag}"));
+        client.execute("INSERT INTO llmwiki_orgs (id, name) VALUES ($1, 'Test')", &[&org]).await.unwrap();
+        client.execute("INSERT INTO llmwiki_users (id, org_id, email) VALUES ($1, $2, $3)", &[&owner, &org, &format!("{tag}@x")]).await.unwrap();
+        let project = format!("/tmp/clear-{tag}");
+        let scope = |user: &str, agent: &str| MemoryScope { user_id: user.into(), agent_id: agent.into(), run_id: String::new() };
+        let add = |project: String, scope: MemoryScope, content: String| async move {
+            let input: NewMemory = serde_json::from_value(json!({ "content": content })).unwrap();
+            add_memory(&project, NewMemory { scope, ..input }, None).await
+        };
+        let eu = |u: &str| crate::commands::tenancy::end_user_id(&owner, u);
+        for (user, agent) in [(eu("c1"), "support"), (eu("c1"), "sales"), (eu("c2"), "support"), (owner.clone(), "support")] {
+            add(project.clone(), scope(&user, agent), format!("{user} {agent}")).await.unwrap();
+        }
+        let count = |user: String, agent: &'static str| {
+            let project = project.clone();
+            async move { list_memories(&project, &scope(&user, agent), 100, false).await.unwrap().len() }
+        };
+        let out = clear(&org, &Clear { agent_id: "support".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(out["deleted"], 2, "{out}");
+        assert_eq!((count(eu("c1"), "sales").await, count(eu("c2"), "").await, count(owner.clone(), "").await), (1, 0, 1), "the person's own memory stays");
+        clear(&org, &Clear { user_id: "c1".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(count(eu("c1"), "").await, 0);
+        add(project.clone(), scope(&eu("c3"), "x"), "c3".into()).await.unwrap();
+        assert_eq!(clear(&org, &Clear { all: true, ..Default::default() }).await.unwrap()["endUsers"], 1);
+        assert_eq!(count(owner.clone(), "").await, 1, "all: still never the person");
+        crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+        client.execute("DELETE FROM llmwiki_orgs WHERE id = $1", &[&org]).await.unwrap();
     }
 
     #[test]
