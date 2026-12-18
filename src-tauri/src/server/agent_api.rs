@@ -198,6 +198,7 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
         // An admin erasing agent memory about end users.
         ["activity", "clear"] => Some("memory:write"),
         ["activity", "conversation"] => Some("memory:read"),
+        ["capture"] => Some("memory:write"),
         // Receiving changes reads memories; managing one's webhooks is part of that.
         ["webhooks", ..] => Some("memory:read"),
         ["connectors", "catalog"] => Some("knowledge:read"),
@@ -220,10 +221,61 @@ pub(crate) fn required_scope(method: &tiny_http::Method, parts: &[&str]) -> Opti
 /// read or write memory are logged for observability (`activity`).
 pub(crate) fn route(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
     let started = std::time::Instant::now();
+    // `POST capture`: one turn from any tool, saved like a memories capture.
+    let captured;
+    let (rest, body) = if matches!(method, tiny_http::Method::Post) && rest.trim_matches('/') == "capture" {
+        match capture_request(body) {
+            Ok((path, converted)) => {
+                captured = (path, converted);
+                (captured.0.as_str(), captured.1.as_slice())
+            }
+            Err(e) => return Some(crate::api_server::err(400, e)),
+        }
+    } else {
+        (rest, body)
+    };
     let response = route_call(host, method, rest, query, body)?;
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     super::activity::record(host.identity, method, &parts, query, body, &response, started.elapsed().as_millis());
     Some(response)
+}
+
+/// `POST capture` from any tool (Claude Code, Cursor, Codex, ChatGPT, …):
+/// `{client, conversationId, user, assistant, sessionId?, projectId?, userId?, agentId?}`
+/// becomes a memories capture of that turn in the project (default the
+/// caller's own), extracted in the background. The agent is the client name
+/// unless `agentId` is given; the session defaults to the conversation.
+pub(crate) fn capture_request(body: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let req: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let text = |name: &str| req.get(name).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+    let (user, assistant) = (text("user"), text("assistant"));
+    if user.is_empty() && assistant.is_empty() {
+        return Err("Pass user and/or assistant: the turn's message and reply".into());
+    }
+    let client = text("client");
+    let agent = [text("agentId"), client.clone()].into_iter().find(|a| !a.is_empty()).unwrap_or_else(|| "agent".into());
+    let conversation = text("conversationId");
+    let session = [text("sessionId"), conversation.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+    let project = [text("projectId"), text("project")].into_iter().find(|p| !p.is_empty()).unwrap_or_else(|| "current".into());
+    let mut messages = Vec::new();
+    if !user.is_empty() {
+        messages.push(serde_json::json!({ "role": "user", "content": user }));
+    }
+    if !assistant.is_empty() {
+        messages.push(serde_json::json!({ "role": "assistant", "content": assistant }));
+    }
+    let mut out = serde_json::json!({
+        "messages": messages, "assistant": true, "async": true, "infer": true,
+        "agentId": agent, "sessionId": session, "conversationId": conversation,
+        "metadata": { "client": if client.is_empty() { agent.clone() } else { client } },
+    });
+    if !text("userId").is_empty() {
+        out["userId"] = serde_json::json!(text("userId"));
+    }
+    if project.contains(['/', '?', '#', '%']) {
+        return Err("projectId must be a project id".into());
+    }
+    Ok((format!("projects/{project}/memories"), out.to_string().into_bytes()))
 }
 
 fn route_call(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
@@ -396,13 +448,12 @@ fn data_route(host: &ServerHost, method: &tiny_http::Method, parts: &[&str], bod
 fn webhooks_route(host: &ServerHost, method: &tiny_http::Method, rest: &[&str], body: &[u8]) -> ApiResponse {
     use super::webhooks as wh;
     use crate::api_server::{err, ok};
-    use serde_json::json;
     use tiny_http::Method;
     let user = &host.identity.user.id;
     let fail = |e: String| if e.starts_with("Unknown") { err(404, e) } else { err(400, e) };
     let found = |v: Option<Value>, id: &str| v.ok_or_else(|| format!("Unknown webhook: {id}"));
     let result: Result<Value, String> = match (method, rest) {
-        (Method::Get, []) => super::block_on(wh::list(user)).map(|list| json!({ "webhooks": list, "eventTypes": wh::EVENT_TYPES })),
+        (Method::Get, []) => super::block_on(wh::list(user)).map(|list| serde_json::json!({ "webhooks": list, "eventTypes": wh::EVENT_TYPES })),
         (Method::Post, []) => {
             let input: wh::WebhookInput = match serde_json::from_slice(body) {
                 Ok(input) => input,
@@ -418,13 +469,13 @@ fn webhooks_route(host: &ServerHost, method: &tiny_http::Method, rest: &[&str], 
                 }
             };
             super::block_on(wh::create(host.identity, &project_id, &project_key, &input))
-                .map(|(webhook, secret)| json!({ "webhook": webhook, "secret": secret }))
+                .map(|(webhook, secret)| serde_json::json!({ "webhook": webhook, "secret": secret }))
         }
         (Method::Delete, [id]) => super::block_on(wh::delete(user, id))
-            .and_then(|done| if done { Ok(json!({ "deleted": true })) } else { Err(format!("Unknown webhook: {id}")) }),
+            .and_then(|done| if done { Ok(serde_json::json!({ "deleted": true })) } else { Err(format!("Unknown webhook: {id}")) }),
         (Method::Post, [id, "test"]) => super::block_on(wh::ping(user, id)).and_then(|v| found(v, id)),
         (Method::Post, [id, action @ ("enable" | "disable")]) => super::block_on(wh::set_active(user, id, *action == "enable"))
-            .and_then(|w| found(w.map(|w| json!({ "webhook": w })), id)),
+            .and_then(|w| found(w.map(|w| serde_json::json!({ "webhook": w })), id)),
         _ => return err(404, "Not found"),
     };
     result.map(ok).unwrap_or_else(fail)
@@ -468,6 +519,25 @@ mod tests {
         assert_eq!(required_scope(&Method::Post, &["projects", "p", "sync", "sops"]), Some("knowledge:write"));
         assert_eq!(required_scope(&Method::Get, &["projects"]), None);
         assert_eq!(required_scope(&Method::Get, &["activity"]), Some("memory:read"));
+    }
+
+    #[test]
+    fn capture_from_any_tool_becomes_a_memories_capture() {
+        use tiny_http::Method;
+        let body = serde_json::json!({ "client": "cursor", "conversationId": "c1", "user": " What changed? ", "assistant": "The clear panel." });
+        let (path, out) = capture_request(body.to_string().as_bytes()).unwrap();
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(path, "projects/current/memories");
+        assert_eq!((out["agentId"].as_str(), out["sessionId"].as_str(), out["conversationId"].as_str()), (Some("cursor"), Some("c1"), Some("c1")));
+        assert_eq!(out["messages"][0]["content"], "What changed?");
+        assert_eq!(out["messages"][1]["role"], "assistant");
+        assert_eq!((out["assistant"].as_bool(), out["async"].as_bool(), out["metadata"]["client"].as_str()), (Some(true), Some(true), Some("cursor")));
+        let named = serde_json::json!({ "client": "codex", "agentId": "my-bot", "projectId": "ws_1", "sessionId": "s", "assistant": "Done.", "userId": "cus_1" });
+        let (path, out) = capture_request(named.to_string().as_bytes()).unwrap();
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((path.as_str(), out["agentId"].as_str(), out["userId"].as_str(), out["messages"].as_array().unwrap().len()), ("projects/ws_1/memories", Some("my-bot"), Some("cus_1"), 1));
+        assert!(capture_request(b"{\"client\":\"x\"}").is_err(), "nothing to keep");
+        assert!(capture_request(serde_json::json!({ "user": "x", "projectId": "../etc" }).to_string().as_bytes()).is_err());
         assert_eq!(required_scope(&Method::Post, &["activity", "clear"]), Some("memory:write"));
     }
 }

@@ -62,9 +62,13 @@ pub(super) async fn start(listener: SocketAddr) -> Result<Option<(Proxy, Child)>
     Ok(Some((Proxy { client, url, secret, requests: Arc::new(Semaphore::new(16)) }, child)))
 }
 
-fn unauthorized() -> Response {
-    let mut response = (StatusCode::UNAUTHORIZED, "A personal Memoryx API key is required").into_response();
-    response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+/// 401 pointing MCP clients at the OAuth sign-in (see `oauth`).
+fn unauthorized(base: &str) -> Response {
+    let mut response = (StatusCode::UNAUTHORIZED, "Sign in to Memoryx (OAuth) or send a personal Memoryx API key").into_response();
+    let challenge = format!("Bearer resource_metadata=\"{}\"", super::oauth::resource_metadata_url(base));
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+    }
     response
 }
 
@@ -85,7 +89,7 @@ pub(super) async fn forward(
         .map(|(_, key)| key.trim())
         .filter(|key| key.starts_with(tenancy::KEY_PREFIX))
     else {
-        return unauthorized();
+        return unauthorized(&ctx.origin());
     };
     let Some(proxy) = proxy else {
         return (StatusCode::SERVICE_UNAVAILABLE, "MCP server is unavailable").into_response();
@@ -95,7 +99,7 @@ pub(super) async fn forward(
     };
     match tenancy::authenticate(key).await {
         Ok(Some(_)) => {}
-        Ok(None) => return unauthorized(),
+        Ok(None) => return unauthorized(&ctx.origin()),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "Accounts are unavailable").into_response(),
     }
     if ctx.method != tiny_http::Method::Post {

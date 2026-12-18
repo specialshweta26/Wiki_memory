@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import { serverJson } from "@/web/shims/server"
 import { timeAgo } from "@/web/admin-console"
+import { ConnectClientsSection } from "@/web/connect-clients"
 
 /**
  * A person's own API keys, for agents such as the llm-wiki MCP server in
@@ -98,6 +99,7 @@ export function HostedMcpSection() {
         {t("settings.sections.apiServer.hostedManageKeys")}
       </Button>
       {keysOpen && <ApiKeysDialog onClose={() => setKeysOpen(false)} />}
+      <ConnectClientsSection />
     </section>
   )
 }

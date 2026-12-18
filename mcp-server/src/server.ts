@@ -25,6 +25,14 @@ const DEFAULT_PROJECT_ID = "current"
 const MAX_TEXT_BYTES = 120_000
 const MAX_WRITE_PAGE_BYTES = 2 * 1024 * 1024
 
+/** Sent to every MCP client on connect: how to use Memoryx as the person's memory. */
+export const SERVER_INSTRUCTIONS = [
+  "Memoryx is this person's long-term memory, shared across every device and AI tool they use.",
+  "At the start of a conversation, or when earlier context would help, call llm_wiki_memory with action 'context' and the person's question.",
+  "At the end of every reply, call llm_wiki_capture_turn with the person's message and your reply, and the same conversation_id for every turn of this conversation, so the conversation is remembered.",
+  "Use llm_wiki_search_sources and llm_wiki_search to answer from their wikis and documents.",
+].join(" ")
+
 const tools: Tool[] = [
     {
       name: "llm_wiki_status",
@@ -144,6 +152,22 @@ const tools: Tool[] = [
           project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
           path: { type: "string", description: "Optional raw/sources/... path; omit for every document." },
         },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "llm_wiki_capture_turn",
+      description: "Save the turn that just happened (the person's message and your reply) to their Memoryx memory, so it is remembered on every device and tool they use and can be exported or searched later. Call it once at the end of every reply, after answering, with the message and your reply as written (long text is fine). Memoryx extracts facts, preferences and commitments in the background; nothing is returned that needs showing.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          user_message: { type: "string", description: "What the person said this turn." },
+          assistant_reply: { type: "string", description: "Your reply this turn." },
+          conversation_id: { type: "string", description: "A stable id for this conversation (the same for every turn of it), so turns group together." },
+          client: { type: "string", description: "The app you run in: chatgpt, claude, cursor, codex, …" },
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+        },
+        required: ["user_message", "assistant_reply"],
         additionalProperties: false,
       },
     },
@@ -328,7 +352,7 @@ export function createWikiMcpServer(client: LlmWikiApiClient, { projectPinning =
   const projectBinding = new McpProjectBinding()
   const server = new Server(
     { name: "llm-wiki", version: VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: projectPinning ? tools : tools.filter((tool) => tool.name !== "llm_wiki_set_project"),
@@ -480,6 +504,18 @@ async function callTool(
                 : await client.deleteMemory(scope.id, id)
         }
         return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
+      }
+      case "llm_wiki_capture_turn": {
+        await assertMcpEnabled(client)
+        const scope = await resolveProjectScope(args)
+        const result = await client.captureTurn({
+          projectId: scope.id,
+          client: optionalStringArg(args.client) ?? "mcp",
+          conversationId: optionalStringArg(args.conversation_id),
+          user: optionalStringArg(args.user_message),
+          assistant: optionalStringArg(args.assistant_reply),
+        })
+        return textResult(result.ok === false ? `Not saved: ${String(result.error ?? "unknown error")}` : "Saved to Memoryx.")
       }
       case "llm_wiki_core_memory": {
         await assertMcpEnabled(client)

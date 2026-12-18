@@ -37,6 +37,7 @@ pub(crate) mod rate_limit;
 pub(crate) mod storage;
 pub(crate) mod webhooks;
 pub(crate) mod activity;
+mod oauth;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -465,6 +466,9 @@ fn route(ctx: &Ctx, body: Vec<u8>) -> Reply {
         let db = crate::commands::source_index::pool_status()
             .map(|(size, available, waiting)| json!({ "connections": size, "idle": available, "waiting": waiting }));
         return json_reply(200, json!({ "ok": true, "server": "llm-wiki-server", "version": env!("CARGO_PKG_VERSION"), "db": db }));
+    }
+    if oauth::handles(path) {
+        return oauth::route(ctx, &body);
     }
     if !path.starts_with("/api/") {
         return static_file(ctx);

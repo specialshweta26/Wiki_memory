@@ -222,6 +222,12 @@ op("get", "/activity", "listActivity", "What agents did with memory (observabili
    response=obj({"ok": B, "scope": S, "next": {"type": ["integer", "null"]}, "activity": {"type": "array", "items": obj({
        "id": I, "at": S, "ownerId": S, "keyId": S, "keyKind": S, "projectId": S, "action": S, "userId": S, "agentId": S, "runId": S,
        "sessionId": S, "conversationId": S, "query": S, "status": I, "latencyMs": I, "eventId": S, "memoryIds": {"type": "array", "items": I}, "detail": ANY})}}))
+op("post", "/capture", "captureTurn", "Save one turn from any AI tool", "Memory", "memory:write",
+   description="One finished turn from any tool (Claude Code, Cursor, Codex, ChatGPT, your own agent): the person's message and the reply. "
+               "Kept as a memories capture in the project (default your own), extracted in the background, and logged in Agent activity "
+               "with `client` as the agent (unless `agentId` is given) and `conversationId` grouping the turns.",
+   body=obj({"client": S, "conversationId": S, "sessionId": S, "user": S, "assistant": S, "projectId": S, "userId": S, "agentId": S}),
+   response=obj({"ok": B, "eventId": S, "projectId": S}))
 op("get", "/activity/conversation", "exportConversation", "Export one agent conversation as messages and Markdown", "Activity", "memory:read",
    description="One conversation (by conversation or session id) the caller may see, as organisation admin or through their own keys: the "
                "messages kept from its captures, oldest first, and the same as Markdown. To keep it in a wiki, send the Markdown to "

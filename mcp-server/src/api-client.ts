@@ -296,6 +296,20 @@ export class LlmWikiApiClient {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories`, { method: "POST", body: input })
   }
 
+  /**
+   * Save one turn of a conversation from any tool. The hosted server takes
+   * it at `POST /capture` (logged as that tool's agent); the desktop app as
+   * a memories capture.
+   */
+  async captureTurn(input: { projectId?: string; client?: string; conversationId?: string; user?: string; assistant?: string; userId?: string; agentId?: string }): Promise<Record<string, unknown>> {
+    if (this.hosted) return this.request("/capture", { method: "POST", body: input })
+    const messages = [
+      ...(input.user ? [{ role: "user", content: input.user }] : []),
+      ...(input.assistant ? [{ role: "assistant", content: input.assistant }] : []),
+    ]
+    return this.addMemory(input.projectId ?? "current", { messages, assistant: true, infer: true, agentId: input.agentId ?? input.client, userId: input.userId })
+  }
+
   /** Core memory blocks: `action` list | get | set | append | replace | delete. */
   async coreMemory(
     projectId = "current",

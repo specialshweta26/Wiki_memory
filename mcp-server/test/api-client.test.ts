@@ -409,3 +409,21 @@ test("the desktop token keeps the desktop routes", async () => {
   await new LlmWikiApiClient({ token: "desktop-token", fetchImpl }).projects()
   assert.deepEqual(urls, ["http://127.0.0.1:19828/api/v1/projects"])
 })
+
+test("captureTurn posts one turn to the hosted capture call, or as a memories capture on the desktop", async () => {
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? "{}")) })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const hosted = new LlmWikiApiClient({ baseUrl: "https://memoryx.example", token: "lwk_abc", fetchImpl })
+  await hosted.captureTurn({ projectId: "current", client: "chatgpt", conversationId: "c1", user: "hi", assistant: "hello" })
+  assert.equal(calls[0]?.url, "https://memoryx.example/api/v1/agent/capture")
+  assert.deepEqual(calls[0]?.body, { projectId: "current", client: "chatgpt", conversationId: "c1", user: "hi", assistant: "hello" })
+
+  const desktop = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", fetchImpl })
+  await desktop.captureTurn({ client: "cursor", user: "hi", assistant: "hello" })
+  assert.equal(calls[1]?.url, "http://localhost:19828/api/v1/projects/current/memories")
+  assert.equal((calls[1]?.body.messages as unknown[]).length, 2)
+  assert.equal(calls[1]?.body.agentId, "cursor")
+})
