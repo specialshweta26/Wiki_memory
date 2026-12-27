@@ -194,7 +194,7 @@ const tools: Tool[] = [
           kind: { type: "string", enum: ["fact", "preference", "procedure", "project_context", "correction", "event", "commitment"], description: "add with content: the memory type. Defaults to fact. commitment: something done, promised or offered for the person (a ticket opened, a refund promised); open commitments are in every context." },
           query: { type: "string", description: "search: what to look for. context and answer: the question." },
           max_tokens: { type: "number", description: "context: cap on the block in tokens (default 2000)." },
-          memory_id: { type: "number", description: "history, update, delete: the memory id." },
+          memory_id: { type: "number", description: "history, update, delete, promote: the memory id. With a service key also pass user_id: another person's memory is then refused." },
           user_id: { type: "string", description: "Whose memory, with a service key. Leave out with a personal key: it is always its owner's." },
           agent_id: { type: "string", description: "Which agent's memory." },
           run_id: { type: "string", description: "Which run or session's memory." },
@@ -498,10 +498,10 @@ async function callTool(
           if (id === undefined) throw new Error(`${action} needs memory_id`)
           result =
             action === "history"
-              ? await client.memoryHistory(scope.id, id)
+              ? await client.memoryHistory(scope.id, id, who.userId)
               : action === "update"
-                ? await client.updateMemory(scope.id, id, stringArg(args.content, "content"))
-                : await client.deleteMemory(scope.id, id)
+                ? await client.updateMemory(scope.id, id, stringArg(args.content, "content"), who.userId)
+                : await client.deleteMemory(scope.id, id, who.userId)
         }
         return textResult(withActiveProject(JSON.stringify(result, null, 2), scope.project, scope.id))
       }

@@ -367,9 +367,11 @@ export class MemoryClient {
     return memories(payload.memories)
   }
 
+  /** With a service key, pass `userId`: the call then fails (404) unless the
+   * memory is that user's or shared. The same for update, delete and history. */
   async get(memoryId: number, options: ScopeInput = {}): Promise<Memory> {
     const scope = resolveScope(options, this.projectId)
-    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}`))
+    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}${ownerQuery(scope)}`))
     return parseMemory(record(payload.memory, "memory"))
   }
 
@@ -377,13 +379,13 @@ export class MemoryClient {
     const trimmed = content.trim()
     if (!trimmed) throw new Error("content is required")
     const scope = resolveScope(options, this.projectId)
-    const payload = await this.request("PATCH", projectPath(scope.projectId, `/memories/${memoryId}`), { body: { content: trimmed } })
+    const payload = await this.request("PATCH", projectPath(scope.projectId, `/memories/${memoryId}`), { body: { content: trimmed, ...(scope.userId ? { userId: scope.userId } : {}) } })
     return parseMemory(record(payload.memory, "memory"))
   }
 
   async delete(memoryId: number, options: ScopeInput = {}): Promise<number> {
     const scope = resolveScope(options, this.projectId)
-    const payload = await this.request("DELETE", projectPath(scope.projectId, `/memories/${memoryId}`))
+    const payload = await this.request("DELETE", projectPath(scope.projectId, `/memories/${memoryId}${ownerQuery(scope)}`))
     return deletedCount(payload.deleted)
   }
 
@@ -399,7 +401,7 @@ export class MemoryClient {
 
   async history(memoryId: number, options: ScopeInput = {}): Promise<HistoryEntry[]> {
     const scope = resolveScope(options, this.projectId)
-    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}/history`))
+    const payload = await this.request("GET", projectPath(scope.projectId, `/memories/${memoryId}/history${ownerQuery(scope)}`))
     if (!Array.isArray(payload.history)) throw new LlmWikiError("memory history response is missing history")
     return payload.history.filter(isRecord).map((item) => ({
       event: text(item, "event"),
@@ -524,6 +526,11 @@ function scopeBody(scope: ResolvedScope): Record<string, string> {
   if (scope.agentId) body.agentId = scope.agentId
   if (scope.runId) body.runId = scope.runId
   return body
+}
+
+/** `?userId=` for calls on one memory; the server checks it is theirs. */
+function ownerQuery(scope: ResolvedScope): string {
+  return scope.userId ? `?${new URLSearchParams({ userId: scope.userId })}` : ""
 }
 
 function projectPath(projectId: string, suffix: string): string {

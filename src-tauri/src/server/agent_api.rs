@@ -111,18 +111,31 @@ impl ApiHost for ServerHost<'_> {
         MemoryScope { user_id, ..scope }
     }
 
-    fn check_memory(&self, project: &ProjectEntry, id: i64) -> Result<(), ApiResponse> {
+    fn check_memory(&self, project: &ProjectEntry, id: i64, named: &[String]) -> Result<(), ApiResponse> {
         let owner = &self.identity.user.id;
         let end_users = format!("eu:{owner}:");
-        match super::block_on(crate::commands::memory::get_memory(&project.path, id)) {
-            Ok(Some(memory)) if memory.user_id == *owner => Ok(()),
-            // A service key may change any of its end users' memories.
-            Ok(Some(memory)) if self.identity.is_service_key() && memory.user_id.starts_with(&end_users) => Ok(()),
-            // The team's memory: whoever may edit the project may change it.
-            Ok(Some(memory)) if memory.visibility == "shared" && self.check_write(project).is_ok() => Ok(()),
-            Ok(_) => Err(crate::api_server::err(404, format!("Unknown memory: {id}"))),
-            Err(e) => Err(crate::api_server::err(500, e)),
+        let unknown = || Err(crate::api_server::err(404, format!("Unknown memory: {id}")));
+        let memory = match super::block_on(crate::commands::memory::get_memory(&project.path, id)) {
+            Ok(Some(memory)) => memory,
+            Ok(None) => return unknown(),
+            Err(e) => return Err(crate::api_server::err(500, e)),
+        };
+        // A request for a named user reaches only what that user can see:
+        // their own memories and the project's shared ones (not proposals).
+        let theirs = |user: &String| self.memory_scope(MemoryScope { user_id: user.clone(), ..Default::default() }).user_id == memory.user_id;
+        let shared = memory.visibility == "shared" && memory.status == "active";
+        if !shared && !named.iter().all(theirs) {
+            return unknown();
         }
+        if memory.user_id == *owner
+            // A service key may change any of its end users' memories.
+            || (self.identity.is_service_key() && memory.user_id.starts_with(&end_users))
+            // The team's memory: whoever may edit the project may change it.
+            || (memory.visibility == "shared" && self.check_write(project).is_ok())
+        {
+            return Ok(());
+        }
+        unknown()
     }
 
     fn check_write(&self, project: &ProjectEntry) -> Result<(), String> {
@@ -669,6 +682,161 @@ mod tests {
         // By prefix, so rows of a run that stopped half way go too.
         for table in ["llmwiki_kg_facts", "llmwiki_kg_entities", "llmwiki_memories"] {
             client.execute(&format!("DELETE FROM {table} WHERE project_key LIKE '/tmp/llm-wiki-owner-safety-%'"), &[]).await.unwrap();
+        }
+    }
+
+    /// get, update, delete and history by id: the named user's own memory,
+    /// someone else's, and no one named.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn single_memory_calls_honour_the_named_user_against_postgres() {
+        use crate::commands::memory::{add_memory, get_memory, NewMemory};
+        use crate::commands::source_index::{set_active_config, SourceIndexConfig};
+        use crate::commands::tenancy::{Workspace, WorkspaceAccess};
+        use serde_json::json;
+        use tiny_http::Method;
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let project = format!("/tmp/llm-wiki-named-user-{}", uuid::Uuid::new_v4().simple());
+        let config = super::super::ServerConfig::default();
+        let call_as = |kind: &str, role: &str, method: &Method, rest: &str, query: &str, body: Value| {
+            let mut who = identity(kind);
+            who.workspaces = vec![WorkspaceAccess {
+                workspace: Workspace { id: "ws_1".into(), org_id: "org_1".into(), name: "W".into(), kind: "shared".into(), owner_user_id: Some("usr_a".into()), project_path: project.clone() },
+                role: role.into(),
+            }];
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            tokio::task::block_in_place(|| route_call(&ServerHost { identity: &who, config: &config }, method, rest, query, body.as_bytes()).unwrap())
+        };
+        let call = |method: &Method, rest: &str, query: &str, body: Value| call_as("service", "owner", method, rest, query, body);
+        let mut n = 0;
+        // A fresh memory each time (worded apart, so none is a duplicate).
+        let mut add = |user: &str, visibility: &str, status: &str| {
+            n += 1;
+            let input = NewMemory {
+                content: format!("Note {n} {}", uuid::Uuid::new_v4()),
+                scope: MemoryScope { user_id: user.into(), ..Default::default() },
+                visibility: Some(visibility.into()),
+                status: Some(status.into()),
+                ..Default::default()
+            };
+            let project = project.clone();
+            async move { add_memory(&project, input, None).await.unwrap().id }
+        };
+        // The four calls, `userId` where each kind of request carries it.
+        let calls = [
+            ("get", Method::Get, ""),
+            ("history", Method::Get, "/history"),
+            ("update", Method::Patch, ""),
+            ("delete", Method::Delete, ""),
+        ];
+
+        for (name, method, suffix) in &calls {
+            let patch = *name == "update";
+            let body = |user: Option<&str>| match (patch, user) {
+                (true, Some(user)) => json!({ "content": "Edited", "userId": user }),
+                (true, None) => json!({ "content": "Edited" }),
+                (false, Some(user)) => json!({ "userId": user }),
+                (false, None) => Value::Null,
+            };
+            let id = add("eu:usr_a:ana", "private", "active").await;
+            let before = get_memory(&project, id).await.unwrap().unwrap().content;
+            let path = format!("projects/ws_1/memories/{id}{suffix}");
+
+            // The wrong user, in the query, the body, or either of the two.
+            for (query, user) in [("userId=ben", None), ("", Some("ben")), ("userId=ana", Some("ben")), ("userId=ben", Some("ana")), ("userId=ben&userId=ana", None), ("user%49d=ben", None), ("userId=usr_a", None)] {
+                let out = call(method, &path, query, body(user));
+                assert_eq!(out.status, 404, "{name} {query:?} {user:?}: {}", out.body);
+                assert_eq!(out.body["error"], format!("Unknown memory: {id}"), "{name}: the same answer as for no such memory");
+            }
+            assert_eq!(get_memory(&project, id).await.unwrap().unwrap().content, before, "{name}: untouched for the wrong user");
+            let mut odd = body(None);
+            if odd.is_null() {
+                odd = json!({});
+            }
+            odd["userId"] = json!(7);
+            assert_eq!(call(method, &path, "", odd).status, 400, "{name}: a userId that is no string is refused, not ignored");
+
+            // The right user, by plain or stored id, and no user (or an empty one).
+            for (query, user) in [("userId=ana", None), ("", Some("ana")), ("userId=eu%3Ausr_a%3Aana", None), ("", None), ("userId=", None)] {
+                let id = add("eu:usr_a:ana", "private", "active").await;
+                let out = call(method, &format!("projects/ws_1/memories/{id}{suffix}"), query, body(user));
+                assert_eq!(out.status, 200, "{name} {query:?} {user:?}: {}", out.body);
+                match *name {
+                    "update" => assert_eq!(out.body["memory"]["content"], "Edited"),
+                    "delete" => assert!(get_memory(&project, id).await.unwrap().is_none()),
+                    "history" => assert_eq!(out.body["memoryId"], id),
+                    _ => assert_eq!(out.body["memory"]["id"], id),
+                }
+                // "Edited" again would be a repeat of this one.
+                crate::commands::memory::delete_memory(&project, id).await.unwrap();
+            }
+
+            // The key owner's own memory is not an end user's.
+            let owners = add("usr_a", "private", "active").await;
+            let path = format!("projects/ws_1/memories/{owners}{suffix}");
+            assert_eq!(call(method, &path, "userId=ana", body(None)).status, 404, "{name}: the owner's, for an end user");
+            assert_eq!(call(method, &path, "", body(None)).status, 200, "{name}: the owner's, no one named");
+
+            // Shared memory is the project's, whoever is named; a proposal is
+            // still its author's.
+            let shared = add("eu:usr_a:ana", "shared", "active").await;
+            assert_eq!(call(method, &format!("projects/ws_1/memories/{shared}{suffix}"), "userId=ben", body(None)).status, 200, "{name}: shared");
+            let proposed = add("eu:usr_a:ana", "shared", "proposed").await;
+            let path = format!("projects/ws_1/memories/{proposed}{suffix}");
+            assert_eq!(call(method, &path, "userId=ben", body(None)).status, 404, "{name}: someone else's proposal");
+            assert_eq!(call(method, &path, "userId=ana", body(None)).status, 200, "{name}: their own proposal");
+
+            // A personal key still can't name anyone else, and works as before.
+            let mine = add("usr_a", "private", "active").await;
+            let path = format!("projects/ws_1/memories/{mine}{suffix}");
+            assert_eq!(call_as("personal", "owner", method, &path, "userId=ana", body(None)).status, 400, "{name}");
+            assert_eq!(call_as("personal", "owner", method, &path, "userId=usr_a", body(None)).status, 200, "{name}");
+            crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+        }
+
+        // promote, share, approve and reject check the named user the same way.
+        for (action, status) in [("share", "active"), ("promote", "active"), ("approve", "proposed"), ("reject", "proposed")] {
+            let body = |user: Option<&str>| {
+                let mut body = json!({ "visibility": "org" });
+                if let Some(user) = user {
+                    body["userId"] = json!(user);
+                }
+                body
+            };
+            for (query, user) in [("userId=ben", None), ("", Some("ben")), ("userId=ana", Some("ben"))] {
+                let id = add("eu:usr_a:ana", "private", status).await;
+                let out = call(&Method::Post, &format!("projects/ws_1/memories/{id}/{action}"), query, body(user));
+                assert_eq!(out.status, 404, "{action} {query:?} {user:?}: {}", out.body);
+                let kept = get_memory(&project, id).await.unwrap().unwrap();
+                assert_eq!((kept.status.as_str(), kept.valid_to), (status, None), "{action}: untouched");
+            }
+            for (query, user) in [("userId=ana", None), ("", Some("ana")), ("", None)] {
+                let id = add("eu:usr_a:ana", "private", status).await;
+                let out = call(&Method::Post, &format!("projects/ws_1/memories/{id}/{action}"), query, body(user));
+                assert_eq!(out.status, 200, "{action} {query:?} {user:?}: {}", out.body);
+            }
+        }
+        for action in ["approve", "reject"] {
+            let id = add("eu:usr_a:ana", "shared", "proposed").await;
+            let path = format!("projects/ws_1/memories/{id}/{action}");
+            assert_eq!(call(&Method::Post, &path, "userId=ben", json!({})).status, 404, "{action}: someone else's shared proposal");
+            assert_eq!(call_as("service", "viewer", &Method::Post, &path, "userId=ana", json!({})).status, 403, "{action}: still needs an editor");
+            assert_eq!(call(&Method::Post, &path, "", json!({})).status, 200, "{action}: an editor, no one named");
+        }
+        crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+
+        let client = crate::commands::source_index::active_client().await.unwrap();
+        // The promoted copies live in the organisation's store.
+        let org = crate::commands::memory_org::store_key("org_1");
+        let ours = "project_key = $1 AND content ~ '^Note [0-9]+ [0-9a-f-]{36}$'";
+        client
+            .execute(&format!("DELETE FROM llmwiki_memory_history WHERE project_key = $1 AND memory_id IN (SELECT id FROM llmwiki_memories WHERE {ours})"), &[&org])
+            .await
+            .unwrap();
+        client.execute(&format!("DELETE FROM llmwiki_memories WHERE {ours}"), &[&org]).await.unwrap();
+        for table in ["llmwiki_memory_history", "llmwiki_memories"] {
+            client.execute(&format!("DELETE FROM {table} WHERE project_key LIKE '%llm-wiki-named-user-%'"), &[]).await.unwrap();
         }
     }
 

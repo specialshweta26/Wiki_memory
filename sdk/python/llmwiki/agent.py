@@ -293,7 +293,7 @@ class AgentMemory:
         if problem:
             return problem
         try:
-            updated = self.memory.update(int(memory_id), content)
+            updated = self.memory.update(int(memory_id), content, user_id=self.user_id)
         except (LlmWikiError, ValueError) as exc:
             return f"Could not correct #{memory_id}: {exc}"
         return f"Corrected #{updated.id}: {updated.content}"
@@ -303,7 +303,7 @@ class AgentMemory:
         if problem:
             return problem
         try:
-            self.memory.delete(int(memory_id))
+            self.memory.delete(int(memory_id), user_id=self.user_id)
         except LlmWikiError as exc:
             return f"Could not forget #{memory_id}: {exc}"
         return f"Forgot #{memory_id}."
@@ -311,12 +311,12 @@ class AgentMemory:
     def _owned(self, memory_id: int) -> str:
         """Refuse ids outside this user and agent, so a model cannot edit someone else's memory by guessing."""
         try:
-            memory = self.memory.get(int(memory_id))
+            memory = self.memory.get(int(memory_id), user_id=self.user_id)
         except (LlmWikiError, ValueError, TypeError):
             return f"No memory #{memory_id} for this user."
         for field, expected in (("user_id", self.user_id), ("agent_id", self.agent_id)):
             if field == "user_id" and self.memory.hosted:
-                continue  # the server pins user_id to the key owner and already refuses other users' ids
+                continue  # the server checks the user_id sent above (and stores it under the key's owner)
             actual = getattr(memory, field)
             if expected and actual and actual != expected:
                 return f"No memory #{memory_id} for this user."

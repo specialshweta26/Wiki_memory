@@ -684,25 +684,30 @@ class MemoryClient:
         payload = self._request("GET", self._project_path(project_id, "/memories"), query=query)
         return _memories(payload.get("memories"))
 
-    def get(self, memory_id: int, *, project_id: str | None = None) -> Memory:
-        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}"))
+    def get(self, memory_id: int, *, user_id: str = "", project_id: str | None = None) -> Memory:
+        """With a service key, pass ``user_id``: the call then fails (404) unless the
+        memory is that user's or shared. The same for update, delete and history."""
+        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}"), query={"userId": user_id.strip()})
         memory = payload.get("memory")
         if not isinstance(memory, dict):
             raise LlmWikiError("memory response is missing memory")
         return Memory.from_json(memory)
 
-    def update(self, memory_id: int, content: str, *, project_id: str | None = None) -> Memory:
+    def update(self, memory_id: int, content: str, *, user_id: str = "", project_id: str | None = None) -> Memory:
         text = content.strip()
         if not text:
             raise ValueError("content is required")
-        payload = self._request("PATCH", self._project_path(project_id, f"/memories/{memory_id}"), body={"content": text})
+        body = {"content": text}
+        if user_id.strip():
+            body["userId"] = user_id.strip()
+        payload = self._request("PATCH", self._project_path(project_id, f"/memories/{memory_id}"), body=body)
         memory = payload.get("memory")
         if not isinstance(memory, dict):
             raise LlmWikiError("memory update response is missing memory")
         return Memory.from_json(memory)
 
-    def delete(self, memory_id: int, *, project_id: str | None = None) -> int:
-        payload = self._request("DELETE", self._project_path(project_id, f"/memories/{memory_id}"))
+    def delete(self, memory_id: int, *, user_id: str = "", project_id: str | None = None) -> int:
+        payload = self._request("DELETE", self._project_path(project_id, f"/memories/{memory_id}"), query={"userId": user_id.strip()})
         deleted = payload.get("deleted")
         if isinstance(deleted, bool) or not isinstance(deleted, (int, float)):
             raise LlmWikiError("memory delete response is missing deleted")
@@ -728,8 +733,8 @@ class MemoryClient:
             raise LlmWikiError("memory delete response is missing deleted")
         return int(deleted)
 
-    def history(self, memory_id: int, *, project_id: str | None = None) -> list[HistoryEntry]:
-        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}/history"))
+    def history(self, memory_id: int, *, user_id: str = "", project_id: str | None = None) -> list[HistoryEntry]:
+        payload = self._request("GET", self._project_path(project_id, f"/memories/{memory_id}/history"), query={"userId": user_id.strip()})
         raw = payload.get("history")
         if not isinstance(raw, list):
             raise LlmWikiError("memory history response is missing history")

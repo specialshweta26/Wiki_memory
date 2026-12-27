@@ -494,23 +494,23 @@ pub(crate) fn route_projects(host: &dyn ApiHost, method: &Method, parts: &[&str]
         }
         (&Method::Post, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidate(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "consolidate"]) => handle_memory_consolidation(host, project_id),
-        (&Method::Post, ["projects", project_id, "memories", memory_id, "share"]) => handle_memory_share(host, project_id, memory_id),
-        (&Method::Post, ["projects", project_id, "memories", memory_id, "promote"]) => handle_memory_promote(host, project_id, memory_id, body),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "share"]) => handle_memory_share(host, project_id, memory_id, query, body),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "promote"]) => handle_memory_promote(host, project_id, memory_id, query, body),
         (_, ["org", ..]) => handle_org(host, method, &parts[1..], query, body),
-        (&Method::Post, ["projects", project_id, "memories", memory_id, "approve"]) => handle_memory_review(host, project_id, memory_id, true, body),
-        (&Method::Post, ["projects", project_id, "memories", memory_id, "reject"]) => handle_memory_review(host, project_id, memory_id, false, body),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "approve"]) => handle_memory_review(host, project_id, memory_id, true, query, body),
+        (&Method::Post, ["projects", project_id, "memories", memory_id, "reject"]) => handle_memory_review(host, project_id, memory_id, false, query, body),
         (&Method::Post, ["projects", project_id, "context"]) => handle_context(host, project_id, body),
         (&Method::Post, ["projects", project_id, "episodes"]) => handle_episode_add(host, project_id, body),
         (&Method::Get, ["projects", project_id, "memories", "events", event_id]) => handle_memory_event(host, project_id, event_id),
-        (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id),
+        (&Method::Get, ["projects", project_id, "memories", memory_id]) => handle_memory_get(host, project_id, memory_id, query, body),
         (&Method::Patch, ["projects", project_id, "memories", memory_id]) => {
-            handle_memory_update(host, project_id, memory_id, body)
+            handle_memory_update(host, project_id, memory_id, query, body)
         }
         (&Method::Delete, ["projects", project_id, "memories", memory_id]) => {
-            handle_memory_delete(host, project_id, memory_id)
+            handle_memory_delete(host, project_id, memory_id, query, body)
         }
         (&Method::Get, ["projects", project_id, "memories", memory_id, "history"]) => {
-            handle_memory_history(host, project_id, memory_id)
+            handle_memory_history(host, project_id, memory_id, query, body)
         }
         (&Method::Post, ["projects", project_id, "chat"]) => handle_chat(host, project_id, body),
         (&Method::Post, ["projects", project_id, "chat", session_id, "cancel"]) => {
@@ -920,8 +920,10 @@ pub(crate) trait ApiHost {
     fn memory_scope(&self, scope: commands::memory::MemoryScope) -> commands::memory::MemoryScope {
         scope
     }
-    /// Whether the caller may see or change this memory.
-    fn check_memory(&self, _project: &ProjectEntry, _id: i64) -> Result<(), ApiResponse> {
+    /// Whether the caller may see or change this memory. `named` is every
+    /// `userId` the request gave (see `named_users`): the memory must then be
+    /// that user's, or shared with the project. Empty: anyone the caller acts for.
+    fn check_memory(&self, _project: &ProjectEntry, _id: i64, _named: &[String]) -> Result<(), ApiResponse> {
         Ok(())
     }
     /// Whether the caller may change this project.
@@ -3599,6 +3601,25 @@ fn memory_scope_from_query(query: &str) -> commands::memory::MemoryScope {
     }
 }
 
+/// Every user a single-memory request names: `userId` in the query (each
+/// one, if repeated) and in a JSON body. An empty one names nobody.
+fn named_users(query: &str, body: &str) -> Result<Vec<String>, ApiResponse> {
+    let mut named: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(key, _)| percent_decode(key) == "userId")
+        .map(|(_, value)| percent_decode(value))
+        .collect();
+    match serde_json::from_str::<Value>(body).ok().as_ref().and_then(|b| b.get("userId")) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(user)) => named.push(user.clone()),
+        // Ignoring it would drop the check the caller asked for.
+        Some(_) => return Err(err(400, "userId must be a string")),
+    }
+    named.retain(|user| !user.trim().is_empty());
+    Ok(named)
+}
+
 fn memory_id(raw: &str) -> Result<i64, ApiResponse> {
     raw.parse::<i64>().map_err(|_| err(400, format!("Invalid memory id: {raw}")))
 }
@@ -4240,7 +4261,7 @@ fn add_org_memories(
 
 /// `POST …/memories/{id}/promote {visibility: team|org, team?}`: make one of
 /// the project's memories the team's or organisation's (memory_org::promote).
-fn handle_memory_promote(host: &dyn ApiHost, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
+fn handle_memory_promote(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4249,7 +4270,11 @@ fn handle_memory_promote(host: &dyn ApiHost, project_id: &str, raw_id: &str, bod
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     #[derive(Deserialize, Default)]
@@ -4274,7 +4299,8 @@ fn handle_memory_promote(host: &dyn ApiHost, project_id: &str, raw_id: &str, bod
     if !matches!(visibility, "team" | "org") {
         return err(400, "visibility must be team or org");
     }
-    let scope = host.memory_scope(commands::memory::MemoryScope { user_id: req.user_id, ..Default::default() });
+    let asked = if req.user_id.trim().is_empty() { named.first().cloned().unwrap_or_default() } else { req.user_id };
+    let scope = host.memory_scope(commands::memory::MemoryScope { user_id: asked, ..Default::default() });
     let caller = host.org_caller(&scope.user_id);
     let embedding = host.embedding();
     match tauri::async_runtime::block_on(commands::memory_org::promote(&caller, &project.path, id, visibility, &req.team, embedding.as_ref())) {
@@ -4399,7 +4425,7 @@ fn handle_org(host: &dyn ApiHost, method: &Method, parts: &[&str], query: &str, 
     }
 }
 
-fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4408,7 +4434,11 @@ fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> Ap
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     let editor = host.check_write(&project).is_ok();
@@ -4421,8 +4451,8 @@ fn handle_memory_share(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> Ap
 
 /// `POST …/memories/{id}/approve {content?}` and `…/reject`: review a
 /// proposed memory. Shared proposals need someone who can edit the project;
-/// private ones, their own user.
-fn handle_memory_review(host: &dyn ApiHost, project_id: &str, raw_id: &str, approve: bool, body: &str) -> ApiResponse {
+/// private ones, their own user. A `userId` must be the proposal's author.
+fn handle_memory_review(host: &dyn ApiHost, project_id: &str, raw_id: &str, approve: bool, query: &str, body: &str) -> ApiResponse {
     #[derive(Deserialize, Default)]
     struct Review {
         #[serde(default)]
@@ -4436,17 +4466,25 @@ fn handle_memory_review(host: &dyn ApiHost, project_id: &str, raw_id: &str, appr
         Ok(id) => id,
         Err(response) => return response,
     };
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
     let memory = match tauri::async_runtime::block_on(commands::memory::get_memory(&project.path, id)) {
         Ok(Some(memory)) => memory,
         Ok(None) => return err(404, format!("Unknown memory: {id}")),
         Err(e) => return err(500, e),
     };
-    if memory.visibility == "shared" {
+    let shared = memory.visibility == "shared";
+    if !shared || !named.is_empty() {
+        if let Err(response) = host.check_memory(&project, id, &named) {
+            return response;
+        }
+    }
+    if shared {
         if let Err(e) = host.check_write(&project) {
             return err(403, e);
         }
-    } else if let Err(response) = host.check_memory(&project, id) {
-        return response;
     }
     if memory.status != "proposed" {
         return err(409, format!("Memory {id} is not waiting for review"));
@@ -4616,7 +4654,7 @@ fn handle_memory_answer(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
     }
 }
 
-fn handle_memory_get(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+fn handle_memory_get(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4625,7 +4663,11 @@ fn handle_memory_get(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiR
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     match tauri::async_runtime::block_on(commands::memory::get_memory(&project.path, id)) {
@@ -4640,7 +4682,7 @@ struct MemoryUpdateRequest {
     content: String,
 }
 
-fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, body: &str) -> ApiResponse {
+fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4649,7 +4691,11 @@ fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, body
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     let req: MemoryUpdateRequest = match serde_json::from_str(body) {
@@ -4664,7 +4710,7 @@ fn handle_memory_update(host: &dyn ApiHost, project_id: &str, raw_id: &str, body
     }
 }
 
-fn handle_memory_delete(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+fn handle_memory_delete(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4673,7 +4719,11 @@ fn handle_memory_delete(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> A
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     match tauri::async_runtime::block_on(commands::memory::delete_memory(&project.path, id)) {
@@ -4700,7 +4750,7 @@ fn handle_memory_delete_all(host: &dyn ApiHost, project_id: &str, query: &str) -
     }
 }
 
-fn handle_memory_history(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> ApiResponse {
+fn handle_memory_history(host: &dyn ApiHost, project_id: &str, raw_id: &str, query: &str, body: &str) -> ApiResponse {
     let project = match host.resolve_project(project_id) {
         Ok(project) => project,
         Err(e) => return err(404, e),
@@ -4709,7 +4759,11 @@ fn handle_memory_history(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> 
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Err(response) = host.check_memory(&project, id) {
+    let named = match named_users(query, body) {
+        Ok(named) => named,
+        Err(response) => return response,
+    };
+    if let Err(response) = host.check_memory(&project, id, &named) {
         return response;
     }
     match tauri::async_runtime::block_on(commands::memory::memory_history(&project.path, id)) {

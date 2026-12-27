@@ -823,6 +823,14 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
           }
         ],
         "responses": {
@@ -914,6 +922,14 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
           }
         ],
         "responses": {
@@ -989,6 +1005,10 @@
                 "properties": {
                   "content": {
                     "type": "string"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
                   }
                 },
                 "required": [
@@ -1023,6 +1043,14 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
           }
         ],
         "responses": {
@@ -1109,6 +1137,14 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
           }
         ],
         "responses": {
@@ -1179,6 +1215,462 @@
         },
         "x-required-scope": "memory:read",
         "description": "Requires the `memory:read` scope."
+      }
+    },
+    "/projects/{projectId}/memories/{memoryId}/share": {
+      "post": {
+        "operationId": "shareMemory",
+        "summary": "Share a private memory with the project (a proposal unless the key may edit it)",
+        "tags": [
+          "Memory"
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project id, path, or `current` (your personal project)."
+          },
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "The key lacks the scope, the project, or the right to write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, memory or webhook",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or daily quota reached; see Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "memory:write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "userId": {
+                    "type": "string",
+                    "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "description": "Requires the `memory:write` scope."
+      }
+    },
+    "/projects/{projectId}/memories/{memoryId}/promote": {
+      "post": {
+        "operationId": "promoteMemory",
+        "summary": "Make a memory the team's or the organisation's",
+        "tags": [
+          "Memory"
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project id, path, or `current` (your personal project)."
+          },
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "The key lacks the scope, the project, or the right to write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, memory or webhook",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or daily quota reached; see Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "memory:write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "team",
+                      "org"
+                    ]
+                  },
+                  "team": {
+                    "type": "string"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+                  }
+                },
+                "required": [
+                  "visibility"
+                ]
+              }
+            }
+          }
+        },
+        "description": "Requires the `memory:write` scope."
+      }
+    },
+    "/projects/{projectId}/memories/{memoryId}/approve": {
+      "post": {
+        "operationId": "approveMemory",
+        "summary": "Approve a proposed memory",
+        "tags": [
+          "Memory"
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project id, path, or `current` (your personal project)."
+          },
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "The key lacks the scope, the project, or the right to write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, memory or webhook",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or daily quota reached; see Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "memory:write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "description": "Requires the `memory:write` scope."
+      }
+    },
+    "/projects/{projectId}/memories/{memoryId}/reject": {
+      "post": {
+        "operationId": "rejectMemory",
+        "summary": "Reject a proposed memory",
+        "tags": [
+          "Memory"
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project id, path, or `current` (your personal project)."
+          },
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "The key lacks the scope, the project, or the right to write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, memory or webhook",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or daily quota reached; see Retry-After",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "memory:write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "userId": {
+                    "type": "string",
+                    "description": "With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "description": "Requires the `memory:write` scope."
       }
     },
     "/projects/{projectId}/memories/events/{eventId}": {

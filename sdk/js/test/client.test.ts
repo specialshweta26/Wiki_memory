@@ -181,6 +181,22 @@ test("answer, update, delete, and history", async () => {
   assert.equal(history[0].oldContent, "a")
 })
 
+test("calls on one memory send the user they are for", async () => {
+  const one = { status: 200, body: { ok: true, memory: memory(), deleted: 7, history: [] } }
+  const transport = script([one, one, one, one, one])
+  const client = new MemoryClient({ fetch: transport.fetchImpl, projectId: "p" })
+  await client.get(7, { userId: "a b" })
+  await client.update(7, "Updated", { user_id: "asha" })
+  await client.delete(7, { userId: "asha" })
+  await client.history(7, { userId: "asha" })
+  await client.get(7)
+  assert.ok(transport.calls[0].url.endsWith("/memories/7?userId=a+b"), transport.calls[0].url)
+  assert.deepEqual(transport.calls[1].body, { content: "Updated", userId: "asha" })
+  assert.ok(transport.calls[2].url.endsWith("/memories/7?userId=asha"))
+  assert.ok(transport.calls[3].url.endsWith("/memories/7/history?userId=asha"))
+  assert.ok(transport.calls[4].url.endsWith("/memories/7"), "no user, no userId")
+})
+
 test("evidence routes encode the project id", async () => {
   const transport = script([
     { status: 200, body: { ok: true, results: [{ path: "wiki/rivers.md", title: "Rivers", snippet: "Nile", score: 1 }] } },

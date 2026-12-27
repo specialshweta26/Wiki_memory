@@ -133,6 +133,9 @@ ERRORS = {
 
 PROJECT = {"name": "projectId", "in": "path", "required": True, "schema": S, "description": "Project id, path, or `current` (your personal project)."}
 MEMORY_ID = {"name": "memoryId", "in": "path", "required": True, "schema": I}
+OWNED_BY = ("With a service key, the end user this call is for: unless the memory is theirs (or shared with the project), the answer is 404 and "
+            "nothing changes. Left out or empty, the key reaches any of its users' memories. A personal key acts only as its owner: naming anyone else is refused (400).")
+Q_OWNED_BY = {"name": "userId", "in": "query", "schema": S, "description": OWNED_BY}
 LABEL = {"name": "label", "in": "path", "required": True, "schema": S}
 WEBHOOK_ID = {"name": "webhookId", "in": "path", "required": True, "schema": S}
 Q_SCOPE = [{"name": n, "in": "query", "schema": S} for n in ("userId", "agentId", "runId")]
@@ -172,10 +175,18 @@ op("post", f"{P}/memories/search", "searchMemories", "Search memories and past m
 op("post", f"{P}/memories/answer", "answerFromMemory", "Answer a question from memory", "Memory", "memory:read", params=[PROJECT], body=ref("AnswerRequest"), response=ref("AnswerResult"))
 op("post", f"{P}/context", "memoryContext", "Prompt-ready context within a token budget", "Memory", "memory:read", params=[PROJECT], body=ref("ContextRequest"), response=ref("ContextResult"))
 op("post", f"{P}/episodes", "addEpisode", "Store dated events from a conversation", "Memory", "memory:write", params=[PROJECT], body=ref("Episode"))
-op("get", f"{P}/memories/{{memoryId}}", "getMemory", "One memory", "Memory", "memory:read", params=[PROJECT, MEMORY_ID], response=obj({"ok": B, "memory": ref("Memory")}))
-op("patch", f"{P}/memories/{{memoryId}}", "updateMemory", "Change a memory's text", "Memory", "memory:write", params=[PROJECT, MEMORY_ID], body=obj({"content": S}, ["content"]), response=obj({"ok": B, "memory": ref("Memory")}))
-op("delete", f"{P}/memories/{{memoryId}}", "deleteMemory", "Delete a memory", "Memory", "memory:write", params=[PROJECT, MEMORY_ID])
-op("get", f"{P}/memories/{{memoryId}}/history", "memoryHistory", "A memory's versions", "Memory", "memory:read", params=[PROJECT, MEMORY_ID], response=obj({"ok": B, "history": {"type": "array", "items": ref("HistoryEntry")}}))
+op("get", f"{P}/memories/{{memoryId}}", "getMemory", "One memory", "Memory", "memory:read", params=[PROJECT, MEMORY_ID, Q_OWNED_BY], response=obj({"ok": B, "memory": ref("Memory")}))
+op("patch", f"{P}/memories/{{memoryId}}", "updateMemory", "Change a memory's text", "Memory", "memory:write", params=[PROJECT, MEMORY_ID, Q_OWNED_BY], body=obj({"content": S, "userId": {"type": "string", "description": OWNED_BY}}, ["content"]), response=obj({"ok": B, "memory": ref("Memory")}))
+op("delete", f"{P}/memories/{{memoryId}}", "deleteMemory", "Delete a memory", "Memory", "memory:write", params=[PROJECT, MEMORY_ID, Q_OWNED_BY])
+op("get", f"{P}/memories/{{memoryId}}/history", "memoryHistory", "A memory's versions", "Memory", "memory:read", params=[PROJECT, MEMORY_ID, Q_OWNED_BY], response=obj({"ok": B, "history": {"type": "array", "items": ref("HistoryEntry")}}))
+for action, op_id, summary, fields in (
+    ("share", "shareMemory", "Share a private memory with the project (a proposal unless the key may edit it)", {}),
+    ("promote", "promoteMemory", "Make a memory the team's or the organisation's", {"visibility": {"type": "string", "enum": ["team", "org"]}, "team": S}),
+    ("approve", "approveMemory", "Approve a proposed memory", {"content": S}),
+    ("reject", "rejectMemory", "Reject a proposed memory", {}),
+):
+    op("post", f"{P}/memories/{{memoryId}}/{action}", op_id, summary, "Memory", "memory:write", params=[PROJECT, MEMORY_ID, Q_OWNED_BY],
+       body=obj({**fields, "userId": {"type": "string", "description": OWNED_BY}}, ["visibility"] if action == "promote" else None))
 op("get", f"{P}/memories/events/{{eventId}}", "memoryEvent", "How an async add ended", "Memory", "memory:read", params=[PROJECT, {"name": "eventId", "in": "path", "required": True, "schema": S}])
 op("get", f"{P}/memories/conflicts", "memoryConflicts", "Contradictions to resolve", "Memory", "memory:read", params=[PROJECT, *Q_SCOPE])
 op("post", f"{P}/memories/forget-messages", "forgetMessages", "Forget the memories taken from given messages", "Memory", "memory:write", params=[PROJECT], body=obj({**SCOPE_FIELDS, "ids": STRS}, ["ids"]))

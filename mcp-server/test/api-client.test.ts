@@ -350,6 +350,21 @@ test("API errors include status and server message", async () => {
   await assert.rejects(() => client.projects(), /Memoryx API 401: Unauthorized/)
 })
 
+test("calls on one memory carry the user they are for", async () => {
+  const calls: Array<{ url: string; body?: string }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), body: init?.body as string | undefined })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const client = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", token: "secret", fetchImpl })
+  await client.updateMemory("p1", 7, "Short answers", "a b")
+  await client.deleteMemory("p1", 7, "a b")
+  await client.memoryHistory("p1", 7, "a b")
+  assert.deepEqual(JSON.parse(calls[0]!.body!), { content: "Short answers", userId: "a b" })
+  assert.ok(calls[1]!.url.endsWith("/memories/7?userId=a+b"), calls[1]!.url)
+  assert.ok(calls[2]!.url.endsWith("/memories/7/history?userId=a+b"), calls[2]!.url)
+})
+
 test("memory calls use the scoped memory routes and methods", async () => {
   const calls: Array<{ url: string; method?: string; body?: string }> = []
   const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
