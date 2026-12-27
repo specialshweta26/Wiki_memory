@@ -150,8 +150,29 @@ impl ApiHost for ServerHost<'_> {
         Ok(serde_json::json!({ "ingestJobs": ingest, "deleteJobs": delete }))
     }
 
+    /// A service key speaks for its end users, so on its own it sees nothing
+    /// private: not even its owner's facts.
     fn viewer(&self) -> String {
+        if self.identity.is_service_key() {
+            return crate::commands::tenancy::end_user_id(&self.identity.user.id, "");
+        }
         self.identity.user.id.clone()
+    }
+
+    fn viewer_for(&self, user_id: &str) -> String {
+        if self.identity.is_service_key() && !user_id.trim().is_empty() {
+            return self.memory_scope(MemoryScope { user_id: user_id.to_string(), ..Default::default() }).user_id;
+        }
+        self.viewer()
+    }
+
+    /// A service key's chat is the named end user's. With no one named it is
+    /// that session's alone: never the key owner's, nor shared between users.
+    fn chat_user(&self, asked: &str, session_id: &str) -> Option<String> {
+        if self.identity.is_service_key() && asked.trim().is_empty() {
+            return Some(format!("{}session:{session_id}", self.viewer()));
+        }
+        Some(self.viewer_for(asked))
     }
 
     /// The signed-in person in their organisation; its admins manage org memory and teams.
@@ -278,12 +299,33 @@ pub(crate) fn capture_request(body: &[u8]) -> Result<(String, Vec<u8>), String> 
     Ok((format!("projects/{project}/memories"), out.to_string().into_bytes()))
 }
 
+/// Whether a memory request names a user the caller can't act for. Only a
+/// service key acts for other users; a personal key or a signed-in person is
+/// always themselves, so carrying on would read, change or erase the caller's
+/// own memory in that user's name.
+fn names_someone_else(identity: &Identity, parts: &[&str], query: &str, body: &[u8]) -> bool {
+    let memory = matches!(parts, ["projects", _, "memories" | "context" | "episodes", ..] | ["org", ..]);
+    if !memory || identity.is_service_key() {
+        return false;
+    }
+    let own = |user: &str| {
+        let user = user.trim();
+        user.is_empty() || user == identity.user.id || user.eq_ignore_ascii_case(&identity.user.email)
+    };
+    let in_query = query.split('&').filter_map(|pair| pair.split_once('=')).any(|(k, v)| super::percent_decode(k) == "userId" && !own(&super::percent_decode(v)));
+    let in_body = serde_json::from_slice::<Value>(body).ok().and_then(|b| b.get("userId").and_then(Value::as_str).map(|u| !own(u))).unwrap_or(false);
+    in_query || in_body
+}
+
 fn route_call(host: &ServerHost, method: &tiny_http::Method, rest: &str, query: &str, body: &[u8]) -> Option<ApiResponse> {
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     if let Some(scope) = required_scope(method, &parts) {
         if !host.identity.allows(scope) {
             return Some(crate::api_server::err(403, format!("This API key lacks the '{scope}' scope")));
         }
+    }
+    if names_someone_else(host.identity, &parts, query, body) {
+        return Some(crate::api_server::err(400, "This key acts only as its owner, so it can't use another userId. Use a service key for your product's users, or leave userId out"));
     }
     if let (tiny_http::Method::Get, ["openapi.json"]) = (method, parts.as_slice()) {
         return Some(crate::api_server::ok(super::openapi::spec()));
@@ -519,6 +561,130 @@ mod tests {
         assert_eq!(required_scope(&Method::Post, &["projects", "p", "sync", "sops"]), Some("knowledge:write"));
         assert_eq!(required_scope(&Method::Get, &["projects"]), None);
         assert_eq!(required_scope(&Method::Get, &["activity"]), Some("memory:read"));
+    }
+
+    fn identity(kind: &str) -> Identity {
+        use crate::commands::tenancy::{KeyGrant, Org, User};
+        Identity {
+            user: User { id: "usr_a".into(), org_id: "org_1".into(), email: "a@x.example".into(), name: "A".into(), role: "admin".into() },
+            org: Org { id: "org_1".into(), name: "Acme".into() },
+            workspaces: vec![],
+            key: (!kind.is_empty()).then(|| KeyGrant { id: "k".into(), kind: kind.into(), scopes: None, project_ids: vec![] }),
+        }
+    }
+
+    #[test]
+    fn only_a_service_key_acts_for_other_users() {
+        let mem = ["projects", "p", "memories"];
+        for kind in ["personal", ""] {
+            let me = identity(kind);
+            assert!(names_someone_else(&me, &mem, "userId=cus_1", b""), "an erase for cus_1 must not reach the owner");
+            assert!(names_someone_else(&me, &mem, "userId=usr_a&user%49d=cus_1", b""), "every userId counts");
+            assert!(names_someone_else(&me, &["projects", "p", "memories", "7"], "userId=cus_1", b""));
+            assert!(names_someone_else(&me, &["projects", "p", "context"], "", br#"{"userId":"cus_1","query":"x"}"#));
+            assert!(names_someone_else(&me, &["org", "memories"], "", br#"{"userId":"eu:usr_a:cus_1"}"#));
+            assert!(!names_someone_else(&me, &mem, "userId=usr_a", b""));
+            assert!(!names_someone_else(&me, &mem, "userId=A%40x.example&agentId=bot", b""));
+            assert!(!names_someone_else(&me, &mem, "", b"{}"));
+            assert!(!names_someone_else(&me, &["activity"], "userId=cus_1", b""), "filtering the log is not acting for someone");
+        }
+        assert!(!names_someone_else(&identity("service"), &mem, "userId=cus_1", b""));
+
+        // Refused before any project or memory is touched.
+        let config = super::super::ServerConfig::default();
+        let me = identity("personal");
+        let host = ServerHost { identity: &me, config: &config };
+        let refused = route_call(&host, &tiny_http::Method::Delete, "projects/current/memories", "userId=cus_1", b"").unwrap();
+        assert_eq!(refused.status, 400);
+        assert!(refused.body["error"].as_str().unwrap().contains("service key"));
+    }
+
+    /// The two failures this guards against, through the real routes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn owners_memories_and_private_facts_stay_theirs_against_postgres() {
+        use crate::commands::memory::{add_memory, list_memories, NewMemory};
+        use crate::commands::source_index::{active_client, project_key, set_active_config, SourceIndexConfig};
+        use crate::commands::tenancy::{Workspace, WorkspaceAccess};
+        use tiny_http::Method;
+        let Ok(url) = std::env::var("LLM_WIKI_TEST_PG_URL") else { return };
+        set_active_config(Some(SourceIndexConfig { enabled: true, postgres_url: url, ..Default::default() }));
+        let project = format!("/tmp/llm-wiki-owner-safety-{}", uuid::Uuid::new_v4().simple());
+        let key = project_key(&project);
+        let with_project = |kind: &str| {
+            let mut who = identity(kind);
+            who.workspaces = vec![WorkspaceAccess {
+                workspace: Workspace { id: "ws_1".into(), org_id: "org_1".into(), name: "W".into(), kind: "shared".into(), owner_user_id: Some("usr_a".into()), project_path: project.clone() },
+                role: "owner".into(),
+            }];
+            who
+        };
+        let config = super::super::ServerConfig::default();
+        let owner_scope = MemoryScope { user_id: "usr_a".into(), ..Default::default() };
+        add_memory(&project, NewMemory { content: "Owner's own note".into(), scope: owner_scope.clone(), ..Default::default() }, None).await.unwrap();
+        let client = active_client().await.unwrap();
+        crate::commands::knowledge_graph::ensure_schema(&client).await.unwrap();
+        let entity: i64 = client
+            .query_one("INSERT INTO llmwiki_kg_entities (project_key, name, canonical_key, entity_type, search_text) VALUES ($1, 'Northstar', 'northstar', 'organization', 'Northstar') RETURNING id", &[&key])
+            .await.unwrap().get(0);
+        for (fact, statement, acl) in [("a", "Northstar is quietly buying Acme", vec!["usr_a".to_string()]), ("b", "Northstar sells boots", vec![]), ("c", "Northstar owes Cy a refund", vec!["eu:usr_a:cy".to_string()])] {
+            client.execute("INSERT INTO llmwiki_kg_facts (project_key, fact_key, subject_id, predicate, object_value, statement, acl) VALUES ($1,$2,$3,'does','x',$4,$5)", &[&key, &fact, &entity, &statement, &acl]).await.unwrap();
+        }
+        let call = |kind: &str, method: Method, rest: &str, query: &str, body: Value| {
+            let who = with_project(kind);
+            // The routes block; the server runs them off the async threads too.
+            tokio::task::block_in_place(|| route_call(&ServerHost { identity: &who, config: &config }, &method, rest, query, body.to_string().as_bytes()).unwrap())
+        };
+
+        let erase = call("personal", Method::Delete, "projects/ws_1/memories", "userId=cy", Value::Null);
+        assert_eq!(erase.status, 400);
+        assert_eq!(list_memories(&project, &owner_scope, 10, false).await.unwrap().len(), 1, "the owner's memory survives");
+
+        let seen = |kind: &str, rest: &str, user: &str| {
+            let mut body = serde_json::json!({ "query": "Northstar" });
+            if !user.is_empty() {
+                body["userId"] = user.into();
+            }
+            let out = call(kind, Method::Post, rest, "", body);
+            assert_eq!(out.status, 200, "{}", out.body);
+            let text = out.body.to_string();
+            (text.contains("buying Acme"), text.contains("sells boots"), text.contains("owes Cy"))
+        };
+        for rest in ["projects/ws_1/kg/search", "projects/ws_1/context"] {
+            assert_eq!(seen("personal", rest, ""), (true, true, false), "{rest}: the owner sees their own");
+            assert_eq!(seen("service", rest, "ben"), (false, true, false), "{rest}: another user sees only shared facts");
+            assert_eq!(seen("service", rest, "cy"), (false, true, true), "{rest}: Cy sees Cy's");
+        }
+        assert_eq!(seen("service", "projects/ws_1/kg/search", ""), (false, true, false), "no one named: shared facts only");
+        let around = call("service", Method::Get, "projects/ws_1/kg/neighborhood", "q=Northstar", Value::Null).body.to_string();
+        assert!(around.contains("sells boots") && !around.contains("buying Acme"), "{around}");
+
+        let erase = call("service", Method::Delete, "projects/ws_1/memories", "userId=cy", Value::Null);
+        assert_eq!(erase.status, 200, "{}", erase.body);
+        assert_eq!(list_memories(&project, &owner_scope, 10, false).await.unwrap().len(), 1);
+        assert_eq!(seen("service", "projects/ws_1/kg/search", "cy"), (false, true, false), "Cy's private fact goes with Cy");
+        assert_eq!(seen("personal", "projects/ws_1/kg/search", ""), (true, true, false), "and nobody else's");
+
+        crate::commands::memory::delete_all(&project, &MemoryScope::default()).await.unwrap();
+        // By prefix, so rows of a run that stopped half way go too.
+        for table in ["llmwiki_kg_facts", "llmwiki_kg_entities", "llmwiki_memories"] {
+            client.execute(&format!("DELETE FROM {table} WHERE project_key LIKE '/tmp/llm-wiki-owner-safety-%'"), &[]).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_service_key_never_sees_as_its_owner() {
+        let config = super::super::ServerConfig::default();
+        let service = identity("service");
+        let host = ServerHost { identity: &service, config: &config };
+        assert_eq!(host.viewer(), "eu:usr_a:");
+        assert_eq!(host.viewer_for(""), "eu:usr_a:");
+        assert_eq!(host.viewer_for("cus_1"), "eu:usr_a:cus_1");
+        assert_eq!(host.chat_user("cus_1", "s1").as_deref(), Some("eu:usr_a:cus_1"));
+        assert_eq!(host.chat_user(" ", "s1").as_deref(), Some("eu:usr_a:session:s1"));
+        let me = identity("personal");
+        let host = ServerHost { identity: &me, config: &config };
+        assert_eq!((host.viewer_for("cus_1"), host.chat_user("cus_1", "s")), ("usr_a".into(), Some("usr_a".into())));
     }
 
     #[test]

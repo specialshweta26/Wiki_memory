@@ -40,11 +40,12 @@ STRS = {"type": "array", "items": S}
 ANY = {"type": "object", "additionalProperties": True}
 
 SCOPE_FIELDS = {
-    "userId": {"type": "string", "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."},
+    "userId": {"type": "string", "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."},
     "agentId": {"type": "string", "description": "Separates memories per agent."},
     "runId": {"type": "string", "description": "Separates memories per run or conversation."},
     "conversationId": {"type": "string", "description": "Your conversation id. Only labels the call in Agent activity (observability); never filters memory."},
 }
+ASKING = {"type": "string", "description": "Service keys: the end user asking, who also sees what is private to them. Without it, only what everyone in the project may see."}
 SCOPES_FIELD = {"type": "array", "items": {"type": "string", "enum": ["user", "project", "team", "org"]}, "description": "What to read from (default all)."}
 
 SCHEMAS = {
@@ -96,8 +97,8 @@ SCHEMAS = {
     "SetBlock": obj({**SCOPE_FIELDS, "value": S, "description": S, "limit": I, "readOnly": B, "shared": B}, ["value"]),
     "OrgAdd": obj({"content": S, "visibility": {"type": "string", "enum": ["org", "team"]}, "team": S, "userId": S, "kind": S}, ["content"]),
     "WikiSearch": obj({"query": S, "topK": I, "includeContent": B}, ["query"]),
-    "SourceSearch": obj({"query": S, "topK": I, "preferPaths": STRS, "maxChars": I}, ["query"]),
-    "GraphSearch": obj({"query": S, "maxFacts": I}, ["query"]),
+    "SourceSearch": obj({"query": S, "topK": I, "preferPaths": STRS, "maxChars": I, "userId": ASKING}, ["query"]),
+    "GraphSearch": obj({"query": S, "maxFacts": I, "userId": ASKING}, ["query"]),
     "Webhook": obj({
         "id": S, "url": S, "projectId": S, "events": STRS, "description": S, "active": B, "failures": I,
         "lastStatus": {"type": ["integer", "null"]}, "lastError": {"type": ["string", "null"]}, "lastDeliveryAt": {"type": ["string", "null"]}, "createdAt": S,

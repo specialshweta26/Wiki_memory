@@ -146,7 +146,12 @@ trigger.
 
 - **A user is just a string.** `userId` is whatever your platform calls the
   user (customer id, email hash, Slack id). One service key serves all your
-  users and keeps them apart.
+  users and keeps them apart. A personal key is only ever its owner: a call
+  that names anyone else is refused, so it can't touch the owner's memory in
+  that user's name.
+- **Private facts stay private.** A service key never sees what is private to
+  the person who made it. Send `userId` with graph and source searches too, to
+  include what is private to that user.
 - **Labels instead of fixed structure.** `agentId` and `runId` separate
   memory per bot or per conversation when you send them, and share it when
   you don't. Use them consistently: a search with an `agentId` sees only

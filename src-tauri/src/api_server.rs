@@ -941,6 +941,16 @@ pub(crate) trait ApiHost {
     fn viewer(&self) -> String {
         String::new()
     }
+    /// Who a request made for `user_id` may see private facts as. A service
+    /// key's requests are for its end users, never for the key's owner.
+    fn viewer_for(&self, _user_id: &str) -> String {
+        self.viewer()
+    }
+    /// Whose memory a chat turn reads and learns into; `None` leaves the
+    /// request as sent (the desktop).
+    fn chat_user(&self, _asked: &str, _session_id: &str) -> Option<String> {
+        Some(self.viewer()).filter(|v| !v.is_empty())
+    }
     /// The caller in the organisation's memory (memory_org). The desktop,
     /// and whoever holds the server's admin token, is the admin of the
     /// one local organisation; `user_id` is who they act for.
@@ -2048,6 +2058,9 @@ struct SourceSearchRequest {
     #[serde(default)]
     prefer_paths: Vec<String>,
     max_chars: Option<usize>,
+    /// Service keys: the end user asking, who also sees what is private to them.
+    #[serde(default)]
+    user_id: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -2240,12 +2253,6 @@ fn prepare_chat(
     // This is an internal desktop preflight escape hatch for CLI-backed chat.
     // The public API must retain its actionable generator-configuration error.
     req.allow_empty_retrieval = false;
-    // On the hosted server the turn is always the key owner's: their
-    // memories, their private graph facts, and what it learns stays theirs.
-    let viewer = host.viewer();
-    if !viewer.is_empty() {
-        req.user_id = Some(viewer);
-    }
     if req.message.trim().is_empty() {
         return Err(err(400, "message is required"));
     }
@@ -2266,6 +2273,12 @@ fn prepare_chat(
         .is_empty()
     {
         req.run_id = Some(format!("run_{}", Uuid::new_v4()));
+    }
+    // On the hosted server the turn is the caller's (a service key: the end
+    // user it names): their memories, their private graph facts, and what it
+    // learns stays theirs.
+    if let Some(user) = host.chat_user(req.user_id.as_deref().unwrap_or_default(), req.session_id.as_deref().unwrap_or_default()) {
+        req.user_id = Some(user);
     }
     let requested_session_id = req.session_id.clone();
     if let Some(session_id) = requested_session_id.as_deref() {
@@ -3192,7 +3205,7 @@ fn handle_source_search(host: &dyn ApiHost, project_id: &str, body: &str) -> Api
         max_chars,
         prefer_paths,
         embedding.as_ref(),
-        &host.viewer(),
+        &host.viewer_for(&req.user_id),
     )) {
         Ok(results) => ok(json!({
             "ok": true,
@@ -3994,10 +4007,11 @@ fn handle_context(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiRespon
     if req.query.trim().is_empty() {
         return err(400, "query is required");
     }
+    let viewer = host.viewer_for(&req.scope.user_id);
     req.scope = host.memory_scope(std::mem::take(&mut req.scope));
     req.org = org_read(host, &req.scope, req.scopes.as_deref());
     let embedding = host.embedding();
-    match tauri::async_runtime::block_on(commands::memory_context::build(&project.path, &req, embedding.as_ref(), &host.viewer())) {
+    match tauri::async_runtime::block_on(commands::memory_context::build(&project.path, &req, embedding.as_ref(), &viewer)) {
         Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
         Err(e) if e.starts_with("unknown layer") => err(400, e),
         Err(e) => err(500, e),
@@ -4709,6 +4723,9 @@ fn handle_memory_history(host: &dyn ApiHost, project_id: &str, raw_id: &str) -> 
 struct KgSearchRequest {
     query: String,
     max_facts: Option<i64>,
+    /// Service keys: the end user asking, who also sees facts private to them.
+    #[serde(default)]
+    user_id: String,
 }
 
 fn handle_kg_status(host: &dyn ApiHost, project_id: &str) -> ApiResponse {
@@ -4753,7 +4770,7 @@ fn handle_kg_neighborhood(host: &dyn ApiHost, project_id: &str, query: &str) -> 
         entity,
         limit,
         params.get("history").is_some_and(|v| v == "1" || v == "true"),
-        &host.viewer(),
+        &host.viewer_for(params.get("userId").map(String::as_str).unwrap_or_default()),
     )) {
         Ok(graph) => ok(json!({ "ok": true, "projectId": project.id, "nodes": graph.nodes, "edges": graph.edges })),
         Err(e) => err(400, e),
@@ -4798,7 +4815,7 @@ fn handle_kg_search(host: &dyn ApiHost, project_id: &str, body: &str) -> ApiResp
     let key = commands::source_index::project_key(&project.path);
     let result = tauri::async_runtime::block_on(async {
         let client = commands::source_index::active_client().await?;
-        commands::knowledge_graph::graph_evidence(&client, &key, &req.query, req.max_facts.unwrap_or(30).clamp(1, 100), &host.viewer()).await
+        commands::knowledge_graph::graph_evidence(&client, &key, &req.query, req.max_facts.unwrap_or(30).clamp(1, 100), &host.viewer_for(&req.user_id)).await
     });
     match result {
         Ok(Some(evidence)) => ok(json!({ "ok": true, "projectId": project.id, "entities": evidence.entities, "facts": evidence.facts })),

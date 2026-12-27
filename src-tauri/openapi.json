@@ -1450,7 +1450,7 @@
                 "properties": {
                   "userId": {
                     "type": "string",
-                    "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+                    "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
                   },
                   "agentId": {
                     "type": "string",
@@ -1992,7 +1992,7 @@
                 "properties": {
                   "userId": {
                     "type": "string",
-                    "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+                    "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
                   },
                   "agentId": {
                     "type": "string",
@@ -2115,7 +2115,7 @@
                 "properties": {
                   "userId": {
                     "type": "string",
-                    "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+                    "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
                   },
                   "agentId": {
                     "type": "string",
@@ -4809,7 +4809,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -4904,7 +4904,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -4979,7 +4979,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -5062,7 +5062,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -5191,7 +5191,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -5271,7 +5271,7 @@
         "properties": {
           "userId": {
             "type": "string",
-            "description": "End user. Honoured for service keys (kept apart per key owner); personal keys always use their owner."
+            "description": "End user. For service keys (kept apart per key owner). A personal key acts only as its owner: naming anyone else is refused (400)."
           },
           "agentId": {
             "type": "string",
@@ -5366,6 +5366,10 @@
           },
           "maxChars": {
             "type": "integer"
+          },
+          "userId": {
+            "type": "string",
+            "description": "Service keys: the end user asking, who also sees what is private to them. Without it, only what everyone in the project may see."
           }
         },
         "required": [
@@ -5380,6 +5384,10 @@
           },
           "maxFacts": {
             "type": "integer"
+          },
+          "userId": {
+            "type": "string",
+            "description": "Service keys: the end user asking, who also sees what is private to them. Without it, only what everyone in the project may see."
           }
         },
         "required": [
