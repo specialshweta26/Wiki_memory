@@ -217,6 +217,21 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(history[0].event, "REPLACE")
         self.assertEqual(history[0].old_content, "a")
 
+    def test_calls_on_one_memory_send_the_user_they_are_for(self):
+        one = (200, {"ok": True, "memory": {"id": 7, "content": "x"}, "deleted": 7, "history": []})
+        script = Script([one] * 5)
+        client = MemoryClient(transport=script, project_id="p")
+        client.get(7, user_id="a b")
+        client.update(7, "Updated", user_id="asha")
+        client.delete(7, user_id="asha")
+        client.history(7, user_id="asha")
+        client.get(7)
+        self.assertTrue(script.calls[0].url.endswith("/memories/7?userId=a+b"), script.calls[0].url)
+        self.assertEqual(json.loads(script.calls[1].body), {"content": "Updated", "userId": "asha"})
+        self.assertTrue(script.calls[2].url.endswith("/memories/7?userId=asha"))
+        self.assertTrue(script.calls[3].url.endswith("/memories/7/history?userId=asha"))
+        self.assertTrue(script.calls[4].url.endswith("/memories/7"), "no user, no userId")
+
     def test_evidence_routes(self):
         script = Script(
             [

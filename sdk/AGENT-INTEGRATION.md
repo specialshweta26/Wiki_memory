@@ -88,6 +88,11 @@ Scope fields `user_id`, `agent_id` and `run_id` separate memories. A
 personal key always stores memories for its owner; a service key stores
 them for the `user_id` sent (see Keys).
 
+Calls on one memory by id (get, update, delete, history, share, promote,
+approve, reject): with a service key, always send the `user_id` they are for.
+The answer is then 404 unless the memory is that user's or shared with the
+project. Without it, the key reaches any of its users' memories.
+
 ## Webhooks
 
 `POST /api/v1/agent/webhooks` {url, projectId, events?} (SDK

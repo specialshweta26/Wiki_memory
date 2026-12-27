@@ -358,16 +358,17 @@ export class LlmWikiApiClient {
     return this.request(`/projects/${encodeURIComponent(projectId)}/memories${query ? `?${query}` : ""}`)
   }
 
-  async memoryHistory(projectId = "current", memoryId: number): Promise<Record<string, unknown>> {
-    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}/history`)
+  /** `userId` (service keys): refused unless the memory is that user's or shared; the same below. */
+  async memoryHistory(projectId = "current", memoryId: number, userId?: string): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}/history${userId ? `?${new URLSearchParams({ userId })}` : ""}`)
   }
 
-  async updateMemory(projectId = "current", memoryId: number, content: string): Promise<Record<string, unknown>> {
-    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}`, { method: "PATCH", body: { content } })
+  async updateMemory(projectId = "current", memoryId: number, content: string, userId?: string): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}`, { method: "PATCH", body: { content, ...(userId ? { userId } : {}) } })
   }
 
-  async deleteMemory(projectId = "current", memoryId: number): Promise<Record<string, unknown>> {
-    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}`, { method: "DELETE" })
+  async deleteMemory(projectId = "current", memoryId: number, userId?: string): Promise<Record<string, unknown>> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/memories/${memoryId}${userId ? `?${new URLSearchParams({ userId })}` : ""}`, { method: "DELETE" })
   }
 
   async knowledgeGraph(projectId = "current", action: "status" | "build" | "search", options: { query?: string; force?: boolean; maxFacts?: number } = {}): Promise<Record<string, unknown>> {

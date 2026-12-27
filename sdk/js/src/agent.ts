@@ -209,7 +209,7 @@ export class AgentMemory {
           const id = Number(memory_id)
           const problem = await this.owned(id)
           if (problem) return problem
-          const updated = await this.memory.update(id, String(content))
+          const updated = await this.memory.update(id, String(content), { userId: this.userId })
           return `Corrected #${updated.id}: ${updated.content}`
         }),
       },
@@ -221,7 +221,7 @@ export class AgentMemory {
           const id = Number(memory_id)
           const problem = await this.owned(id)
           if (problem) return problem
-          await this.memory.delete(id)
+          await this.memory.delete(id, { userId: this.userId })
           return `Forgot #${id}.`
         }),
       },
@@ -312,11 +312,11 @@ export class AgentMemory {
     if (!Number.isInteger(id)) return refused
     let memory: Memory
     try {
-      memory = await this.memory.get(id)
+      memory = await this.memory.get(id, { userId: this.userId })
     } catch {
       return refused
     }
-    // The server pins userId to the key owner on hosted keys and already refuses other users' ids.
+    // Hosted, the server checks the userId sent above (and stores it under the key's owner, so it reads differently here).
     if (!this.memory.hosted && this.userId && memory.userId && memory.userId !== this.userId) return refused
     if (this.agentId && memory.agentId && memory.agentId !== this.agentId) return refused
     return ""
