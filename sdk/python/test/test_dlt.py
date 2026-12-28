@@ -316,7 +316,6 @@ class ConnectorWorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_source({"kind": "notion", "config": {}}, [])
 
-    @unittest.skipUnless(HAS_DLT, "dlt is not installed")
     @unittest.skipUnless(HAS_DLT, "dlt not installed")
     def test_sql_connector_loads_tables_as_a_snapshot(self):
         import sqlite3
@@ -348,6 +347,7 @@ class ConnectorWorkerTests(unittest.TestCase):
         self.assertEqual(sorted(f["table"] for f in client.finished), ["customers", "orders"], "each table finished as a snapshot")
         self.assertEqual({f["run_id"] for f in client.finished}, run_ids)
 
+    @unittest.skipUnless(HAS_DLT, "dlt not installed")
     def test_folder_connector_runs_as_its_owner(self):
         from llmwiki.connector_worker import run_connector
 

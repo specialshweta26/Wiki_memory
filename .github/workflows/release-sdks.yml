@@ -50,6 +50,8 @@ jobs:
         working-directory: sdk/python
         run: |
           pip install -e .
+          python -m unittest discover -s test  # as installed, without extras
+          pip install -e ".[dlt]" "dlt[sql_database]"
           python -m unittest discover -s test
       - name: Build
         working-directory: sdk/python
