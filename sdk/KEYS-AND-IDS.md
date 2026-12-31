@@ -35,6 +35,36 @@ get each one. The examples use the Render deployment,
 Lost a key? Revoke it on the same page (bin icon) and create a new one. Keys
 can't be shown again.
 
+### Or let people connect your app by signing in
+
+An application with its own users (an assistant, a support product) doesn't
+have to ask anyone to copy a key. It can use OAuth 2.1 with PKCE:
+
+1. Read `GET /.well-known/oauth-authorization-server` for the addresses, and
+   register once: `POST /oauth/register` with `client_name` and
+   `redirect_uris`.
+2. Send the person to `/oauth/authorize` with `response_type=code`,
+   `client_id`, `redirect_uri`, `state`, `code_challenge`,
+   `code_challenge_method=S256` and
+   `scope=users memory:read memory:write knowledge:read`. They sign in, pick
+   one project and choose Allow. Add `project=ws_…` to start on a project.
+3. Exchange the code: `POST /oauth/token` (form-encoded) with
+   `grant_type=authorization_code`, `code`, `code_verifier`, `client_id` and
+   `redirect_uri`. The answer has `access_token`, `scope` and `project_id`.
+4. Use the token as `Authorization: Bearer …` on `/api/v1/agent/…`, exactly
+   like a key. To disconnect: `POST /oauth/revoke` with `token`.
+
+| Scope | Gives |
+|---|---|
+| `users` | a **service key**: your app names its users (`userId`) and each one's memory is kept apart. Without it the token acts as the person who signed in |
+| `memory:read`, `memory:write`, `knowledge:read`, `knowledge:write` | the same permissions as on the keys page, in the chosen project only |
+| `memory`, `wiki` | what MCP clients use for `/mcp`: the person's own full access. If either is asked for, the others are ignored |
+
+The token doesn't expire. The person sees it under **Manage keys** as
+*Connected app: your app's name* and can revoke it there. Signing in again
+with the same `client_id` replaces the earlier token, so register one client
+per connection if one person may connect several projects.
+
 ## 2. Find the project id
 
 **In the web app:** the Projects page shows each project's id under its name
