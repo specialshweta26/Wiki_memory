@@ -61,6 +61,7 @@ team web UI, an agent API, hosted MCP and SDKs, and also as a desktop app.
 
 1. Sign in, open **Projects**, and copy a project's id (`ID ws_…` under its name).
 2. **Settings → API + MCP → Manage keys**: create a **service key** (Read memory, Write memory, Read knowledge) for your agent.
+   Or let people connect your app by signing in, with no key to copy: [`sdk/KEYS-AND-IDS.md`](sdk/KEYS-AND-IDS.md#or-let-people-connect-your-app-by-signing-in).
 3. Call it:
 
 ```bash
